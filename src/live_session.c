@@ -47,6 +47,10 @@ static void publish_snapshot_unlocked(ascolto_live_app_t* app) {
     snapshot->config = app->config;
     snapshot->state = app->state;
     snapshot->sys_audio_permission_ok = app->sys_audio_permission_ok;
+    snapshot->microphone_permission = app->microphone_permission;
+    snapshot->audio_capture_permission = app->audio_capture_permission;
+    snapshot->accessibility_permission = app->accessibility_permission;
+    snapshot->calendar_permission = app->calendar_permission;
     snapshot->mic_hardware_active = app->mic_hardware_active;
     snapshot->transcription_error = app->transcription_error;
     snapshot->last_mic_rms_db = app->last_mic_rms_db;
@@ -75,6 +79,13 @@ void ascolto_live_app_read_snapshot(ascolto_live_app_t* app, ascolto_live_snapsh
     pthread_mutex_lock(&app->snapshot_lock);
     *snapshot = app->snapshot;
     pthread_mutex_unlock(&app->snapshot_lock);
+}
+
+void ascolto_live_app_publish_snapshot(ascolto_live_app_t* app) {
+    if (!app) return;
+    pthread_mutex_lock(&app->lock);
+    publish_snapshot_unlocked(app);
+    pthread_mutex_unlock(&app->lock);
 }
 
 /* Checkpoints contain no PCM. Their explicit version and source digest prevent

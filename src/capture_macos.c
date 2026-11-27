@@ -76,6 +76,10 @@ struct ascolto_macos_capture_s {
     pthread_t worker_thread;
     _Atomic bool stop_requested;
     CFAbsoluteTime permission_wait_started;
+    CFAbsoluteTime permission_checked;
+    ascolto_permission_state_t microphone_permission;
+    ascolto_permission_state_t audio_capture_permission;
+    ascolto_permission_state_t calendar_permission;
 };
 
 static bool capture_permissions_ready(ascolto_macos_capture_t* cap) {
@@ -523,8 +527,21 @@ static void* capture_monitor_thread_fn(void* arg) {
             ascolto_call_metadata_t meta;
             ascolto_macos_query_call_metadata(in_apps[0] ? in_apps : out_apps, &meta);
 
+            CFAbsoluteTime permission_now = CFAbsoluteTimeGetCurrent();
+            if (permission_now - cap->permission_checked >= 1.0) {
+                cap->permission_checked = permission_now;
+                cap->microphone_permission = ascolto_macos_microphone_permission_state();
+                cap->audio_capture_permission = ascolto_macos_audio_capture_permission_state();
+                cap->calendar_permission = ascolto_macos_calendar_permission_state();
+            }
+
             pthread_mutex_lock(&app->lock);
             app->call_meta = meta;
+            app->microphone_permission = cap->microphone_permission;
+            app->audio_capture_permission = cap->audio_capture_permission;
+            app->accessibility_permission = meta.ax_trusted ? ASCOLTO_PERMISSION_GRANTED
+                                                             : ASCOLTO_PERMISSION_NOT_DETERMINED;
+            app->calendar_permission = cap->calendar_permission;
             if (in_apps[0]) {
                 snprintf(app->active_in_apps, sizeof(app->active_in_apps), "%s", in_apps);
             } else {
@@ -538,6 +555,7 @@ static void* capture_monitor_thread_fn(void* arg) {
             pthread_mutex_unlock(&app->lock);
 
             ascolto_live_app_on_mic_hardware_change(app, ext_mic_active, dev_name);
+            ascolto_live_app_publish_snapshot(app);
 
             pthread_mutex_lock(&app->lock);
             ascolto_app_state_t st = app->state;

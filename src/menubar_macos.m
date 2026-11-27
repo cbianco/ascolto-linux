@@ -76,6 +76,12 @@ static NSString* menu_text(const char* text) {
     return self;
 }
 
+- (void)openPrivacyPane:(NSString*)anchor {
+    NSString* value = [@"x-apple.systempreferences:com.apple.preference.security?" stringByAppendingString:anchor];
+    NSURL* url = [NSURL URLWithString:value];
+    if (url) [[NSWorkspace sharedWorkspace] openURL:url];
+}
+
 - (void)onTimerTick:(NSTimer*)timer {
     (void)timer;
     _smokeMainThreadTicks++;
@@ -289,10 +295,9 @@ static NSString* menu_text(const char* text) {
     mItem.enabled = NO;
     [details addItem:mItem];
 
-    NSString* sysPermStr = snapshot.sys_audio_permission_ok
-        ? @"Call audio capture: active"
-        : @"Allow call audio capture…";
-    NSMenuItem* permItem = [self itemWithTitle:sysPermStr action:@selector(onRequestSysAudioPermission:) key:@""];
+    BOOL audioCaptureAllowed = snapshot.audio_capture_permission == ASCOLTO_PERMISSION_GRANTED;
+    NSMenuItem* permItem = [self itemWithTitle:audioCaptureAllowed ? @"Call audio capture: Allowed" : @"Allow call audio capture…" action:@selector(onRequestSysAudioPermission:) key:@""];
+    permItem.enabled = !audioCaptureAllowed;
     [details addItem:permItem];
 
     NSString* prevStr = nil;
@@ -372,7 +377,7 @@ static NSString* menu_text(const char* text) {
     [details addItem:aiRecap];
     detailRoot.submenu = details;
     [_statusMenu addItem:detailRoot];
-    if (recording && !snapshot.sys_audio_permission_ok) {
+    if (recording && snapshot.audio_capture_permission != ASCOLTO_PERMISSION_GRANTED) {
         [_statusMenu addItem:[self itemWithTitle:@"Allow call audio capture…" action:@selector(onRequestSysAudioPermission:) key:@""]];
     }
     [_statusMenu addItem:[NSMenuItem separatorItem]];
@@ -525,6 +530,10 @@ static NSString* menu_text(const char* text) {
             values[@"cloudRecap"] = @(snapshot.config.cloud_recap);
             values[@"tts"] = @(snapshot.config.recap_tts);
             values[@"busy"] = @(owner.sessionTransitionPending || owner.terminationPending);
+            values[@"microphonePermission"] = @(snapshot.microphone_permission);
+            values[@"audioCapturePermission"] = @(snapshot.audio_capture_permission);
+            values[@"accessibilityPermission"] = @(snapshot.accessibility_permission);
+            values[@"calendarPermission"] = @(snapshot.calendar_permission);
             return values;
         } target:self];
     }
@@ -555,7 +564,19 @@ static NSString* menu_text(const char* text) {
 
 - (void)onMicrophonePrivacy:(id)sender {
     (void)sender;
-    [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"]];
+    ascolto_live_snapshot_t snapshot;
+    ascolto_live_app_read_snapshot(_app, &snapshot);
+    switch (snapshot.microphone_permission) {
+        case ASCOLTO_PERMISSION_NOT_DETERMINED:
+            ascolto_macos_request_microphone_permission();
+            break;
+        case ASCOLTO_PERMISSION_DENIED:
+        case ASCOLTO_PERMISSION_RESTRICTED:
+            [self openPrivacyPane:@"Privacy_Microphone"];
+            break;
+        default:
+            break;
+    }
 }
 
 - (void)onRunRecap:(id)sender {
@@ -747,20 +768,46 @@ static NSString* menu_text(const char* text) {
 
 - (void)onRequestSysAudioPermission:(id)sender {
     (void)sender;
-    NSURL* url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"];
-    if (url) {
-        [[NSWorkspace sharedWorkspace] openURL:url];
-    }
+    ascolto_live_snapshot_t snapshot;
+    ascolto_live_app_read_snapshot(_app, &snapshot);
+    if (snapshot.audio_capture_permission == ASCOLTO_PERMISSION_GRANTED) return;
+    /* The consent prompt belongs to the Screen & System Audio Recording TCC
+       service that also gates Core Audio process taps. Ask for it before
+       deep-linking so macOS registers the app and can show the prompt. */
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
+        bool granted = CGRequestScreenCaptureAccess();
+        ascolto_diagnostic("Call audio permission request granted=%d duration_ms=%.0f",
+                           granted, (CFAbsoluteTimeGetCurrent() - started) * 1000.0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!granted) [self openPrivacyPane:@"Privacy_ScreenCapture"];
+        });
+    });
 }
 
 - (void)onRequestAccessibility:(id)sender {
     (void)sender;
+    ascolto_live_snapshot_t snapshot;
+    ascolto_live_app_read_snapshot(_app, &snapshot);
+    if (snapshot.accessibility_permission == ASCOLTO_PERMISSION_GRANTED) return;
     ascolto_macos_request_accessibility_permission();
 }
 
 - (void)onRequestCalendar:(id)sender {
     (void)sender;
-    ascolto_macos_request_calendar_permission();
+    ascolto_live_snapshot_t snapshot;
+    ascolto_live_app_read_snapshot(_app, &snapshot);
+    switch (snapshot.calendar_permission) {
+        case ASCOLTO_PERMISSION_NOT_DETERMINED:
+            ascolto_macos_request_calendar_permission();
+            break;
+        case ASCOLTO_PERMISSION_DENIED:
+        case ASCOLTO_PERMISSION_RESTRICTED:
+            [self openPrivacyPane:@"Privacy_Calendars"];
+            break;
+        default:
+            break;
+    }
 }
 
 - (void)onQuit:(id)sender {
@@ -917,6 +964,35 @@ int ascolto_run_menubar_app(ascolto_live_app_t* app, ascolto_macos_capture_t** c
                 });
             }
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, rounds * 7 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                [nsApp terminate:nil];
+            });
+        }
+
+        /* Drive the same permission actions the user clicks. The companion
+           script checks tccd logs for the resulting TCC requests. */
+        if (getenv("ASCOLTO_PERMISSION_SMOKE_TEST")) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                printf("[permission-smoke] bundle=%s\n", NSBundle.mainBundle.bundlePath.UTF8String);
+                printf("[permission-smoke] microphone action\n");
+                fflush(NULL);
+                [controller onMicrophonePrivacy:nil];
+                printf("[permission-smoke] call audio action\n");
+                fflush(NULL);
+                [controller onRequestSysAudioPermission:nil];
+            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                ascolto_live_snapshot_t snapshot;
+                ascolto_live_app_read_snapshot(app, &snapshot);
+                printf("[permission-smoke] microphone-state=%d audio-state=%d snapshot-microphone=%d snapshot-audio=%d\n",
+                       (int)ascolto_macos_microphone_permission_state(),
+                       (int)ascolto_macos_audio_capture_permission_state(),
+                       (int)snapshot.microphone_permission,
+                       (int)snapshot.audio_capture_permission);
+                fflush(NULL);
+            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                printf("[permission-smoke] done\n");
+                fflush(NULL);
                 [nsApp terminate:nil];
             });
         }

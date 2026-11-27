@@ -1,8 +1,16 @@
 #import "settings.h"
 #import "activity.h"
 #import "app_icon.h"
+#include "ascolto.h"
 #include "ascolto/ai_settings.h"
 #include "ascolto/local_stt.h"
+
+static NSString* permission_button_title(NSString* name, NSString* allow, NSInteger state) {
+    if (state == ASCOLTO_PERMISSION_GRANTED) return [name stringByAppendingString:@": Allowed"];
+    if (state == ASCOLTO_PERMISSION_DENIED || state == ASCOLTO_PERMISSION_RESTRICTED)
+        return [name stringByAppendingString:@": Open Settings…"];
+    return allow;
+}
 
 /* Explicit foreground drawing keeps the branded button readable in key and
  * inactive windows, independently of AppKit's bezel/tint rendering. */
@@ -78,6 +86,10 @@
 @property NSButton* legacyTTS;
 @property NSButton* connect;
 @property NSButton* useProvider;
+@property NSButton* microphonePermissionButton;
+@property NSButton* audioPermissionButton;
+@property NSButton* accessibilityPermissionButton;
+@property NSButton* calendarPermissionButton;
 @property NSTask* worker;
 @property BOOL busy;
 @property BOOL closing;
@@ -216,6 +228,8 @@
     }
     _localRows = nil;
     _notice = nil; _archiveLocation = nil; _monitoring = nil; _saveAudio = nil; _legacy = nil; _legacyTTS = nil;
+    _microphonePermissionButton = nil; _audioPermissionButton = nil;
+    _accessibilityPermissionButton = nil; _calendarPermissionButton = nil;
     [self layoutSharedWindow];
     if ([_category isEqual:@"Activity & diagnostics"]) {
         _activity.view.frame = _page.bounds;
@@ -231,10 +245,10 @@
         _monitoring = [self nativeButton:@"Automatic monitoring" selector:@selector(onToggleAutoTrigger:) y:596 check:YES value:[values[@"automatic"] boolValue]];
         [self addLabel:@"Mirrors the shortcut in the menu bar. Microphone activity from call apps starts recording. Local transcription runs after the call." y:538 size:12 bold:NO];
         [self addLabel:@"Permissions" y:464 size:17 bold:YES];
-        [self nativeButton:@"Microphone privacy settings…" selector:@selector(onMicrophonePrivacy:) y:418 check:NO value:NO];
-        [self nativeButton:@"Allow call audio capture…" selector:@selector(onRequestSysAudioPermission:) y:372 check:NO value:NO];
-        [self nativeButton:@"Allow Accessibility access…" selector:@selector(onRequestAccessibility:) y:326 check:NO value:NO];
-        [self nativeButton:@"Allow Calendar access…" selector:@selector(onRequestCalendar:) y:280 check:NO value:NO];
+        _microphonePermissionButton = [self nativeButton:permission_button_title(@"Microphone access", @"Allow microphone access…", [values[@"microphonePermission"] integerValue]) selector:@selector(onMicrophonePrivacy:) y:418 check:NO value:NO];
+        _audioPermissionButton = [self nativeButton:permission_button_title(@"Call audio capture", @"Allow call audio capture…", [values[@"audioCapturePermission"] integerValue]) selector:@selector(onRequestSysAudioPermission:) y:372 check:NO value:NO];
+        _accessibilityPermissionButton = [self nativeButton:permission_button_title(@"Accessibility access", @"Allow Accessibility access…", [values[@"accessibilityPermission"] integerValue]) selector:@selector(onRequestAccessibility:) y:326 check:NO value:NO];
+        _calendarPermissionButton = [self nativeButton:permission_button_title(@"Calendar access", @"Allow Calendar access…", [values[@"calendarPermission"] integerValue]) selector:@selector(onRequestCalendar:) y:280 check:NO value:NO];
     } else if ([_category isEqual:@"Transcription"]) {
         NSSegmentedControl* tabs = [NSSegmentedControl segmentedControlWithLabels:@[@"On device", @"Cloud after calls"] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(selectTranscriptionTab:)];
         tabs.frame = NSMakeRect(30, 658, 470, 32); tabs.selectedSegment = _transcriptionTab; [_page addSubview:tabs];
@@ -701,5 +715,15 @@
     }
     BOOL enabled = ![values[@"busy"] boolValue];
     _monitoring.enabled = enabled; _saveAudio.enabled = enabled; _legacy.enabled = enabled; _legacyTTS.enabled = enabled;
+    NSString* names[] = { @"Microphone access", @"Call audio capture", @"Accessibility access", @"Calendar access" };
+    NSString* allows[] = { @"Allow microphone access…", @"Allow call audio capture…", @"Allow Accessibility access…", @"Allow Calendar access…" };
+    NSButton* buttons[] = { _microphonePermissionButton, _audioPermissionButton, _accessibilityPermissionButton, _calendarPermissionButton };
+    NSInteger states[] = { [values[@"microphonePermission"] integerValue], [values[@"audioCapturePermission"] integerValue],
+                           [values[@"accessibilityPermission"] integerValue], [values[@"calendarPermission"] integerValue] };
+    for (NSUInteger index = 0; index < 4; index++) {
+        if (!buttons[index]) continue;
+        buttons[index].title = permission_button_title(names[index], allows[index], states[index]);
+        buttons[index].enabled = enabled && states[index] != ASCOLTO_PERMISSION_GRANTED;
+    }
 }
 @end

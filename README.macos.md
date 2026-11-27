@@ -16,6 +16,10 @@ and the boundaries between the two implementations.
 - `ffmpeg` available in `/opt/homebrew/bin`, `/usr/local/bin`, or `PATH`.
 - Microphone and system audio capture permissions; Accessibility and Calendar
   permissions are optional and supply call metadata.
+- A stable signing identity for permission prompts (Developer ID or Apple
+  Development). Ad-hoc builds can capture the microphone but macOS refuses to
+  prompt them for Screen & System Audio Recording; add those builds manually
+  with `+` in System Settings.
 
 ## Build and run
 
@@ -54,8 +58,9 @@ The AAC archive is stereo at 16 kHz and 48 kbps: left is MIC, right is SYS.
 
 ```sh
 make test
-make room-bench
 make test-capture
+make test-permissions
+make room-bench
 ./bin/ascolto-harness probe-macos
 ./bin/ascolto-harness simulate --mic mic.wav --sys sys.wav --lang it
 ./bin/ascolto-harness reprocess call.m4a --lang it

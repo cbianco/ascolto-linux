@@ -1,5 +1,8 @@
 .DEFAULT_GOAL := all
 CC       := clang
+# Set to a stable identity for permission prompts and persistent TCC grants, e.g.
+# make run CODESIGN_IDENTITY="Developer ID Application: Name (TEAMID)"
+CODESIGN_IDENTITY ?= -
 CFLAGS   := -std=c11 -O2 -Wall -Wextra -Iinclude -Ivendor/needle
 OBJCFLAGS:= -O2 -Wall -Wextra -Iinclude -Ivendor/needle -fobjc-arc
 LDFLAGS  := vendor/needle/libneedle.a build/echo/libspeexdsp.a -lc++ -lsqlite3 -lcurl \
@@ -37,12 +40,15 @@ CONTROL  := $(BIN_DIR)/ascoltoctl
 APP_BIN  := $(BIN_DIR)/ascolto
 APP_BUNDLE := $(BIN_DIR)/Ascolto.app
 BUNDLE_STAMP := $(APP_BUNDLE)/Contents/.packaged
+SIGN_STAMP := build/macos/codesign-identity
 LOCAL_STT_LIBS := $(wildcard bin/local-stt/*.dylib)
 RUNTIME_FILES := scripts/recap.py scripts/ai_providers.py scripts/ai_workflows.py scripts/ascolto_job_diagnostics.py \
                  scripts/ascolto_runtime.py scripts/ascolto_diagnostics.py scripts/ascolto_database.py scripts/ascolto_files.py scripts/organize_archive.py \
                  scripts/database_schema.sql scripts/requirements-recap.txt
 
-.PHONY: all deps fixtures build bundle test test-capture room-bench simulate probe run clean
+.PHONY: all deps fixtures build bundle test test-capture test-permissions room-bench simulate probe run clean FORCE
+
+FORCE:
 
 all: build bundle
 
@@ -99,7 +105,12 @@ bundle: $(BUNDLE_STAMP)
 assets/Ascolto.icns: assets/ascolto-app-icon.png scripts/build_app_icon.sh
 	@sh scripts/build_app_icon.sh
 
-$(BUNDLE_STAMP): $(APP_BIN) models/whistle.cact $(RUNTIME_FILES) assets/chatgpt-logo.svg assets/Ascolto.icns $(LOCAL_STT_LIBS) $(wildcard .venv/.ascolto-runtime-ready) Makefile.macos build/echo/SPEEXDSP-LICENSE.txt
+$(SIGN_STAMP): FORCE
+	@mkdir -p $(@D)
+	@printf '%s\n' "$(CODESIGN_IDENTITY)" > $@.tmp
+	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
+
+$(BUNDLE_STAMP): $(APP_BIN) models/whistle.cact $(RUNTIME_FILES) assets/chatgpt-logo.svg assets/Ascolto.icns $(LOCAL_STT_LIBS) $(wildcard .venv/.ascolto-runtime-ready) Makefile.macos build/echo/SPEEXDSP-LICENSE.txt $(SIGN_STAMP)
 	@mkdir -p $(APP_BUNDLE)/Contents/MacOS $(APP_BUNDLE)/Contents/Resources
 	@cp $(APP_BIN) $(APP_BUNDLE)/Contents/MacOS/Ascolto
 	@cp assets/chatgpt-logo.svg $(APP_BUNDLE)/Contents/Resources/
@@ -134,7 +145,7 @@ $(BUNDLE_STAMP): $(APP_BIN) models/whistle.cact $(RUNTIME_FILES) assets/chatgpt-
 		'</plist>' > $(APP_BUNDLE)/Contents/Info.plist
 	# Include the packaging marker in the resource seal on clean builds.
 	@touch $@
-	@codesign --force --deep --sign - $(APP_BUNDLE) || { rm -f "$@"; exit 1; }
+	@codesign --force --deep --sign "$(CODESIGN_IDENTITY)" $(APP_BUNDLE) || { rm -f "$@"; exit 1; }
 	@codesign --verify --deep --strict $(APP_BUNDLE) || { rm -f "$@"; exit 1; }
 
 test: build bundle test-portable test-history
@@ -150,6 +161,10 @@ room-bench: build
 
 test-capture: bundle
 	python3 scripts/test_capture.py
+
+.PHONY: test-permissions
+test-permissions: bundle
+	@sh scripts/test_permissions.sh
 
 simulate: build
 	@test -f tests/fixtures/call_mic.wav || $(MAKE) fixtures

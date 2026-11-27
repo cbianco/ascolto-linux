@@ -1,6 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #import "../src/macos/settings.h"
 #include <math.h>
+#include "ascolto.h"
 #include "ascolto/local_stt.h"
 
 @interface AscoltoSettingsWindow (PreviewTesting)
@@ -72,6 +73,8 @@ int main(int argc, const char **argv) {
         for(int i=0;i<ASCOLTO_LOCAL_MODEL_COUNT;i++){snprintf(localModels.models[i].id,40,"%s",ids[i]);snprintf(localModels.models[i].name,80,"%s",names[i]);snprintf(localModels.models[i].description,160,"%s",descriptions[i]);snprintf(localModels.models[i].hint,64,"%s",hints[i]);localModels.models[i].state=i?ASCOLTO_MODEL_MISSING:ASCOLTO_MODEL_INCLUDED;localModels.models[i].selected=i==0;localModels.models[i].bytes=sizes[i];}
         AscoltoSettingsWindow *controller = [[AscoltoSettingsWindow alloc] initWithOptions:^NSDictionary* {
             return @{@"localModelsFixture":[NSData dataWithBytes:&localModels length:sizeof(localModels)], @"config": @"/tmp/ascolto-settings-preview/config.json", @"output": @"~/Documents/Ascolto", @"automatic": @YES, @"saveAudio": @YES, @"cloudRecap": @NO, @"tts": @NO, @"busy": @NO,
+                     @"microphonePermission": @(ASCOLTO_PERMISSION_GRANTED), @"audioCapturePermission": @(ASCOLTO_PERMISSION_NOT_DETERMINED),
+                     @"accessibilityPermission": @(ASCOLTO_PERMISSION_GRANTED), @"calendarPermission": @(ASCOLTO_PERMISSION_DENIED),
                      @"languageMenu": menu(@"Language"), @"speakersMenu": menu(@"Speakers"), @"micMenu": menu(@"Microphone"), @"sysMenu": menu(@"Call audio")};
         } target:target];
         NSDictionary *profile = @{@"connected": @YES, @"model": @"fixture-model", @"models": @[@{@"id": @"fixture-model", @"name": @"Available model from provider"}], @"transcription_models":@[@{@"id":@"fixture-stt",@"name":@"Dedicated STT model from OpenRouter"}]};
@@ -108,6 +111,21 @@ int main(int argc, const char **argv) {
                             [controller buildPage];
                             verifySignInButton(controller, directory, [theme stringByAppendingString:@"-disconnected"]);
                             [controller setValue:fixture forKey:@"settings"];
+                        }
+                        if ([category isEqual:@"General"]) {
+                            NSButton *mic = [controller valueForKey:@"microphonePermissionButton"];
+                            NSButton *audio = [controller valueForKey:@"audioPermissionButton"];
+                            NSButton *ax = [controller valueForKey:@"accessibilityPermissionButton"];
+                            NSButton *calendar = [controller valueForKey:@"calendarPermissionButton"];
+                            NSCAssert([mic.title isEqual:@"Microphone access: Allowed"] && !mic.enabled, @"Granted microphone must be shown as allowed");
+                            NSCAssert([audio.title isEqual:@"Allow call audio capture…"] && audio.enabled, @"Undetermined call audio must stay actionable");
+                            NSCAssert([ax.title isEqual:@"Accessibility access: Allowed"] && !ax.enabled, @"Granted accessibility must be shown as allowed");
+                            NSCAssert([calendar.title isEqual:@"Calendar access: Open Settings…"] && calendar.enabled, @"Denied calendar must link to settings");
+                            NSCAssert(mic.action == NSSelectorFromString(@"onMicrophonePrivacy:") &&
+                                      audio.action == NSSelectorFromString(@"onRequestSysAudioPermission:") &&
+                                      ax.action == NSSelectorFromString(@"onRequestAccessibility:") &&
+                                      calendar.action == NSSelectorFromString(@"onRequestCalendar:"),
+                                      @"Permission buttons must keep their native request actions");
                         }
                     }];
                 }

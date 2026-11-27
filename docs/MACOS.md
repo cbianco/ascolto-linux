@@ -39,6 +39,12 @@ retention of the compressed final archive. Failed/cancelled jobs retain sources.
 - Diagnostics contain no PCM, transcripts, application titles or calendar details.
   Write asynchronously beside the configuration, rotating at startup above 2 MiB.
   No diagnostic file I/O runs on the UI thread after initialization.
+- Permission actions must invoke the native TCC request before deep-linking;
+  opening a Privacy pane alone creates no record and shows no prompt. Query
+  state without prompting for the Settings labels and disable rows already
+  allowed. Ad-hoc bundles cannot prompt for Screen & System Audio Recording:
+  sign with a stable identity for the normal flow, or add the app manually.
+  Grants are bound to the signing identity, so ad-hoc rebuilds can prompt again.
 
 ## Source boundaries
 
