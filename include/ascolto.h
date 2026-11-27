@@ -97,6 +97,22 @@ void ascolto_macos_query_call_metadata(
 void ascolto_macos_request_accessibility_permission(void);
 void ascolto_macos_request_calendar_permission(void);
 
+/* Permission state is queried without prompting or changing TCC records. */
+typedef enum {
+    ASCOLTO_PERMISSION_NOT_DETERMINED = 0,
+    ASCOLTO_PERMISSION_DENIED,
+    ASCOLTO_PERMISSION_GRANTED,
+    ASCOLTO_PERMISSION_RESTRICTED
+} ascolto_permission_state_t;
+
+ascolto_permission_state_t ascolto_macos_microphone_permission_state(void);
+ascolto_permission_state_t ascolto_macos_audio_capture_permission_state(void);
+ascolto_permission_state_t ascolto_macos_calendar_permission_state(void);
+
+/* Requests microphone consent on the main thread. The capture monitor observes
+   the resulting authorization; denial does not start a capture stream. */
+void ascolto_macos_request_microphone_permission(void);
+
 /* --------------------------------------------------------------------------
  * Whistle (Cactus Compute Needle C Engine) Wrapper
  * -------------------------------------------------------------------------- */
@@ -232,6 +248,10 @@ typedef struct {
     ascolto_config_t config;
     ascolto_app_state_t state;
     bool sys_audio_permission_ok;
+    ascolto_permission_state_t microphone_permission;
+    ascolto_permission_state_t audio_capture_permission;
+    ascolto_permission_state_t accessibility_permission;
+    ascolto_permission_state_t calendar_permission;
     bool mic_hardware_active;
     bool transcription_error;
     float last_mic_rms_db;
@@ -300,6 +320,10 @@ typedef struct ascolto_live_app_s {
     bool manual_stop_for_current_call;
     bool mic_hardware_active;
     bool sys_audio_permission_ok;
+    ascolto_permission_state_t microphone_permission;
+    ascolto_permission_state_t audio_capture_permission;
+    ascolto_permission_state_t accessibility_permission;
+    ascolto_permission_state_t calendar_permission;
     float last_mic_rms_db;
     float last_sys_rms_db;
 
@@ -323,6 +347,10 @@ typedef struct ascolto_live_app_s {
 
 int ascolto_live_app_init(ascolto_live_app_t* app, ascolto_whistle_t* whistle, const char* config_path);
 void ascolto_live_app_free(ascolto_live_app_t* app);
+
+/* Copies current monitor/session state into the UI snapshot. Call off the UI
+   thread without holding app->lock. */
+void ascolto_live_app_publish_snapshot(ascolto_live_app_t* app);
 
 /* State & Menu Bar action handlers (thread-safe) */
 int ascolto_live_app_start_session(ascolto_live_app_t* app, bool is_manual);

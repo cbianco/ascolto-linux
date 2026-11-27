@@ -10,7 +10,20 @@ The commands below describe macOS verification and tooling.
   contain several speakers. Model recognition errors do not become transport
   failures or application text filters.
 - `make test-capture`: opt-in real microphone verification using the actual menu start/stop actions and temporary artifacts. Covers three consecutive manual sessions, a five-second hardware startup delay, and a five-second device-inventory query. Checks menu construction within 100ms, action completion during menu tracking, cache population, responsive timers, and stop actions within 100ms. Requires microphone permission; single-session runs have an 18-second timeout and the three-session run has a 32-second timeout.
-- `make run`: packages, ad-hoc signs (`codesign -s -`), and launches `bin/Ascolto.app`.
+- `make test-permissions`: opt-in verification that the Microphone and call
+  audio actions ask macOS for access instead of only opening System Settings.
+  It drives the real menu actions and checks `tccd` logs; the app quits after a
+  few seconds, dismissing unanswered prompts. On a machine where the permission
+  is already allowed the check passes without exercising the prompt.
+- `make run`: packages, signs with `CODESIGN_IDENTITY` (ad-hoc `-` by
+  default), and launches `bin/Ascolto.app`.
+  Use `make run CODESIGN_IDENTITY="Developer ID Application: Name (TEAMID)"`
+  for normal permission prompts. macOS refuses to prompt ad-hoc builds for
+  Screen & System Audio Recording, and ad-hoc grants are tied to the binary
+  hash, so every rebuild can prompt again. With ad-hoc builds, add the app
+  manually with `+` in System Settings > Privacy & Security > Screen & System
+  Audio Recording. Never keep two copies with the same bundle identifier: TCC
+  resolves one registered path and the others fail code validation.
 - `./bin/ascolto-harness probe-macos`: inspects CoreAudio devices, active `IN`/`OUT` apps, and `Accessibility`/`Calendar` permissions.
 - `./bin/ascolto-harness simulate --mic <wav> --sys <wav> --lang it`: simulates a dual-channel call offline.
 - `./bin/ascolto-harness reprocess <call.m4a> --lang it`: splits and re-transcribes a saved stereo `.m4a` call archive (`Ch1=MIC`, `Ch2=SYS`).
