@@ -1,6 +1,6 @@
 # 17: Search in the live panel
 
-Status: ready-for-agent
+Status: done
 Blocked by: 16
 Spec: ../spec.md
 

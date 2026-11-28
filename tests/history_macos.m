@@ -328,6 +328,26 @@ static NSView *view_with_identifier(NSView *view, NSString *identifier) {
   return nil;
 }
 
+static void collect_views_with_identifier(NSView *view, NSString *identifier,
+                                          NSMutableArray<NSView *> *out) {
+  if ([view.identifier isEqual:identifier])
+    [out addObject:view];
+  for (NSView *child in view.subviews)
+    collect_views_with_identifier(child, identifier, out);
+}
+
+static NSColor *search_highlight_at(NSView *view, NSString *needle) {
+  if (![view isKindOfClass:NSTextField.class])
+    return nil;
+  NSAttributedString *text = [(NSTextField *)view attributedStringValue];
+  NSRange found = [text.string rangeOfString:needle];
+  if (found.location == NSNotFound)
+    return nil;
+  return [text attribute:NSBackgroundColorAttributeName
+                atIndex:found.location
+         effectiveRange:NULL];
+}
+
 static BOOL view_has_text(NSView *view, NSString *text) {
   if ([view isKindOfClass:NSTextField.class] &&
       [[(NSTextField *)view stringValue] containsString:text])
@@ -539,6 +559,231 @@ static void verify_live_panel(AscoltoMenuController *controller,
   assert(!panel.visible);
   /* Closing never ends the recording. */
   assert(app->state == ASCOLTO_STATE_RECORDING);
+  panel.appearance = nil;
+  app->state = ASCOLTO_STATE_IDLE;
+  ascolto_live_app_publish_snapshot(app);
+  if (savedLanguage[0]) setenv("ASCOLTO_UI_LANGUAGE", savedLanguage, 1);
+  else unsetenv("ASCOLTO_UI_LANGUAGE");
+}
+
+/* Search uses the same seam as the panel: the real field editor, the header
+ * arrows and the close controls. Fixture copy follows the design screen. */
+static void clear_live_turns(ascolto_live_app_t *app) {
+  pthread_mutex_lock(&app->live_lock);
+  app->live_text[0] = '\0';
+  pthread_mutex_unlock(&app->live_lock);
+}
+
+static void append_search_turn(ascolto_live_app_t *app, const char *time,
+                               const char *original, const char *translation) {
+  char block[512];
+  snprintf(block, sizeof(block), "[%s] Altri · en\n%s\n→ %s\n\n", time,
+           original, translation);
+  pthread_mutex_lock(&app->live_lock);
+  size_t used = strlen(app->live_text);
+  snprintf(app->live_text + used, sizeof(app->live_text) - used, "%s", block);
+  pthread_mutex_unlock(&app->live_lock);
+}
+
+static void verify_live_panel_search(AscoltoMenuController *controller,
+                                     ascolto_live_app_t *app,
+                                     NSString *previews) {
+  const char *previousLanguage = getenv("ASCOLTO_UI_LANGUAGE");
+  char savedLanguage[16] = {0};
+  if (previousLanguage)
+    snprintf(savedLanguage, sizeof(savedLanguage), "%s", previousLanguage);
+  setenv("ASCOLTO_UI_LANGUAGE", "it", 1);
+  ascolto_live_app_set_live_translation(app, true);
+  [controller rebuildMenu];
+  app->state = ASCOLTO_STATE_RECORDING;
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  app->session_start_epoch_s =
+      (double)now.tv_sec + (double)now.tv_nsec / 1e9 - 754.0;
+  clear_live_turns(app);
+  append_search_turn(app, "00:12", "We should ship the beta next week.",
+                     "Dovremmo rilasciare la beta la prossima settimana.");
+  append_search_turn(app, "00:41", "I need to test the rollback first.",
+                     "Devo prima testare il rollback.");
+  append_search_turn(app, "01:05", "Let’s make a decision by Friday.",
+                     "Prendiamo una decisione entro venerdì.");
+  ascolto_live_app_publish_snapshot(app);
+
+  NSMenuItem *showPanel = find_action(controller.statusMenu, @selector(onShowLivePanel:));
+  assert(showPanel && showPanel.enabled);
+  assert([NSApp sendAction:showPanel.action to:showPanel.target from:showPanel]);
+  AscoltoLivePanel *live = [controller valueForKey:@"livePanel"];
+  NSPanel *panel = live.panel;
+  assert(panel.visible);
+  panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+  [live refresh];
+  [panel.contentView layoutSubtreeIfNeeded];
+
+  NSView *content = panel.contentView;
+  NSButton *search = (NSButton *)view_with_identifier(content, @"liveSearch");
+  assert(search && search.toolTip.length && search.accessibilityLabel.length);
+  /* The panel is still passive until the magnifier is clicked. */
+  assert(!panel.isKeyWindow && NSApp.keyWindow != panel);
+  [search performClick:nil];
+  /* Search takes the keyboard; every other panel control refuses it. */
+  assert(panel.canBecomeKeyWindow);
+  assert(NSApp.activationPolicy == NSApplicationActivationPolicyAccessory);
+  NSView *searchBar = [live valueForKey:@"searchBar"];
+  assert(searchBar && !searchBar.hidden && NSHeight(searchBar.frame) > 40);
+  NSTextField *field = (NSTextField *)[live valueForKey:@"searchField"];
+  NSTextView *editor = (NSTextView *)field.currentEditor;
+  assert(editor && panel.firstResponder == editor);
+  for (NSString *identifier in @[@"liveSearch", @"liveSize", @"liveClose",
+                                 @"livePause", @"liveStop", @"liveLanguage",
+                                 @"liveSearchPrev", @"liveSearchNext",
+                                 @"liveSearchClose", @"liveBack"]) {
+    NSButton *button = (NSButton *)view_with_identifier(content, identifier);
+    if (button) assert(button.refusesFirstResponder);
+  }
+
+  /* Search covers the translation and the original, current match first. */
+  [editor selectAll:nil];
+  [[editor textStorage] replaceCharactersInRange:NSMakeRange(0, editor.string.length)
+                                      withString:@"rollback"];
+  [editor didChangeText];
+  [panel.contentView layoutSubtreeIfNeeded];
+  NSTextField *count = (NSTextField *)view_with_identifier(content, @"liveSearchCount");
+  assert(count && [count.stringValue isEqual:@"1 di 2"]);
+  NSMutableArray<NSView *> *primaries = [NSMutableArray array];
+  NSMutableArray<NSView *> *secondaries = [NSMutableArray array];
+  collect_views_with_identifier(content, @"livePrimary", primaries);
+  collect_views_with_identifier(content, @"liveSecondary", secondaries);
+  assert(primaries.count == 3 && secondaries.count == 3);
+  NSTextField *primary = (NSTextField *)primaries[1];
+  NSTextField *secondary = (NSTextField *)secondaries[1];
+  assert([primary.stringValue isEqual:@"Devo prima testare il rollback."]);
+  assert([secondary.stringValue isEqual:@"I need to test the rollback first."]);
+  NSColor *currentHighlight = search_highlight_at(primary, @"rollback");
+  NSColor *otherHighlight = search_highlight_at(secondary, @"rollback");
+  assert(currentHighlight && otherHighlight &&
+         ![currentHighlight isEqual:otherHighlight]);
+  assert(!search_highlight_at(primaries[0], @"Dovremmo"));
+  [panel.appearance performAsCurrentDrawingAppearance:^{
+    NSColor *current = [currentHighlight colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    NSColor *other = [otherHighlight colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    assert(fabs(current.redComponent - 246.0 / 255.0) < 0.02 &&
+           fabs(current.greenComponent - 198.0 / 255.0) < 0.02 &&
+           fabs(current.blueComponent - 91.0 / 255.0) < 0.02);
+    assert(fabs(other.redComponent - 255.0 / 255.0) < 0.02 &&
+           fabs(other.greenComponent - 241.0 / 255.0) < 0.02 &&
+           fabs(other.blueComponent - 214.0 / 255.0) < 0.02);
+  }];
+  /* The latest-turn box steps aside while matches are highlighted. */
+  for (NSView *view in [[live valueForKey:@"turns"] arrangedSubviews])
+    assert(![[view valueForKey:@"highlighted"] boolValue]);
+  write_panel_preview(live, previews, @"search.png");
+  panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+  [panel.appearance performAsCurrentDrawingAppearance:^{
+    write_panel_preview(live, previews, @"search-dark.png");
+  }];
+  panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+
+  /* The row follows the panel down to its design minimum and back. */
+  [panel setContentSize:NSMakeSize(360, 420)];
+  [panel.contentView layoutSubtreeIfNeeded];
+  NSView *pill = view_with_identifier(content, @"liveSearchBar");
+  NSView *closeSearch = view_with_identifier(content, @"liveSearchClose");
+  assert(NSWidth(pill.frame) == 326);
+  assert(NSMaxX([closeSearch convertRect:closeSearch.bounds toView:content]) < 360);
+  [panel setContentSize:NSMakeSize(420, 560)];
+  [panel.contentView layoutSubtreeIfNeeded];
+  assert(NSWidth(pill.frame) == 386);
+
+  /* Arrows walk the occurrences and wrap. */
+  NSButton *previous = (NSButton *)view_with_identifier(content, @"liveSearchPrev");
+  NSButton *next = (NSButton *)view_with_identifier(content, @"liveSearchNext");
+  assert(previous && next && previous.toolTip.length && previous.accessibilityLabel.length);
+  assert(next.toolTip.length && next.accessibilityLabel.length);
+  [next performClick:nil];
+  count = (NSTextField *)view_with_identifier(content, @"liveSearchCount");
+  assert([count.stringValue isEqual:@"2 di 2"]);
+  [next performClick:nil];
+  count = (NSTextField *)view_with_identifier(content, @"liveSearchCount");
+  assert([count.stringValue isEqual:@"1 di 2"]);
+  [previous performClick:nil];
+  count = (NSTextField *)view_with_identifier(content, @"liveSearchCount");
+  assert([count.stringValue isEqual:@"2 di 2"]);
+
+  /* A query with no occurrence says so and disables the arrows. */
+  [editor selectAll:nil];
+  [[editor textStorage] replaceCharactersInRange:NSMakeRange(0, editor.string.length)
+                                      withString:@"assente"];
+  [editor didChangeText];
+  count = (NSTextField *)view_with_identifier(content, @"liveSearchCount");
+  assert([count.stringValue isEqual:@"Nessun risultato"]);
+  assert(!next.enabled && !previous.enabled);
+
+  /* Auto-follow stops while searching; new turns still arrive. */
+  [editor selectAll:nil];
+  [[editor textStorage] replaceCharactersInRange:NSMakeRange(0, editor.string.length)
+                                      withString:@""];
+  [editor didChangeText];
+  count = (NSTextField *)view_with_identifier(content, @"liveSearchCount");
+  assert([count.stringValue isEqual:@""]);
+  NSScrollView *scroll = [live valueForKey:@"scroll"];
+  NSButton *back = (NSButton *)view_with_identifier(content, @"liveBack");
+  assert(scroll && back && live_panel_at_bottom(scroll) && back.hidden);
+  for (int index = 4; index < 34; index++) {
+    char time[8], original[96], translation[96];
+    snprintf(time, sizeof(time), "%02d:%02d", index / 60, index % 60);
+    snprintf(original, sizeof(original), "Sentence %d about the plan.", index);
+    snprintf(translation, sizeof(translation), "Frase %d sul piano.", index);
+    append_search_turn(app, time, original, translation);
+  }
+  ascolto_live_app_publish_snapshot(app);
+  [live refresh];
+  [panel.contentView layoutSubtreeIfNeeded];
+  assert(!live_panel_at_bottom(scroll) && back.hidden);
+  /* Capture and translation are untouched by the search surface. */
+  assert(app->state == ASCOLTO_STATE_RECORDING);
+  char liveText[16384] = {0};
+  ascolto_live_app_copy_live_state(app, liveText, sizeof(liveText), NULL, 0, NULL, NULL);
+  assert(strstr(liveText, "Frase 33 sul piano.") != NULL);
+  assert(strstr(liveText, "Sentence 33 about the plan.") != NULL);
+  ascolto_live_snapshot_t snapshot;
+  ascolto_live_app_read_snapshot(app, &snapshot);
+  assert(snapshot.config.live_translation && snapshot.state == ASCOLTO_STATE_RECORDING);
+
+  /* Escape closes search and returns focus to the call app. */
+  [editor doCommandBySelector:@selector(cancelOperation:)];
+  assert(searchBar.hidden);
+  assert(panel.visible && !panel.isKeyWindow && NSApp.keyWindow != panel);
+  assert(!field.currentEditor && panel.firstResponder == (NSResponder *)panel);
+  assert(NSApp.activationPolicy == NSApplicationActivationPolicyAccessory);
+  /* Auto-follow resumes after search and the latest turn is highlighted again. */
+  assert(live_panel_at_bottom(scroll) && back.hidden);
+  assert([[[[live valueForKey:@"turns"] arrangedSubviews].lastObject valueForKey:@"highlighted"] boolValue]);
+  count = (NSTextField *)view_with_identifier(content, @"liveSearchCount");
+  assert([count.stringValue isEqual:@""]);
+
+  /* The search close button returns the keyboard too. */
+  [search performClick:nil];
+  assert(!searchBar.hidden && field.currentEditor);
+  NSButton *searchClose = (NSButton *)view_with_identifier(content, @"liveSearchClose");
+  assert(searchClose && searchClose.toolTip.length && searchClose.accessibilityLabel.length);
+  [searchClose performClick:nil];
+  assert(searchBar.hidden && !field.currentEditor && panel.visible);
+
+  /* Closing the panel while searching also gives the keyboard back. */
+  [search performClick:nil];
+  assert(!searchBar.hidden && field.currentEditor);
+  assert(panel.firstResponder == (NSResponder *)field.currentEditor);
+  NSButton *close = (NSButton *)view_with_identifier(content, @"liveClose");
+  assert(close && close.toolTip.length && close.accessibilityLabel.length);
+  [close performClick:nil];
+  assert(!panel.visible && !panel.isKeyWindow && !field.currentEditor);
+  assert(app->state == ASCOLTO_STATE_RECORDING);
+  [NSApp sendAction:showPanel.action to:showPanel.target from:showPanel];
+  assert(panel.visible && !panel.isKeyWindow);
+  searchBar = [live valueForKey:@"searchBar"];
+  assert(searchBar.hidden);
+
+  [close performClick:nil];
   panel.appearance = nil;
   app->state = ASCOLTO_STATE_IDLE;
   ascolto_live_app_publish_snapshot(app);
@@ -815,7 +1060,10 @@ int main(int argc, const char **argv) {
       [mainWindow cancelWorker];
       [original close];
       controller.app = &app;
-      if (!launch) verify_live_panel(controller, &app, panelPreviews);
+      if (!launch) {
+        verify_live_panel(controller, &app, panelPreviews);
+        verify_live_panel_search(controller, &app, panelPreviews);
+      }
       controller.app = NULL;
       /* A changed future output directory must not hide an existing archive
        * reference. */
@@ -834,6 +1082,9 @@ int main(int argc, const char **argv) {
          "build/history-previews/call-list.png written in light Italian appearance");
     puts("Live panel: Altri, large translation, follow/return, missing "
          "language settings link and passive focus PASS");
+    puts("Live panel search: magnifier focus hand-off, count/arrows over "
+         "translation and original, paused auto-follow, Escape/close PASS; "
+         "build/panel-previews/search.png written");
   }
   return 0;
 }

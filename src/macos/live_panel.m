@@ -16,6 +16,53 @@
 @implementation AscoltoLiveTurn
 @end
 
+/* One occurrence of the search query, in the displayed order: translation
+ * first, then the original, as the panel reads. */
+@interface AscoltoLiveSearchMatch : NSObject
+@property (nonatomic, assign) NSUInteger turnIndex;
+@property (nonatomic, copy) NSString* field;
+@property (nonatomic, assign) NSRange range;
+@end
+@implementation AscoltoLiveSearchMatch
+@end
+
+/* Search field: the panel is its delegate for Escape, Return and typing. */
+@interface AscoltoLiveSearchField : NSTextField
+@end
+@implementation AscoltoLiveSearchField
+@end
+
+/* Wrapping turn text. NSTextField keeps the wrap width it had when the string
+ * was set; keep its preferred width on the width the layout gives it. */
+@interface AscoltoLiveTextLabel : NSTextField
+@end
+@implementation AscoltoLiveTextLabel
+- (void)setFrameSize:(NSSize)newSize {
+    [super setFrameSize:newSize];
+    if (newSize.width > 0 && fabs(self.preferredMaxLayoutWidth - newSize.width) > 0.5) {
+        self.preferredMaxLayoutWidth = newSize.width;
+        [self invalidateIntrinsicContentSize];
+    }
+}
+@end
+
+static NSTextField* live_wrapping_label(NSString* text, NSFont* font, NSColor* color) {
+    AscoltoLiveTextLabel* label = [[AscoltoLiveTextLabel alloc] initWithFrame:NSMakeRect(0, 0, 380, 20)];
+    label.stringValue = text ?: @"";
+    label.font = font;
+    label.textColor = color;
+    label.bezeled = NO;
+    label.editable = NO;
+    label.selectable = NO;
+    label.drawsBackground = NO;
+    label.cell.wraps = YES;
+    label.cell.usesSingleLineMode = NO;
+    label.lineBreakMode = NSLineBreakByWordWrapping;
+    label.preferredMaxLayoutWidth = 380;
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    return label;
+}
+
 static NSString* live_trimmed(NSString* text) {
     return [(text ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
 }
@@ -67,6 +114,41 @@ void ascolto_live_last_pair(ascolto_live_app_t* app, NSString** original,
     if (translation) *translation = last.translation;
 }
 
+/* A turn shows its translation only when one exists and the language pack
+ * is installed; search follows what the panel reads. */
+static BOOL live_turn_translated(AscoltoLiveTurn* turn, BOOL languageMissing) {
+    if (languageMissing || !turn.translation.length) return NO;
+    return ![turn.translation isEqualToString:ASTR(@"Translation unavailable")];
+}
+
+static NSArray<AscoltoLiveSearchMatch*>* ascolto_live_search_matches(
+    NSArray<AscoltoLiveTurn*>* turns, NSString* query, BOOL languageMissing) {
+    if (!query.length) return @[];
+    NSMutableArray<AscoltoLiveSearchMatch*>* matches = [NSMutableArray array];
+    NSStringCompareOptions options = NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch;
+    for (NSUInteger turnIndex = 0; turnIndex < turns.count; turnIndex++) {
+        AscoltoLiveTurn* turn = turns[turnIndex];
+        NSArray<NSString*>* fields = live_turn_translated(turn, languageMissing)
+            ? @[@"translation", @"original"] : @[@"original"];
+        for (NSString* field in fields) {
+            NSString* text = [field isEqualToString:@"translation"] ? turn.translation : turn.original;
+            NSRange remaining = NSMakeRange(0, text.length);
+            while (remaining.length) {
+                NSRange found = [text rangeOfString:query options:options range:remaining];
+                if (found.location == NSNotFound) break;
+                AscoltoLiveSearchMatch* match = [AscoltoLiveSearchMatch new];
+                match.turnIndex = turnIndex;
+                match.field = field;
+                match.range = found;
+                [matches addObject:match];
+                remaining.location = NSMaxRange(found);
+                remaining.length = text.length - remaining.location;
+            }
+        }
+    }
+    return matches;
+}
+
 static NSString* ascolto_language_name(NSString* code) {
     NSString* value = live_trimmed(code).lowercaseString;
     if (value.length > 2) value = [value substringToIndex:2];
@@ -98,6 +180,30 @@ static NSColor* live_color(NSInteger light, NSInteger dark) {
 static NSColor* live_surface(void) { return live_color(0xFFFFFF, 0x12211B); }
 static NSColor* live_highlight(void) { return live_color(0xEDF1EA, 0x1A2B23); }
 static NSColor* live_control(void) { return live_color(0xECEDE5, 0x22342B); }
+/* Search highlights: the current occurrence is the strong amber from the
+ * board, the others keep the quiet optional tone. */
+static NSColor* live_search_current(void) { return live_color(0xF6C65B, 0x7A5A12); }
+/* Active magnifier: filled ink in light, inverted in the dark panel. */
+static NSColor* live_search_active_fill(void) { return live_color(0x1C3029, 0xF4F6EF); }
+static NSColor* live_search_active_ink(void) { return live_color(0xFFFFFF, 0x1C3029); }
+static NSColor* live_search_other(void) { return [AscoltoTheme toneFill:AscoltoToneOptional]; }
+
+static NSAttributedString* live_search_attributed(NSString* text, NSFont* font, NSColor* color,
+                                                  NSArray<NSValue*>* ranges, NSIndexSet* current) {
+    NSMutableAttributedString* result =
+        [[NSMutableAttributedString alloc] initWithString:text ?: @"" attributes:@{
+            NSFontAttributeName: font, NSForegroundColorAttributeName: color}];
+    for (NSUInteger index = 0; index < ranges.count; index++) {
+        NSRange range = ranges[index].rangeValue;
+        if (NSMaxRange(range) > result.length) continue;
+        [result addAttributes:@{
+            NSBackgroundColorAttributeName: [current containsIndex:index]
+                ? live_search_current() : live_search_other(),
+            NSForegroundColorAttributeName: AscoltoTheme.ink,
+        } range:range];
+    }
+    return result;
+}
 
 /* Soft separator: full strength in the middle, feathered towards the edges. */
 @interface AscoltoLiveRule : NSView
@@ -131,6 +237,18 @@ static NSColor* live_control(void) { return live_color(0xECEDE5, 0x22342B); }
 @end
 @implementation AscoltoLiveDocument
 - (BOOL)isFlipped { return YES; }
+@end
+
+/* The panel's own responder handles Escape when the search field is not the
+ * first responder, e.g. after clicking a turn or an arrow. */
+@interface AscoltoLivePanelWindow : NSPanel
+@property (nonatomic, copy) void (^cancelHandler)(void);
+@end
+@implementation AscoltoLivePanelWindow
+- (void)cancelOperation:(id)sender {
+    if (self.cancelHandler) self.cancelHandler();
+    else [super cancelOperation:sender];
+}
 @end
 
 /* Borderless button that can carry a quiet fill and a round outline. */
@@ -241,10 +359,11 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     [button setAccessibilityLabel:label];
 }
 
-@interface AscoltoLivePanel () <NSWindowDelegate>
+@interface AscoltoLivePanel () <NSWindowDelegate, NSTextFieldDelegate>
 @property (nonatomic, assign) ascolto_live_app_t* app;
 @property (nonatomic, strong) NSView* header;
 @property (nonatomic, strong) NSView* footer;
+@property (nonatomic, strong) NSView* searchBar;
 @property (nonatomic, strong) NSScrollView* scroll;
 @property (nonatomic, strong) NSStackView* turns;
 @property (nonatomic, strong) NSView* emptyState;
@@ -252,21 +371,50 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
 @property (nonatomic, strong) NSTextField* directionLabel;
 @property (nonatomic, strong) AscoltoFillView* statusDot;
 @property (nonatomic, strong) AscoltoPanelButton* languageButton;
+@property (nonatomic, strong) AscoltoPanelButton* searchButton;
 @property (nonatomic, strong) AscoltoPanelButton* sizeButton;
 @property (nonatomic, strong) AscoltoPanelButton* closeButton;
 @property (nonatomic, strong) AscoltoPanelButton* pauseButton;
 @property (nonatomic, strong) AscoltoPanelButton* stopButton;
+@property (nonatomic, strong) AscoltoPanelButton* searchPrev;
+@property (nonatomic, strong) AscoltoPanelButton* searchNext;
+@property (nonatomic, strong) AscoltoPanelButton* searchClose;
+@property (nonatomic, strong) AscoltoLiveSearchField* searchField;
+@property (nonatomic, strong) NSTextField* searchCount;
+@property (nonatomic, strong) NSLayoutConstraint* searchHeight;
 @property (nonatomic, strong) NSLayoutConstraint* stopWidth;
 @property (nonatomic, strong) NSTextField* footerStatus;
 @property (nonatomic, strong) AscoltoPanelButton* backToLive;
+@property (nonatomic, strong) NSRunningApplication* previousApplication;
+@property (nonatomic, copy) NSString* searchQuery;
+@property (nonatomic, strong) NSArray<AscoltoLiveSearchMatch*>* searchMatches;
+@property (nonatomic, strong) NSArray<NSView*>* turnViews;
 @property (nonatomic, assign) NSInteger renderedTurns;
+@property (nonatomic, assign) NSInteger searchIndex;
+@property (nonatomic, assign) NSInteger renderedSearchIndex;
+@property (nonatomic, assign) NSInteger renderedSearchMatches;
+@property (nonatomic, copy) NSString* renderedSearchQuery;
 @property (nonatomic, assign) BOOL renderedLanguageMissing;
+@property (nonatomic, assign) BOOL renderedSearchActive;
 @property (nonatomic, assign) BOOL languageMissing;
+@property (nonatomic, assign) BOOL searchActive;
 @property (nonatomic, assign) BOOL following;
+@property (nonatomic, assign) BOOL followingBeforeSearch;
 @property (nonatomic, assign) BOOL stopConfirming;
 @property (nonatomic, assign) BOOL adjustingScroll;
 @property (nonatomic, assign) BOOL positioned;
 @property (nonatomic, assign) CGFloat textSize;
+- (void)resetSearch;
+- (void)endSearch;
+- (void)beginSearch;
+- (void)resignSearchFocus;
+- (void)releaseSearchFocus;
+- (void)updateSearchControls;
+- (void)scrollToCurrentMatch;
+- (void)toggleSearch:(id)sender;
+- (void)closeSearch:(id)sender;
+- (void)previousMatch:(id)sender;
+- (void)nextMatch:(id)sender;
 @end
 
 @implementation AscoltoLivePanel
@@ -289,7 +437,7 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     _renderedTurns = -1;
     _following = YES;
 
-    _panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 420, 560)
+    _panel = [[AscoltoLivePanelWindow alloc] initWithContentRect:NSMakeRect(0, 0, 420, 560)
                                         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                                   NSWindowStyleMaskResizable | NSWindowStyleMaskNonactivatingPanel |
                                                   NSWindowStyleMaskFullSizeContentView
@@ -368,6 +516,16 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     language.identifier = @"liveLanguage";
     _languageButton = language;
 
+    _searchButton = [[AscoltoPanelButton alloc] initWithFrame:NSZeroRect];
+    live_panel_configure(_searchButton, @"magnifyingglass", nil, self, @selector(toggleSearch:),
+                         ASTR(@"Search"));
+    _searchButton.image = [AscoltoTheme symbolNamed:@"magnifyingglass" pointSize:15
+                                              weight:NSFontWeightSemibold];
+    _searchButton.fillColor = live_control();
+    _searchButton.cornerRadius = 9;
+    _searchButton.identifier = @"liveSearch";
+    [header addSubview:_searchButton];
+
     AscoltoMissingLanguageSlash* slash = [[AscoltoMissingLanguageSlash alloc] initWithFrame:NSZeroRect];
     slash.translatesAutoresizingMaskIntoConstraints = NO;
     [language addSubview:slash];
@@ -376,6 +534,79 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     NSView* headerRule = [[AscoltoLiveRule alloc] initWithFrame:NSMakeRect(0, 0, 1, 1)];
     headerRule.translatesAutoresizingMaskIntoConstraints = NO;
     [header addSubview:headerRule];
+
+    /* Search row under the header: magnifier, query, count, arrows and close. */
+    NSView* searchBar = [[NSView alloc] initWithFrame:NSZeroRect];
+    searchBar.translatesAutoresizingMaskIntoConstraints = NO;
+    searchBar.hidden = YES;
+    _searchBar = searchBar;
+    [content addSubview:searchBar];
+
+    AscoltoFillView* searchPill = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
+    searchPill.fillColor = live_control();
+    searchPill.cornerRadius = 19;
+    searchPill.translatesAutoresizingMaskIntoConstraints = NO;
+    searchPill.identifier = @"liveSearchBar";
+    [searchBar addSubview:searchPill];
+
+    NSImageView* searchIcon = [[NSImageView alloc] initWithFrame:NSZeroRect];
+    searchIcon.image = [AscoltoTheme symbolNamed:@"magnifyingglass" pointSize:14
+                                            weight:NSFontWeightRegular];
+    searchIcon.contentTintColor = AscoltoTheme.muted;
+    searchIcon.imageScaling = NSImageScaleProportionallyDown;
+    searchIcon.translatesAutoresizingMaskIntoConstraints = NO;
+    [searchPill addSubview:searchIcon];
+
+    AscoltoLiveSearchField* field = [[AscoltoLiveSearchField alloc] initWithFrame:NSZeroRect];
+    field.translatesAutoresizingMaskIntoConstraints = NO;
+    field.bordered = NO;
+    field.drawsBackground = NO;
+    field.focusRingType = NSFocusRingTypeNone;
+    field.font = [NSFont systemFontOfSize:15];
+    field.textColor = AscoltoTheme.ink;
+    field.placeholderString = ASTR(@"Search");
+    field.identifier = @"liveSearchField";
+    field.cell.usesSingleLineMode = YES;
+    field.maximumNumberOfLines = 1;
+    [field setAccessibilityLabel:ASTR(@"Search")];
+    field.delegate = self;
+    _searchField = field;
+    [searchPill addSubview:field];
+    __weak AscoltoLivePanel* weakSelf = self;
+    ((AscoltoLivePanelWindow*)_panel).cancelHandler = ^{ [weakSelf endSearch]; };
+
+    _searchCount = [AscoltoTheme label:@"" font:[NSFont systemFontOfSize:11] color:AscoltoTheme.muted];
+    _searchCount.alignment = NSTextAlignmentRight;
+    _searchCount.maximumNumberOfLines = 1;
+    _searchCount.translatesAutoresizingMaskIntoConstraints = NO;
+    _searchCount.identifier = @"liveSearchCount";
+    [_searchCount setContentHuggingPriority:NSLayoutPriorityRequired
+                              forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [searchPill addSubview:_searchCount];
+
+    _searchPrev = [[AscoltoPanelButton alloc] initWithFrame:NSZeroRect];
+    live_panel_configure(_searchPrev, @"chevron.up", nil, self, @selector(previousMatch:),
+                         ASTR(@"Previous result"));
+    _searchPrev.image = [AscoltoTheme symbolNamed:@"chevron.up" pointSize:11 weight:NSFontWeightSemibold];
+    _searchPrev.contentTintColor = AscoltoTheme.ink;
+    _searchPrev.identifier = @"liveSearchPrev";
+    [searchPill addSubview:_searchPrev];
+
+    _searchNext = [[AscoltoPanelButton alloc] initWithFrame:NSZeroRect];
+    live_panel_configure(_searchNext, @"chevron.down", nil, self, @selector(nextMatch:),
+                         ASTR(@"Next result"));
+    _searchNext.image = [AscoltoTheme symbolNamed:@"chevron.down" pointSize:11 weight:NSFontWeightSemibold];
+    _searchNext.contentTintColor = AscoltoTheme.ink;
+    _searchNext.identifier = @"liveSearchNext";
+    [searchPill addSubview:_searchNext];
+
+    _searchClose = [[AscoltoPanelButton alloc] initWithFrame:NSZeroRect];
+    live_panel_configure(_searchClose, @"xmark", nil, self, @selector(closeSearch:),
+                         ASTR(@"Close search"));
+    _searchClose.image = [AscoltoTheme symbolNamed:@"xmark" pointSize:12 weight:NSFontWeightSemibold];
+    _searchClose.contentTintColor = AscoltoTheme.ink;
+    _searchClose.identifier = @"liveSearchClose";
+    [searchPill addSubview:_searchClose];
 
     /* Turns scroll from below the header to above the footer. */
     _scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
@@ -482,10 +713,10 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
         [dot.heightAnchor constraintEqualToConstant:10],
         [_stateLabel.leadingAnchor constraintEqualToAnchor:dot.trailingAnchor constant:9],
         [_stateLabel.topAnchor constraintEqualToAnchor:header.topAnchor constant:31],
-        [_stateLabel.trailingAnchor constraintLessThanOrEqualToAnchor:_sizeButton.leadingAnchor constant:-8],
+        [_stateLabel.trailingAnchor constraintLessThanOrEqualToAnchor:_searchButton.leadingAnchor constant:-8],
         [_directionLabel.leadingAnchor constraintEqualToAnchor:_stateLabel.leadingAnchor],
         [_directionLabel.topAnchor constraintEqualToAnchor:_stateLabel.bottomAnchor constant:3],
-        [_directionLabel.trailingAnchor constraintLessThanOrEqualToAnchor:_sizeButton.leadingAnchor constant:-8],
+        [_directionLabel.trailingAnchor constraintLessThanOrEqualToAnchor:_searchButton.leadingAnchor constant:-8],
         [_closeButton.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-14],
         [_closeButton.centerYAnchor constraintEqualToAnchor:_stateLabel.centerYAnchor constant:2],
         [_closeButton.widthAnchor constraintEqualToConstant:26],
@@ -494,7 +725,11 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
         [_sizeButton.centerYAnchor constraintEqualToAnchor:_closeButton.centerYAnchor],
         [_sizeButton.widthAnchor constraintEqualToConstant:34],
         [_sizeButton.heightAnchor constraintEqualToConstant:28],
-        [_languageButton.trailingAnchor constraintEqualToAnchor:_sizeButton.leadingAnchor constant:-8],
+        [_searchButton.trailingAnchor constraintEqualToAnchor:_sizeButton.leadingAnchor constant:-6],
+        [_searchButton.centerYAnchor constraintEqualToAnchor:_sizeButton.centerYAnchor],
+        [_searchButton.widthAnchor constraintEqualToConstant:32],
+        [_searchButton.heightAnchor constraintEqualToConstant:30],
+        [_languageButton.trailingAnchor constraintEqualToAnchor:_searchButton.leadingAnchor constant:-6],
         [_languageButton.centerYAnchor constraintEqualToAnchor:_sizeButton.centerYAnchor],
         [_languageButton.widthAnchor constraintEqualToConstant:32],
         [_languageButton.heightAnchor constraintEqualToConstant:28],
@@ -508,8 +743,36 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
         [headerRule.heightAnchor constraintEqualToConstant:1],
         [_scroll.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
         [_scroll.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
-        [_scroll.topAnchor constraintEqualToAnchor:header.bottomAnchor],
+        [_scroll.topAnchor constraintEqualToAnchor:searchBar.bottomAnchor],
         [_scroll.bottomAnchor constraintEqualToAnchor:footer.topAnchor],
+        [searchBar.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+        [searchBar.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+        [searchBar.topAnchor constraintEqualToAnchor:header.bottomAnchor],
+        [searchPill.leadingAnchor constraintEqualToAnchor:searchBar.leadingAnchor constant:17],
+        [searchPill.trailingAnchor constraintEqualToAnchor:searchBar.trailingAnchor constant:-17],
+        [searchPill.topAnchor constraintEqualToAnchor:searchBar.topAnchor constant:9],
+        [searchPill.heightAnchor constraintEqualToConstant:38],
+        [searchIcon.leadingAnchor constraintEqualToAnchor:searchPill.leadingAnchor constant:8],
+        [searchIcon.centerYAnchor constraintEqualToAnchor:searchPill.centerYAnchor],
+        [searchIcon.widthAnchor constraintEqualToConstant:16],
+        [searchIcon.heightAnchor constraintEqualToConstant:16],
+        [field.leadingAnchor constraintEqualToAnchor:searchIcon.trailingAnchor constant:10],
+        [field.trailingAnchor constraintEqualToAnchor:_searchCount.leadingAnchor constant:-10],
+        [field.centerYAnchor constraintEqualToAnchor:searchPill.centerYAnchor],
+        [_searchCount.trailingAnchor constraintEqualToAnchor:_searchPrev.leadingAnchor constant:-9],
+        [_searchCount.centerYAnchor constraintEqualToAnchor:searchPill.centerYAnchor],
+        [_searchPrev.trailingAnchor constraintEqualToAnchor:_searchNext.leadingAnchor],
+        [_searchPrev.centerYAnchor constraintEqualToAnchor:searchPill.centerYAnchor],
+        [_searchPrev.widthAnchor constraintEqualToConstant:24],
+        [_searchPrev.heightAnchor constraintEqualToConstant:24],
+        [_searchNext.trailingAnchor constraintEqualToAnchor:_searchClose.leadingAnchor constant:-10],
+        [_searchNext.centerYAnchor constraintEqualToAnchor:searchPill.centerYAnchor],
+        [_searchNext.widthAnchor constraintEqualToConstant:24],
+        [_searchNext.heightAnchor constraintEqualToConstant:24],
+        [_searchClose.trailingAnchor constraintEqualToAnchor:searchPill.trailingAnchor constant:-13],
+        [_searchClose.centerYAnchor constraintEqualToAnchor:searchPill.centerYAnchor],
+        [_searchClose.widthAnchor constraintEqualToConstant:24],
+        [_searchClose.heightAnchor constraintEqualToConstant:24],
         [_turns.leadingAnchor constraintEqualToAnchor:document.leadingAnchor constant:8],
         [_turns.trailingAnchor constraintEqualToAnchor:document.trailingAnchor constant:-8],
         [_turns.topAnchor constraintEqualToAnchor:document.topAnchor constant:13],
@@ -548,6 +811,8 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     ]];
     _stopWidth = [_stopButton.widthAnchor constraintEqualToConstant:34];
     _stopWidth.active = YES;
+    _searchHeight = [searchBar.heightAnchor constraintEqualToConstant:0];
+    _searchHeight.active = YES;
     [self updateFooter];
     return self;
 }
@@ -563,6 +828,7 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     }
     _following = YES;
     _stopConfirming = NO;
+    [self resetSearch];
     /* orderFrontRegardless never makes the panel key: the call app keeps focus. */
     [_panel orderFrontRegardless];
     [self refresh];
@@ -571,6 +837,8 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
 
 - (void)hide {
     _stopConfirming = NO;
+    [self resetSearch];
+    [self resignSearchFocus];
     [self updateFooter];
     [_panel orderOut:nil];
 }
@@ -578,12 +846,152 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
 - (void)windowWillClose:(NSNotification*)notification {
     (void)notification;
     _stopConfirming = NO;
+    [self resetSearch];
+    [self resignSearchFocus];
     [self updateFooter];
 }
 
 - (void)closePanel:(id)sender {
     (void)sender;
     [self hide];
+}
+
+- (void)resetSearch {
+    _searchActive = NO;
+    _searchQuery = @"";
+    _searchMatches = @[];
+    _searchIndex = 0;
+    _searchCount.stringValue = @"";
+    [_searchField setStringValue:@""];
+    _searchBar.hidden = YES;
+    _searchHeight.constant = 0;
+    /* The header control stops reading as active. */
+    _searchButton.fillColor = live_control();
+    _searchButton.contentTintColor = AscoltoTheme.muted;
+    _renderedTurns = -1;
+    _renderedSearchActive = NO;
+    _renderedSearchIndex = -1;
+    _renderedSearchMatches = 0;
+}
+
+- (void)releaseSearchFocus {
+    [_panel makeFirstResponder:nil];
+    if (!_panel.isKeyWindow) return;
+    /* A nonactivating panel keeps keyboard focus until it leaves the screen;
+     * ordering it back in returns focus to the call app without activating
+     * Ascolto. */
+    [_panel orderOut:nil];
+    [_panel orderFrontRegardless];
+}
+
+- (void)endSearch {
+    if (!_searchActive) return;
+    [self resetSearch];
+    _following = _followingBeforeSearch;
+    [self resignSearchFocus];
+    [self releaseSearchFocus];
+    [self refresh];
+    if (_following) [self scrollToBottom];
+    _backToLive.hidden = _following || [self isAtBottom];
+}
+
+- (void)beginSearch {
+    if (_searchActive) return;
+    _searchActive = YES;
+    _followingBeforeSearch = _following;
+    _searchQuery = @"";
+    _searchIndex = 0;
+    [_searchField setStringValue:@""];
+    _searchBar.hidden = NO;
+    _searchHeight.constant = 47;
+    _searchButton.fillColor = live_search_active_fill();
+    _searchButton.contentTintColor = live_search_active_ink();
+    _renderedTurns = -1;
+    [self refresh];
+    /* Search is the one deliberate focus hand-off: activate so the field can
+     * take the keyboard, then give it back on Escape or close. */
+    if (!_previousApplication)
+        _previousApplication = NSWorkspace.sharedWorkspace.frontmostApplication;
+    [NSApp activateIgnoringOtherApps:YES];
+    [_panel makeKeyWindow];
+    [_panel makeFirstResponder:_searchField];
+}
+
+- (void)resignSearchFocus {
+    [_panel makeFirstResponder:nil];
+    NSRunningApplication* previous = _previousApplication;
+    _previousApplication = nil;
+    /* Give focus back only while search still holds it; if the user moved to
+     * another app meanwhile, leave that app alone. */
+    if (!NSApp.isActive || !previous) return;
+    if (previous.processIdentifier != NSProcessInfo.processInfo.processIdentifier)
+        [previous activateWithOptions:0];
+}
+
+- (void)toggleSearch:(id)sender {
+    (void)sender;
+    if (_searchActive) [self endSearch];
+    else [self beginSearch];
+}
+
+- (void)closeSearch:(id)sender {
+    (void)sender;
+    [self endSearch];
+}
+
+- (void)previousMatch:(id)sender {
+    (void)sender;
+    if (!_searchMatches.count) return;
+    _searchIndex = (_searchIndex + (NSInteger)_searchMatches.count - 1) %
+                   (NSInteger)_searchMatches.count;
+    [self refresh];
+}
+
+- (void)nextMatch:(id)sender {
+    (void)sender;
+    if (!_searchMatches.count) return;
+    _searchIndex = (_searchIndex + 1) % (NSInteger)_searchMatches.count;
+    [self refresh];
+}
+
+- (void)updateSearchControls {
+    NSUInteger total = _searchMatches.count;
+    if (!_searchActive || !_searchQuery.length) _searchCount.stringValue = @"";
+    else if (!total) _searchCount.stringValue = ASTR(@"No results");
+    else _searchCount.stringValue = [NSString stringWithFormat:ASTR(@"%lu of %lu"),
+                                     (unsigned long)(_searchIndex + 1), (unsigned long)total];
+    _searchPrev.enabled = total > 0;
+    _searchNext.enabled = total > 0;
+}
+
+- (void)scrollToCurrentMatch {
+    if (!_searchActive || !_searchMatches.count) return;
+    AscoltoLiveSearchMatch* match = _searchMatches[_searchIndex];
+    if (match.turnIndex >= _turnViews.count) return;
+    NSView* view = _turnViews[match.turnIndex];
+    [view scrollRectToVisible:NSInsetRect(view.bounds, 0, -8)];
+}
+
+- (void)controlTextDidChange:(NSNotification*)notification {
+    if (notification.object != _searchField) return;
+    _searchQuery = [_searchField.stringValue copy];
+    _searchIndex = 0;
+    [self refresh];
+}
+
+- (BOOL)control:(NSControl*)control textView:(NSTextView*)textView
+    doCommandBySelector:(SEL)command {
+    (void)textView;
+    if (control != _searchField) return NO;
+    if (command == @selector(cancelOperation:)) {
+        [self endSearch];
+        return YES;
+    }
+    if (command == @selector(insertNewline:)) {
+        [self nextMatch:nil];
+        return YES;
+    }
+    return NO;
 }
 
 - (void)cycleTextSize:(id)sender {
@@ -674,7 +1082,8 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     return ASTR(@"Waiting");
 }
 
-- (AscoltoLiveTurnView*)turnView:(AscoltoLiveTurn*)turn highlighted:(BOOL)highlighted {
+- (AscoltoLiveTurnView*)turnView:(AscoltoLiveTurn*)turn index:(NSUInteger)index
+                       highlighted:(BOOL)highlighted {
     AscoltoLiveTurnView* view = [[AscoltoLiveTurnView alloc] initWithFrame:NSZeroRect];
     view.highlighted = highlighted;
     view.translatesAutoresizingMaskIntoConstraints = NO;
@@ -689,23 +1098,52 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     head.spacing = 8;
 
     NSString* unavailable = ASTR(@"Translation unavailable");
-    BOOL translated = !_languageMissing && turn.translation.length &&
-                      ![turn.translation isEqualToString:unavailable];
+    BOOL translated = live_turn_translated(turn, _languageMissing);
     NSString* primary = translated ? turn.translation : turn.original;
     /* Original only is quieter than a translation, as in the design. */
     NSFont* mainFont = _languageMissing
         ? [NSFont systemFontOfSize:MAX(11, _textSize - 2) weight:NSFontWeightRegular]
         : [NSFont systemFontOfSize:_textSize weight:NSFontWeightSemibold];
-    NSTextField* main = [AscoltoTheme label:primary ?: @"" font:mainFont color:AscoltoTheme.ink];
+    NSFont* secondaryFont = [AscoltoTheme captionFont];
+
+    NSMutableArray<NSValue*>* primaryRanges = [NSMutableArray array];
+    NSMutableArray<NSValue*>* secondaryRanges = [NSMutableArray array];
+    NSMutableIndexSet* primaryCurrent = [NSMutableIndexSet indexSet];
+    NSMutableIndexSet* secondaryCurrent = [NSMutableIndexSet indexSet];
+    if (_searchActive) {
+        for (NSUInteger matchIndex = 0; matchIndex < _searchMatches.count; matchIndex++) {
+            AscoltoLiveSearchMatch* match = _searchMatches[matchIndex];
+            if (match.turnIndex != index) continue;
+            BOOL current = (NSInteger)matchIndex == _searchIndex;
+            BOOL isPrimary = [match.field isEqualToString:@"translation"]
+                ? translated : !translated;
+            if (isPrimary) {
+                if (current) [primaryCurrent addIndex:primaryRanges.count];
+                [primaryRanges addObject:[NSValue valueWithRange:match.range]];
+            } else {
+                if (current) [secondaryCurrent addIndex:secondaryRanges.count];
+                [secondaryRanges addObject:[NSValue valueWithRange:match.range]];
+            }
+        }
+    }
+
+    NSTextField* main = live_wrapping_label(primary, mainFont, AscoltoTheme.ink);
     main.identifier = @"livePrimary";
+    if (primaryRanges.count)
+        main.attributedStringValue = live_search_attributed(primary, mainFont, AscoltoTheme.ink,
+                                                            primaryRanges, primaryCurrent);
 
     NSMutableArray<NSView*>* lines = [NSMutableArray arrayWithObjects:head, main, nil];
     if (translated && turn.original.length) {
-        NSTextField* original = [AscoltoTheme label:turn.original font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
+        NSTextField* original = live_wrapping_label(turn.original, secondaryFont, AscoltoTheme.muted);
         original.identifier = @"liveSecondary";
+        if (secondaryRanges.count)
+            original.attributedStringValue = live_search_attributed(turn.original, secondaryFont,
+                                                                   AscoltoTheme.muted, secondaryRanges,
+                                                                   secondaryCurrent);
         [lines addObject:original];
     } else if (!translated && !_languageMissing) {
-        NSTextField* note = [AscoltoTheme label:unavailable font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
+        NSTextField* note = live_wrapping_label(unavailable, [AscoltoTheme captionFont], AscoltoTheme.muted);
         note.identifier = @"liveNote";
         [lines addObject:note];
     }
@@ -730,13 +1168,17 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
         [_turns removeArrangedSubview:view];
         [view removeFromSuperview];
     }
+    NSMutableArray<NSView*>* views = [NSMutableArray array];
     for (NSUInteger index = 0; index < turns.count; index++) {
-        /* The missing-language view reads original only, without the latest box. */
-        BOOL highlighted = !_languageMissing && index + 1 == turns.count;
-        AscoltoLiveTurnView* view = [self turnView:turns[index] highlighted:highlighted];
+        /* The missing-language view reads original only, without the latest
+         * box; search keeps the amber highlights on their own. */
+        BOOL highlighted = !_languageMissing && !_searchActive && index + 1 == turns.count;
+        AscoltoLiveTurnView* view = [self turnView:turns[index] index:index highlighted:highlighted];
         [_turns addArrangedSubview:view];
         [view.widthAnchor constraintEqualToAnchor:_turns.widthAnchor].active = YES;
+        [views addObject:view];
     }
+    _turnViews = views;
 }
 
 - (BOOL)isAtBottom {
@@ -758,7 +1200,7 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
 
 - (void)clipBoundsChanged:(NSNotification*)notification {
     (void)notification;
-    if (_adjustingScroll) return;
+    if (_adjustingScroll || _searchActive) return;
     BOOL atBottom = [self isAtBottom];
     _following = atBottom;
     _backToLive.hidden = atBottom;
@@ -789,18 +1231,33 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     [self refreshPauseButton:&snapshot];
     [self updateFooter];
 
-    BOOL rerender = (NSInteger)turns.count != _renderedTurns || languageMissing != _renderedLanguageMissing;
+    _searchMatches = ascolto_live_search_matches(turns, _searchQuery, languageMissing);
+    if ((NSInteger)_searchMatches.count <= _searchIndex)
+        _searchIndex = MAX(0, (NSInteger)_searchMatches.count - 1);
+    [self updateSearchControls];
+
+    BOOL searchChanged = _searchActive != _renderedSearchActive ||
+        (_searchActive && (![(_searchQuery ?: @"") isEqualToString:(_renderedSearchQuery ?: @"")] ||
+                           _searchIndex != _renderedSearchIndex ||
+                           (NSInteger)_searchMatches.count != _renderedSearchMatches));
+    BOOL rerender = (NSInteger)turns.count != _renderedTurns ||
+                    languageMissing != _renderedLanguageMissing || searchChanged;
     if (rerender) {
         _renderedTurns = (NSInteger)turns.count;
         _renderedLanguageMissing = languageMissing;
+        _renderedSearchActive = _searchActive;
+        _renderedSearchQuery = [_searchQuery copy];
+        _renderedSearchIndex = _searchIndex;
+        _renderedSearchMatches = (NSInteger)_searchMatches.count;
         _adjustingScroll = YES;
         [self renderTurns:turns];
         [_panel.contentView layoutSubtreeIfNeeded];
-        if (_following) [self scrollToBottom];
+        if (_following && !_searchActive) [self scrollToBottom];
+        if (_searchActive) [self scrollToCurrentMatch];
         _adjustingScroll = NO;
     }
     _emptyState.hidden = turns.count > 0;
-    _backToLive.hidden = _following;
+    _backToLive.hidden = _following || [self isAtBottom] || _searchActive;
 }
 
 @end

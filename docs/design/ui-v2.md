@@ -90,6 +90,9 @@ This note holds the rules the screens do not show.
 - Missing language: no box, a crossed translation icon in the header that opens
   Settings, subtitle "Solo originale".
 - Scrolling back stops auto-follow and shows "Torna al live".
+- The magnifier opens a search row. Search covers the original and the
+  translation, highlights matches and counts them ("1 di 2") with previous and
+  next arrows.
 - The panel never takes focus on its own. Clicking search takes keyboard focus;
   Escape or close returns it to the call app. Auto-follow stops while searching.
 - Screen sharing exclusion is best effort: "Escluso dalla condivisione quando

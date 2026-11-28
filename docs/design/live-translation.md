@@ -20,6 +20,12 @@ Bergamot fallback are not implemented yet.
   follows system light/dark appearance, and never takes keyboard focus on its
   own. It is hidden from screen sharing where macOS permits and stays open after
   stop. Scrolling back stops auto-follow and offers `Torna al live`.
+- The magnifier opens a search row under the header. Search covers the live
+  translation and the original, highlights every occurrence and shows the
+  current match as `1 di 2` with previous/next arrows. Opening search is the
+  one deliberate keyboard hand-off: the field takes focus, auto-follow pauses
+  while it is open, and Escape or closing search/panel returns focus to the call
+  app. Capture and translation continue unchanged.
 - Live speaker labels are provisional and are corrected once at stop by a final
   pass over the stored turn embeddings. They are independent of post-call
   speaker numbering.
