@@ -1,0 +1,329 @@
+#include "ascolto/live_translation.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int checks;
+
+#define CHECK(x) do { \
+    if (!(x)) { fprintf(stderr, "live translation check failed at %d: %s\n", __LINE__, #x); exit(1); } \
+    checks++; \
+} while (0)
+
+static void tone(float *samples, int start, int count) {
+    for (int i = 0; i < count; i++)
+        samples[start + i] = 0.1f * sinf(2.0f * 3.14159265358979323846f * 440.0f * (float)i / 16000.0f);
+}
+
+typedef struct {
+    int turns;
+    int counts[8];
+    double starts[8], ends[8];
+    float peak[8];
+} turn_log_t;
+
+static void on_turn(const float *pcm, int count, double start_s, double end_s, void *ctx) {
+    turn_log_t *log = ctx;
+    if (log->turns >= 8) return;
+    int index = log->turns++;
+    log->counts[index] = count;
+    log->starts[index] = start_s;
+    log->ends[index] = end_s;
+    float peak = 0;
+    for (int i = 0; i < count; i++) {
+        float value = fabsf(pcm[i]);
+        if (value > peak) peak = value;
+    }
+    log->peak[index] = peak;
+}
+
+static void feed_chunks(ascolto_live_vad_t *vad, const float *samples, int count,
+                        int chunk, turn_log_t *log) {
+    for (int position = 0; position < count; position += chunk) {
+        int n = count - position;
+        if (n > chunk) n = chunk;
+        ascolto_live_vad_feed(vad, samples + position, n, on_turn, log);
+    }
+}
+
+static void test_vad_one_turn(void) {
+    const int total = ASCOLTO_SAMPLE_RATE * 2;
+    float *samples = calloc((size_t)total, sizeof(float));
+    CHECK(samples);
+    tone(samples, ASCOLTO_SAMPLE_RATE / 2, ASCOLTO_SAMPLE_RATE);
+    ascolto_live_vad_config_t config = ascolto_live_vad_default_config();
+    ascolto_live_vad_t *vad = ascolto_live_vad_create(&config);
+    CHECK(vad);
+    turn_log_t log = {0};
+    feed_chunks(vad, samples, total, 123, &log);
+    ascolto_live_vad_flush(vad, on_turn, &log);
+    CHECK(log.turns == 1);
+    CHECK(log.starts[0] > 0.33 && log.starts[0] < 0.44);
+    CHECK(log.ends[0] > 1.52 && log.ends[0] < 1.70);
+    CHECK(log.counts[0] > ASCOLTO_SAMPLE_RATE && log.counts[0] < ASCOLTO_SAMPLE_RATE * 3 / 2);
+    CHECK(log.peak[0] > 0.05f);
+    ascolto_live_vad_destroy(vad);
+    free(samples);
+}
+
+static void test_vad_max_turn(void) {
+    const int total = ASCOLTO_SAMPLE_RATE * 3;
+    float *samples = calloc((size_t)total, sizeof(float));
+    CHECK(samples);
+    tone(samples, 0, total);
+    ascolto_live_vad_config_t config = ascolto_live_vad_default_config();
+    config.max_turn_s = 1.0;
+    ascolto_live_vad_t *vad = ascolto_live_vad_create(&config);
+    CHECK(vad);
+    turn_log_t log = {0};
+    feed_chunks(vad, samples, total, 320, &log);
+    ascolto_live_vad_flush(vad, on_turn, &log);
+    CHECK(log.turns >= 2);
+    for (int i = 0; i < log.turns; i++) {
+        CHECK(log.ends[i] > log.starts[i]);
+        CHECK(log.ends[i] - log.starts[i] <= 1.2);
+        if (i) CHECK(log.starts[i] >= log.ends[i - 1] - 0.02);
+    }
+    ascolto_live_vad_destroy(vad);
+    free(samples);
+}
+
+static void test_vad_short_blip(void) {
+    const int total = ASCOLTO_SAMPLE_RATE;
+    float *samples = calloc((size_t)total, sizeof(float));
+    CHECK(samples);
+    tone(samples, 100, ASCOLTO_SAMPLE_RATE / 10);
+    ascolto_live_vad_t *vad = ascolto_live_vad_create(NULL);
+    CHECK(vad);
+    turn_log_t log = {0};
+    feed_chunks(vad, samples, total, 160, &log);
+    ascolto_live_vad_flush(vad, on_turn, &log);
+    CHECK(log.turns == 0);
+    ascolto_live_vad_destroy(vad);
+    free(samples);
+}
+
+static void test_vad_flush(void) {
+    const int total = ASCOLTO_SAMPLE_RATE;
+    float *samples = calloc((size_t)total, sizeof(float));
+    CHECK(samples);
+    tone(samples, 0, total);
+    ascolto_live_vad_t *vad = ascolto_live_vad_create(NULL);
+    CHECK(vad);
+    turn_log_t log = {0};
+    feed_chunks(vad, samples, total, 500, &log);
+    CHECK(log.turns == 0);
+    ascolto_live_vad_flush(vad, on_turn, &log);
+    CHECK(log.turns == 1);
+    CHECK(log.starts[0] >= 0 && log.starts[0] < 0.02);
+    CHECK(log.ends[0] > 0.98 && log.ends[0] < 1.18);
+    ascolto_live_vad_destroy(vad);
+    free(samples);
+}
+
+static void test_queue(void) {
+    ascolto_live_queue_t *queue = ascolto_live_queue_create(10);
+    CHECK(queue);
+    float input[16], output[16];
+    for (int i = 0; i < 12; i++) input[i] = (float)i;
+    CHECK(ascolto_live_queue_push(queue, input, 12) == 10);
+    CHECK(ascolto_live_queue_available(queue) == 10);
+    CHECK(ascolto_live_queue_dropped(queue) == 2);
+    CHECK(ascolto_live_queue_pop(queue, output, 4) == 4);
+    for (int i = 0; i < 4; i++) CHECK(output[i] == (float)i);
+    CHECK(ascolto_live_queue_available(queue) == 6);
+    for (int i = 0; i < 5; i++) input[i] = 100.0f + (float)i;
+    CHECK(ascolto_live_queue_push(queue, input, 5) == 4);
+    CHECK(ascolto_live_queue_dropped(queue) == 3);
+    CHECK(ascolto_live_queue_pop(queue, output, 16) == 10);
+    CHECK(output[0] == 4.0f && output[5] == 9.0f && output[6] == 100.0f && output[9] == 103.0f);
+    ascolto_live_queue_reset(queue);
+    CHECK(ascolto_live_queue_available(queue) == 0);
+    ascolto_live_queue_destroy(queue);
+}
+
+static void test_sentences(void) {
+    char segments[ASCOLTO_TRANSLATION_SEGMENTS_MAX][ASCOLTO_TRANSLATION_SEGMENT_MAX];
+    int count = ascolto_translation_split_sentences("Hello. How are you? Fine!", segments,
+                                                    ASCOLTO_TRANSLATION_SEGMENTS_MAX);
+    CHECK(count == 3);
+    CHECK(strcmp(segments[0], "Hello.") == 0);
+    CHECK(strcmp(segments[1], "How are you?") == 0);
+    CHECK(strcmp(segments[2], "Fine!") == 0);
+
+    count = ascolto_translation_split_sentences("No punctuation here", segments,
+                                                ASCOLTO_TRANSLATION_SEGMENTS_MAX);
+    CHECK(count == 1);
+    CHECK(strcmp(segments[0], "No punctuation here") == 0);
+
+    count = ascolto_translation_split_sentences("  One.  Two.  ", segments,
+                                                ASCOLTO_TRANSLATION_SEGMENTS_MAX);
+    CHECK(count == 2);
+    CHECK(strcmp(segments[0], "One.") == 0);
+    CHECK(strcmp(segments[1], "Two.") == 0);
+
+    CHECK(ascolto_translation_split_sentences("", segments,
+                                              ASCOLTO_TRANSLATION_SEGMENTS_MAX) == 0);
+
+    char long_text[900];
+    memset(long_text, 'a', sizeof(long_text));
+    long_text[400] = ' ';
+    long_text[401] = 'b';
+    long_text[sizeof(long_text) - 1] = '\0';
+    count = ascolto_translation_split_sentences(long_text, segments,
+                                                ASCOLTO_TRANSLATION_SEGMENTS_MAX);
+    CHECK(count == 2);
+    for (int i = 0; i < count; i++)
+        CHECK(strlen(segments[i]) < ASCOLTO_TRANSLATION_SEGMENT_MAX);
+}
+
+
+typedef struct {
+    int transcribe_calls;
+    int translate_calls;
+    int captions;
+    int fail_on_translate;
+    char source[2048];
+    char translated[4096];
+    char language[16];
+    bool translated_ok;
+    double start_s, end_s;
+} pipeline_log_t;
+
+static int fake_transcribe(void *ctx, const float *pcm, int count, char *text,
+                           size_t text_cap, char *language, size_t language_cap) {
+    (void)pcm; (void)count;
+    pipeline_log_t *log = ctx;
+    log->transcribe_calls++;
+    snprintf(text, text_cap, "Hello. How are you?");
+    snprintf(language, language_cap, "en");
+    return 0;
+}
+
+static int fake_translate(void *ctx, const char *text, const char *source_language,
+                          char *translated, size_t translated_cap, char *error,
+                          size_t error_cap) {
+    (void)source_language; (void)error; (void)error_cap;
+    pipeline_log_t *log = ctx;
+    log->translate_calls++;
+    if (log->fail_on_translate == log->translate_calls) return -1;
+    snprintf(translated, translated_cap, "%s",
+             strncmp(text, "Hello", 5) == 0 ? "Ciao." : "Come stai?");
+    return 0;
+}
+
+static void fake_caption(void *ctx, double start_s, double end_s, const char *source,
+                         const char *translated, const char *language, bool translated_ok) {
+    pipeline_log_t *log = ctx;
+    log->captions++;
+    log->start_s = start_s;
+    log->end_s = end_s;
+    snprintf(log->source, sizeof(log->source), "%s", source);
+    snprintf(log->translated, sizeof(log->translated), "%s", translated);
+    snprintf(log->language, sizeof(log->language), "%s", language);
+    log->translated_ok = translated_ok;
+}
+
+static void test_pipeline(void) {
+    const int total = ASCOLTO_SAMPLE_RATE * 3 / 2;
+    float *samples = calloc((size_t)total, sizeof(float));
+    CHECK(samples);
+    tone(samples, 0, ASCOLTO_SAMPLE_RATE);
+    pipeline_log_t log = {0};
+    ascolto_live_pipeline_t *pipeline = ascolto_live_pipeline_create(
+        NULL, fake_transcribe, fake_translate, fake_caption, &log);
+    CHECK(pipeline);
+    ascolto_live_pipeline_feed(pipeline, samples, total);
+    ascolto_live_pipeline_flush(pipeline);
+    CHECK(log.transcribe_calls == 1);
+    CHECK(log.translate_calls == 2);
+    CHECK(log.captions == 1);
+    CHECK(strcmp(log.source, "Hello. How are you?") == 0);
+    CHECK(strcmp(log.translated, "Ciao. Come stai?") == 0);
+    CHECK(strcmp(log.language, "en") == 0);
+    CHECK(log.translated_ok);
+    CHECK(log.start_s >= 0.0 && log.start_s < 0.02);
+    CHECK(log.end_s > 1.0 && log.end_s < 1.2);
+    ascolto_live_pipeline_destroy(pipeline);
+    free(samples);
+}
+
+static void test_pipeline_translation_failure(void) {
+    const int total = ASCOLTO_SAMPLE_RATE;
+    float *samples = calloc((size_t)total, sizeof(float));
+    CHECK(samples);
+    tone(samples, 0, total);
+    pipeline_log_t log = {0};
+    log.fail_on_translate = 2;
+    ascolto_live_pipeline_t *pipeline = ascolto_live_pipeline_create(
+        NULL, fake_transcribe, fake_translate, fake_caption, &log);
+    CHECK(pipeline);
+    ascolto_live_pipeline_feed(pipeline, samples, total);
+    ascolto_live_pipeline_flush(pipeline);
+    CHECK(log.captions == 1);
+    CHECK(!log.translated_ok);
+    CHECK(log.translated[0] == '\0');
+    CHECK(strcmp(log.source, "Hello. How are you?") == 0);
+    ascolto_live_pipeline_destroy(pipeline);
+    free(samples);
+}
+
+
+static void test_worker(void) {
+    const int total = ASCOLTO_SAMPLE_RATE * 3 / 2;
+    float *samples = calloc((size_t)total, sizeof(float));
+    CHECK(samples);
+    tone(samples, 0, ASCOLTO_SAMPLE_RATE);
+    pipeline_log_t log = {0};
+    ascolto_live_worker_t *worker = ascolto_live_worker_create(
+        NULL, ASCOLTO_SAMPLE_RATE * 3, fake_transcribe, fake_translate, fake_caption, &log);
+    CHECK(worker);
+    CHECK(ascolto_live_worker_start(worker) == 0);
+    CHECK(ascolto_live_worker_start(worker) != 0);
+    for (int position = 0; position < total; position += 97) {
+        int n = total - position;
+        if (n > 97) n = 97;
+        CHECK(ascolto_live_worker_feed(worker, samples + position, n) == n);
+    }
+    ascolto_live_worker_stop(worker);
+    CHECK(log.captions == 1);
+    CHECK(strcmp(log.translated, "Ciao. Come stai?") == 0);
+    CHECK(ascolto_live_worker_dropped(worker) == 0);
+    ascolto_live_worker_destroy(worker);
+    free(samples);
+}
+
+static void test_worker_overflow(void) {
+    const int total = ASCOLTO_SAMPLE_RATE;
+    float *samples = calloc((size_t)total, sizeof(float));
+    CHECK(samples);
+    tone(samples, 0, total);
+    pipeline_log_t log = {0};
+    ascolto_live_worker_t *worker = ascolto_live_worker_create(
+        NULL, ASCOLTO_FRAME_SAMPLES, fake_transcribe, fake_translate, fake_caption, &log);
+    CHECK(worker);
+    CHECK(ascolto_live_worker_feed(worker, samples, total) == ASCOLTO_FRAME_SAMPLES);
+    CHECK(ascolto_live_worker_dropped(worker) == (uint64_t)(total - ASCOLTO_FRAME_SAMPLES));
+    CHECK(ascolto_live_worker_start(worker) == 0);
+    ascolto_live_worker_stop(worker);
+    CHECK(log.captions == 0);
+    ascolto_live_worker_destroy(worker);
+    free(samples);
+}
+
+int main(void) {
+    test_vad_one_turn();
+    test_vad_max_turn();
+    test_vad_short_blip();
+    test_vad_flush();
+    test_queue();
+    test_sentences();
+    test_pipeline();
+    test_pipeline_translation_failure();
+    test_worker();
+    test_worker_overflow();
+    printf("Live translation checks: %d\n", checks);
+    return 0;
+}
