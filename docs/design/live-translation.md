@@ -17,8 +17,9 @@ Bergamot fallback are not implemented yet.
   global shortcut `Option-Command-L` toggle it; a small `IT` badge shows that it
   is active.
 - The floating panel is non-activating, resizable, scrollable for the whole call,
-  remembers its frame and follows system light/dark appearance. It is hidden
-  from screen sharing where macOS permits and stays open after stop.
+  follows system light/dark appearance, and never takes keyboard focus on its
+  own. It is hidden from screen sharing where macOS permits and stays open after
+  stop. Scrolling back stops auto-follow and offers `Torna al live`.
 - Live speaker labels are provisional and are corrected once at stop by a final
   pass over the stored turn embeddings. They are independent of post-call
   speaker numbering.
@@ -51,7 +52,8 @@ The app targets Italian as the target language. Multiple source languages may be
 enabled; auto-detection selects the model per turn. A manual source-language
 override is available. Turns already in Italian are shown without translation.
 If a detected language has no installed model, the original remains and the
-panel shows `model not installed`; nothing is downloaded during a call.
+panel shows a crossed translation icon that opens Settings plus the subtitle
+`Solo originale`; nothing is downloaded during a call.
 
 ## Pipeline
 

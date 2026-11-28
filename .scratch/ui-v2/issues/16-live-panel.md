@@ -1,6 +1,6 @@
 # 16: Live panel redesign
 
-Status: ready-for-agent
+Status: done
 Blocked by: None (can start immediately)
 Spec: ../spec.md
 

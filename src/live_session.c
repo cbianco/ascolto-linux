@@ -545,12 +545,14 @@ void ascolto_live_app_set_live_translation(ascolto_live_app_t* app, bool enabled
 }
 
 void ascolto_live_app_copy_live_state(ascolto_live_app_t* app, char* text, size_t text_cap,
-                                      char* status, size_t status_cap, bool* active) {
+                                      char* status, size_t status_cap, bool* active,
+                                      bool* language_missing) {
     if (!app) return;
     pthread_mutex_lock(&app->live_lock);
     if (text && text_cap) snprintf(text, text_cap, "%s", app->live_text);
     if (status && status_cap) snprintf(status, status_cap, "%s", app->live_status);
     if (active) *active = app->live_active;
+    if (language_missing) *language_missing = app->live_language_missing;
     pthread_mutex_unlock(&app->live_lock);
 }
 

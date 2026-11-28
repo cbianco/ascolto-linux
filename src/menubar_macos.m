@@ -8,6 +8,7 @@
 #import "macos/settings.h"
 #import "macos/activity.h"
 #import "macos/app_icon.h"
+#import "macos/live_panel.h"
 #import "theme.h"
 #import "strings.h"
 #import "onboarding.h"
@@ -18,233 +19,6 @@ static NSString* menu_text(const char* text) {
     return text ? ([NSString stringWithUTF8String:text] ?: @"") : @"";
 }
 
-
-@interface AscoltoLiveTurn : NSObject
-@property NSString* time;
-@property NSString* speaker;
-@property NSString* language;
-@property NSString* original;
-@property NSString* translation;
-@end
-@implementation AscoltoLiveTurn
-@end
-
-static NSArray<AscoltoLiveTurn*>* ascolto_parse_live_turns(NSString* text) {
-    NSMutableArray<AscoltoLiveTurn*>* turns = [NSMutableArray array];
-    for (NSString* block in [text ?: @"" componentsSeparatedByString:@"\n\n"]) {
-        NSArray<NSString*>* lines = [block componentsSeparatedByString:@"\n"];
-        if (!lines.count) continue;
-        NSString* header = lines.firstObject;
-        if (![header hasPrefix:@"["]) continue;
-        AscoltoLiveTurn* turn = [AscoltoLiveTurn new];
-        NSRange close = [header rangeOfString:@"]"];
-        NSRange arrow = [header rangeOfString:@"→"];
-        if (close.location != NSNotFound) {
-            turn.time = [header substringWithRange:NSMakeRange(1, close.location - 1)];
-            NSRange rest = NSMakeRange(close.location + 1, header.length - close.location - 1);
-            if (arrow.location != NSNotFound && arrow.location > rest.location) {
-                turn.speaker = [[header substringWithRange:rest] componentsSeparatedByString:@"·"].firstObject;
-                turn.language = [[header substringFromIndex:arrow.location + 1] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-            } else {
-                turn.speaker = [header substringWithRange:rest];
-            }
-            turn.speaker = [turn.speaker stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-        }
-        NSMutableArray<NSString*>* body = [NSMutableArray array];
-        for (NSUInteger index = 1; index < lines.count; index++) {
-            NSString* line = lines[index];
-            if ([line hasPrefix:@"→"]) {
-                turn.translation = [[line substringFromIndex:1] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-            } else if (line.length) {
-                [body addObject:line];
-            }
-        }
-        turn.original = [body componentsJoinedByString:@" "];
-        [turns addObject:turn];
-    }
-    return turns;
-}
-
-@interface AscoltoLivePanel : NSObject <NSWindowDelegate>
-@property (nonatomic, strong) NSPanel* panel;
-@property (nonatomic, strong) NSStackView* turns;
-@property (nonatomic, strong) NSTextField* statusLabel;
-@property (nonatomic, strong) NSTextField* footer;
-@property (nonatomic, strong) NSView* statusDot;
-@property (nonatomic, assign) ascolto_live_app_t* app;
-@property (nonatomic, assign) NSInteger renderedTurns;
-@property (nonatomic, assign) CGFloat textSize;
-- (instancetype)initWithApp:(ascolto_live_app_t*)app;
-- (void)show;
-- (void)hide;
-- (void)refresh;
-@end
-
-@implementation AscoltoLivePanel
-
-- (instancetype)initWithApp:(ascolto_live_app_t*)app {
-    self = [super init];
-    if (!self) return nil;
-    _app = app;
-    NSInteger size = [NSUserDefaults.standardUserDefaults integerForKey:@"livePanelTextSize"];
-    _textSize = size == 0 ? 12 : size == 2 ? 16 : 14;
-    _panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 560, 460)
-                                        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                                                  NSWindowStyleMaskResizable | NSWindowStyleMaskNonactivatingPanel
-                                          backing:NSBackingStoreBuffered
-                                            defer:NO];
-    _panel.title = ASTR(@"Live translation");
-    _panel.level = NSFloatingWindowLevel;
-    _panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
-                                NSWindowCollectionBehaviorFullScreenAuxiliary;
-    _panel.hidesOnDeactivate = NO;
-    _panel.becomesKeyOnlyIfNeeded = YES;
-    _panel.releasedWhenClosed = NO;
-    _panel.delegate = self;
-    _panel.sharingType = [NSUserDefaults.standardUserDefaults boolForKey:@"livePanelHideOnShare"] ? NSWindowSharingNone : NSWindowSharingReadOnly;
-
-    NSView* content = _panel.contentView;
-    content.wantsLayer = YES;
-
-    NSTextField* title = [AscoltoTheme label:ASTR(@"Live translation") font:[AscoltoTheme semiboldFontOfSize:14] color:AscoltoTheme.ink];
-    title.frame = NSMakeRect(20, 424, 240, 20);
-    title.autoresizingMask = NSViewMaxYMargin;
-    [content addSubview:title];
-    NSTextField* subtitle = [AscoltoTheme label:@"Inglese → Italiano" font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
-    subtitle.frame = NSMakeRect(20, 404, 240, 18);
-    subtitle.autoresizingMask = NSViewMaxYMargin;
-    [content addSubview:subtitle];
-
-    AscoltoFillView* statusDot = [[AscoltoFillView alloc] initWithFrame:NSMakeRect(20, 380, 8, 8)];
-    statusDot.cornerRadius = 4;
-    statusDot.fillColor = AscoltoTheme.muted;
-    _statusDot = statusDot;
-    [content addSubview:_statusDot];
-    _statusLabel = [AscoltoTheme label:ASTR(@"Waiting") font:[AscoltoTheme mediumFontOfSize:11] color:AscoltoTheme.muted];
-    _statusLabel.frame = NSMakeRect(34, 373, 300, 18);
-    [content addSubview:_statusLabel];
-    NSTextField* privacy = [AscoltoTheme label:ASTR(@"Not shared") font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
-    privacy.alignment = NSTextAlignmentRight;
-    privacy.frame = NSMakeRect(360, 373, 180, 18);
-    privacy.autoresizingMask = NSViewMinXMargin;
-    [content addSubview:privacy];
-
-    NSScrollView* scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 34, 560, 330)];
-    scroll.hasVerticalScroller = YES;
-    scroll.autohidesScrollers = YES;
-    scroll.drawsBackground = NO;
-    scroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    NSView* document = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 560, 330)];
-    document.translatesAutoresizingMaskIntoConstraints = NO;
-    _turns = [[NSStackView alloc] initWithFrame:NSZeroRect];
-    _turns.orientation = NSUserInterfaceLayoutOrientationVertical;
-    _turns.alignment = NSLayoutAttributeLeading;
-    _turns.spacing = 14;
-    _turns.translatesAutoresizingMaskIntoConstraints = NO;
-    [document addSubview:_turns];
-    [NSLayoutConstraint activateConstraints:@[
-        [_turns.leadingAnchor constraintEqualToAnchor:document.leadingAnchor constant:20],
-        [_turns.trailingAnchor constraintEqualToAnchor:document.trailingAnchor constant:-20],
-        [_turns.topAnchor constraintEqualToAnchor:document.topAnchor constant:12],
-        [_turns.bottomAnchor constraintEqualToAnchor:document.bottomAnchor constant:-12],
-        [document.widthAnchor constraintEqualToAnchor:scroll.contentView.widthAnchor],
-    ]];
-    scroll.documentView = document;
-    [content addSubview:scroll];
-
-    _footer = [AscoltoTheme label:@"—" font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
-    _footer.frame = NSMakeRect(20, 8, 520, 18);
-    _footer.autoresizingMask = NSViewWidthSizable;
-    [content addSubview:_footer];
-    return self;
-}
-
-- (void)show {
-    [_panel orderFrontRegardless];
-    [self refresh];
-}
-
-- (void)hide {
-    [_panel orderOut:nil];
-}
-
-- (void)windowWillClose:(NSNotification*)notification {
-    (void)notification;
-}
-
-- (void)refresh {
-    char text[16384] = {0};
-    char status[128] = {0};
-    bool active = false;
-    ascolto_live_app_copy_live_state(_app, text, sizeof(text), status, sizeof(status), &active);
-    NSString* statusText = status[0] ? [NSString stringWithUTF8String:status] : nil;
-    _statusLabel.stringValue = statusText.length ? statusText : ASTR(@"Waiting");
-    _statusLabel.textColor = active ? [AscoltoTheme toneInk:AscoltoToneSuccess] : AscoltoTheme.muted;
-    ((AscoltoFillView*)_statusDot).fillColor = active ? [AscoltoTheme toneInk:AscoltoToneSuccess] : AscoltoTheme.muted;
-
-    NSArray<AscoltoLiveTurn*>* turns = ascolto_parse_live_turns(text[0] ? [NSString stringWithUTF8String:text] : nil);
-    _footer.stringValue = turns.count ? [NSString stringWithFormat:ASTR(@"Whole call · %d turns"), (int)turns.count] : ASTR(@"The call started, but nobody has spoken yet.");
-    if ((NSInteger)turns.count == _renderedTurns) return;
-    _renderedTurns = turns.count;
-    for (NSView* view in _turns.arrangedSubviews.copy) {
-        [_turns removeArrangedSubview:view];
-        [view removeFromSuperview];
-    }
-    if (!turns.count) {
-        NSTextField* empty = [AscoltoTheme label:ASTR(@"The call started, but nobody has spoken yet.") font:[AscoltoTheme bodyFont] color:AscoltoTheme.muted];
-        [_turns addArrangedSubview:empty];
-        [empty.widthAnchor constraintEqualToAnchor:_turns.widthAnchor].active = YES;
-    }
-    for (NSUInteger index = 0; index < turns.count; index++) {
-        AscoltoLiveTurn* turn = turns[index];
-        NSMutableArray<NSView*>* views = [NSMutableArray array];
-        AscoltoStatusPill* chip = [AscoltoTheme statusPill:(turn.speaker.length ? turn.speaker.uppercaseString : [NSString stringWithFormat:ASTR(@"SPEAKER %d"), (int)(index + 1)]) tone:AscoltoToneNeutral];
-        chip.label.font = [AscoltoTheme microFont];
-        chip.cornerRadius = 10;
-        [chip.heightAnchor constraintEqualToConstant:20].active = YES;
-        [chip.widthAnchor constraintGreaterThanOrEqualToConstant:86].active = YES;
-        NSTextField* time = [AscoltoTheme label:turn.time ?: @"" font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
-        NSStackView* header = [NSStackView stackViewWithViews:@[chip, time]];
-        header.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-        header.spacing = 8;
-        [views addObject:header];
-        if (turn.original.length) {
-            NSTextField* original = [AscoltoTheme label:turn.original font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
-            [views addObject:original];
-        }
-        NSString* translated = turn.translation.length ? turn.translation : ASTR(@"Translation unavailable");
-        NSTextField* translation = [AscoltoTheme label:translated font:[NSFont systemFontOfSize:_textSize weight:NSFontWeightMedium]
-                                                  color:turn.translation.length ? AscoltoTheme.ink : AscoltoTheme.muted];
-        [views addObject:translation];
-        NSStackView* block = [NSStackView stackViewWithViews:views];
-        block.orientation = NSUserInterfaceLayoutOrientationVertical;
-        block.alignment = NSLayoutAttributeLeading;
-        block.spacing = 4;
-        [_turns addArrangedSubview:block];
-        [block.widthAnchor constraintEqualToAnchor:_turns.widthAnchor].active = YES;
-        if (index + 1 < turns.count) {
-            NSView* rule = [AscoltoTheme ruleView];
-            [rule.heightAnchor constraintEqualToConstant:1].active = YES;
-            [_turns addArrangedSubview:rule];
-            [rule.widthAnchor constraintEqualToAnchor:_turns.widthAnchor].active = YES;
-        }
-    }
-    [_panel.contentView layoutSubtreeIfNeeded];
-}
-
-@end
-
-
-static void ascolto_live_last_pair(ascolto_live_app_t* app, NSString** original, NSString** translation, NSString** status) {
-    char text[16384] = {0};
-    char state[128] = {0};
-    bool active = false;
-    ascolto_live_app_copy_live_state(app, text, sizeof(text), state, sizeof(state), &active);
-    if (status) *status = state[0] ? [NSString stringWithUTF8String:state] : nil;
-    AscoltoLiveTurn* last = ascolto_parse_live_turns(text[0] ? [NSString stringWithUTF8String:text] : nil).lastObject;
-    if (original) *original = last.original;
-    if (translation) *translation = last.translation;
-}
 
 @interface AscoltoMenuController : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @property (nonatomic, assign) ascolto_live_app_t* app;
@@ -810,7 +584,24 @@ static void ascolto_live_last_pair(ascolto_live_app_t* app, NSString** original,
 }
 
 - (void)showLivePanel {
-    if (!self.livePanel) self.livePanel = [[AscoltoLivePanel alloc] initWithApp:_app];
+    if (!self.livePanel) {
+        self.livePanel = [[AscoltoLivePanel alloc] initWithApp:_app];
+        __weak AscoltoMenuController* weakSelf = self;
+        self.livePanel.openLiveSettings = ^{
+            AscoltoMenuController* owner = weakSelf;
+            if (!owner) return;
+            [owner prepareSettings];
+            [owner.settingsWindow showSection:@"Live translation"];
+        };
+        self.livePanel.togglePause = ^{
+            AscoltoMenuController* owner = weakSelf;
+            if (owner) [owner onTogglePause:nil];
+        };
+        self.livePanel.stopRecording = ^{
+            AscoltoMenuController* owner = weakSelf;
+            if (owner) [owner onStopRecording:nil];
+        };
+    }
     [self.livePanel show];
 }
 
@@ -894,6 +685,17 @@ static void ascolto_live_last_pair(ascolto_live_app_t* app, NSString** original,
         } else {
             ascolto_live_app_start_session(app, true);
         }
+    }];
+}
+
+/* The live panel's stop button always ends the current session; it never
+   starts one, so a second click on Termina? cannot open a new call. */
+- (void)onStopRecording:(id)sender {
+    (void)sender;
+    if (_sessionTransitionPending || _terminationPending) return;
+    _recordingTransitionPending = YES;
+    [self performSessionAction:^(ascolto_live_app_t* app) {
+        ascolto_live_app_stop_session(app);
     }];
 }
 

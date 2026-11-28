@@ -13,7 +13,7 @@ records what is implemented, where it lives and what remains.
 | Foundations 1–3 | `src/macos/theme.{h,m}`: surface, ink, rule, status and live tokens, 4 px spacing, 10/14 pt radii, SF Pro scale. Dark variants keep the same semantics. |
 | Onboarding 1–5 | `src/macos/onboarding.m`: 960×653 welcome, 1080×640 permission/listening/ready steps, 640×600 AI step, progress dashes, real TCC requests, live-translation switch, IT/EN toggle. |
 | Calls 1–3 | `src/macos/calls.m`: large search field, one card per call grouped by day, setup banner and Settings badge while a required permission is missing, empty state, call detail with Recap/Transcript/Translation/Activity tabs. Reads one row per call through `src/macos/history.m`; local retranscription versions stay inside their source call. |
-| Live panel 1–2 | `AscoltoLivePanel` in `src/menubar_macos.m`: grouped turns (speaker chip, time, quiet original, prominent translation), status row, whole-call footer, text size, best-effort screen-sharing exclusion, stay-open preference. |
+| Live panel 1–2 | `src/macos/live_panel.m`: header with state, elapsed time, direction, text size and close; turns with `Altri`, large translation and small original; footer with pause and confirmed stop away from close; waiting, scrolled-back and missing-language states. Best-effort screen-sharing exclusion and stay-open preference. |
 | Settings 1–4 | `src/macos/settings_pages.inc`: card layout for General, AI providers, Transcription, Live translation, Recording and Storage, with a second-level settings sidebar. Existing controls absent from the compact boards keep their own cards. |
 | Menu bar 1 | `rebuildMenu` in `src/menubar_macos.m`: state header, start/stop, live translation, open window, latest phrase, local queue, Activity, settings, quit; archive and permission recovery in one submenu. |
 
@@ -48,6 +48,10 @@ and tests.
   `build/history-previews/call-list.png`.
 - `make test-activity` and `make test-history` keep the window, Activity and
   archive regressions green.
+- `make test-history` also renders the real live panel at 420×560 into
+  `build/panel-previews/` for the active, scrolled-back, waiting,
+  missing-language, stop-confirmation and dark states, so the design board can
+  be compared without a real call. Preview files are not source artifacts.
 
 ## Open items
 
@@ -61,4 +65,11 @@ and tests.
 - Bergamot fallback before macOS 26 and forcing a source language from the panel
   remain future work.
 - Live speaker chips use `Altri` until post-call labels are available.
+- The v2 live panel lives in `src/macos/live_panel.m` and is covered by
+  `make test-history`: speakers read `Altri`, the translation is prominent over
+  the original, scrolling back stops following with a `Torna al live` action,
+  a missing language pack shows a header icon that opens Settings and keeps the
+  original in a quieter body style, and showing the panel never makes it key.
+  The panel opens at the medium text size (14/16/18 pt cycle) and follows the
+  design palette in light and dark appearance.
 - No real-microphone review of the redesigned surfaces has been recorded yet.

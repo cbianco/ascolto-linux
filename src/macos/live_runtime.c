@@ -149,6 +149,13 @@ static int transcribe_cb(void *context, const float *pcm, int count,
     return 0;
 }
 
+static void mark_language_missing(ascolto_live_runtime_t *runtime, bool missing) {
+    if (!runtime) return;
+    pthread_mutex_lock(&runtime->app->live_lock);
+    runtime->app->live_language_missing = missing;
+    pthread_mutex_unlock(&runtime->app->live_lock);
+}
+
 static int translate_cb(void *context, const char *text, const char *source_language,
                         char *translated, size_t translated_cap,
                         char *error, size_t error_cap) {
@@ -162,9 +169,16 @@ static int translate_cb(void *context, const char *text, const char *source_lang
         if (error && error_cap) snprintf(error, error_cap, "translator_unavailable");
         return -1;
     }
-    return ascolto_translation_translate(runtime->translator, text,
-                                         source_language && source_language[0] ? source_language : "en",
-                                         "it", translated, translated_cap, error, error_cap);
+    int rc = ascolto_translation_translate(runtime->translator, text,
+                                           source_language && source_language[0] ? source_language : "en",
+                                           "it", translated, translated_cap, error, error_cap);
+    /* A missing pack keeps the original readable; the panel explains it once.
+       A later successful turn clears the badge when the pack became usable. */
+    if (rc == ASCOLTO_TRANSLATION_NOT_INSTALLED || rc == ASCOLTO_TRANSLATION_UNSUPPORTED)
+        mark_language_missing(runtime, true);
+    else if (rc == ASCOLTO_TRANSLATION_OK)
+        mark_language_missing(runtime, false);
+    return rc;
 }
 
 static void caption_cb(void *context, double start_s, double end_s,
@@ -207,6 +221,7 @@ ascolto_live_runtime_t *ascolto_live_runtime_start(ascolto_live_app_t *app) {
     }
     pthread_mutex_lock(&app->live_lock);
     app->live_active = true;
+    app->live_language_missing = false;
     app->live_text[0] = '\0';
     snprintf(app->live_status, sizeof(app->live_status), "%s",
              runtime->translator ? "Traduzione live attiva" : "Motore di traduzione non disponibile");
@@ -241,6 +256,7 @@ void ascolto_live_runtime_stop(ascolto_live_runtime_t *runtime) {
     if (runtime->md) fclose(runtime->md);
     pthread_mutex_lock(&runtime->app->live_lock);
     runtime->app->live_active = false;
+    runtime->app->live_language_missing = false;
     snprintf(runtime->app->live_status, sizeof(runtime->app->live_status), "Traduzione live terminata");
     pthread_mutex_unlock(&runtime->app->live_lock);
     free(runtime);

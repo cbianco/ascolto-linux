@@ -60,6 +60,10 @@ Preview hooks: `ASCOLTO_UI_LANGUAGE=it|en` pins the copy,
 `ASCOLTO_ONBOARDING_STEP=0…4` opens a wizard step and
 `ASCOLTO_SKIP_ONBOARDING=1` bypasses the first-run wizard. See
 [the redesign implementation](design/redesign.md).
+`make test-history` also writes PNG previews of the real live panel at 420×560
+to `build/panel-previews/` (active, scrolled back, waiting, missing language,
+stop confirmation and dark appearance, Italian copy) for comparison with the
+design board.
 See [LOCAL_STT.md](LOCAL_STT.md) for opt-in native runtime and production-pipeline
 verification with preinstalled weights and synthetic speech.
 

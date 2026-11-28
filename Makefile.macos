@@ -20,7 +20,7 @@ SESSION_SRCS := src/deferred_store.c src/macos/deferred.c src/local_stt.c src/da
                 src/live_session.c src/live_translation.c src/macos/live_runtime.c src/macos/translation.c src/macos/transcript.c src/capture_buffer.c src/audio_processing.c src/echo.c
 CAPTURE_SRCS := src/capture_macos.c
 OFFLINE_SRCS := src/wav_audio.c tests/capture_buffer_verify.c src/simulated_monitor.c src/vad.c src/session.c src/room_bench.c
-APP_SRCS := src/macos/retranscribe.c $(SESSION_SRCS) $(CAPTURE_SRCS) src/macos/control.m src/macos/settings.m src/macos/activity.m src/macos/theme.m src/macos/strings.m src/macos/history.m src/macos/calls.m src/macos/onboarding.m src/menubar_macos.m src/app_main.c
+APP_SRCS := src/macos/retranscribe.c $(SESSION_SRCS) $(CAPTURE_SRCS) src/macos/control.m src/macos/settings.m src/macos/activity.m src/macos/theme.m src/macos/strings.m src/macos/history.m src/macos/calls.m src/macos/live_panel.m src/macos/onboarding.m src/menubar_macos.m src/app_main.c
 HARNESS_SRCS := $(SESSION_SRCS) $(CAPTURE_SRCS) $(OFFLINE_SRCS) src/harness_main.c
 REGRESSION_SRCS := $(SESSION_SRCS) tests/regression_main.c
 CONTROL_TEST_SRCS := $(SESSION_SRCS) src/macos/control.m tests/control_main.m

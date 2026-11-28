@@ -306,6 +306,7 @@ typedef struct ascolto_live_app_s {
     ascolto_live_snapshot_t snapshot;
     struct ascolto_live_runtime *live_runtime;
     bool live_active;
+    bool live_language_missing; /* macOS translation pack absent or pair unsupported */
     char live_status[128];
     char live_text[16384];
     ascolto_macos_capture_t* capture;
@@ -367,7 +368,7 @@ void ascolto_live_app_set_paused(ascolto_live_app_t* app, bool paused);
 void ascolto_live_app_set_auto_trigger(ascolto_live_app_t* app, bool enabled);
 void ascolto_live_app_set_save_audio(ascolto_live_app_t* app, bool enabled);
 void ascolto_live_app_set_live_translation(ascolto_live_app_t* app, bool enabled);
-void ascolto_live_app_copy_live_state(ascolto_live_app_t* app, char* text, size_t text_cap, char* status, size_t status_cap, bool* active);
+void ascolto_live_app_copy_live_state(ascolto_live_app_t* app, char* text, size_t text_cap, char* status, size_t status_cap, bool* active, bool* language_missing);
 void ascolto_live_app_set_cloud_recap(ascolto_live_app_t* app, bool enabled);
 void ascolto_live_app_set_recap_tts(ascolto_live_app_t* app, bool enabled);
 int ascolto_recap_start(const ascolto_config_t* config, const char* md_path, bool mp3_only, bool prepare_only);

@@ -5,12 +5,14 @@
 #import "../src/macos/calls.h"
 #import "../src/macos/history.h"
 #import "../src/macos/strings.h"
+#import "../src/macos/live_panel.h"
 #include <assert.h>
 #include <math.h>
 #include <sqlite3.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Exercise the production menu builder without starting a status item, capture
@@ -315,8 +317,244 @@ static int64_t seed_calls(const char *directory, int64_t *week_session) {
   return version;
 }
 
-int main(void) {
+static NSView *view_with_identifier(NSView *view, NSString *identifier) {
+  if ([view.identifier isEqual:identifier])
+    return view;
+  for (NSView *child in view.subviews) {
+    NSView *found = view_with_identifier(child, identifier);
+    if (found)
+      return found;
+  }
+  return nil;
+}
+
+static BOOL view_has_text(NSView *view, NSString *text) {
+  if ([view isKindOfClass:NSTextField.class] &&
+      [[(NSTextField *)view stringValue] containsString:text])
+    return YES;
+  if ([view isKindOfClass:NSButton.class] &&
+      ([[(NSButton *)view title] containsString:text] ||
+       [[(NSButton *)view attributedTitle].string containsString:text]))
+    return YES;
+  for (NSView *child in view.subviews)
+    if (view_has_text(child, text))
+      return YES;
+  return NO;
+}
+
+static BOOL live_panel_at_bottom(NSScrollView *scroll) {
+  CGFloat maximum = MAX(0, NSHeight(scroll.documentView.frame) - NSHeight(scroll.contentView.bounds));
+  return NSMinY(scroll.contentView.bounds) >= maximum - 2;
+}
+
+/* Write the real panel content at the design size so it can be compared with
+ * the reference screenshots. */
+static void write_panel_preview(AscoltoLivePanel *live, NSString *directory,
+                                NSString *name) {
+  NSPanel *panel = live.panel;
+  NSView *content = panel.contentView;
+  [content layoutSubtreeIfNeeded];
+  [panel displayIfNeeded];
+  [content displayIfNeeded];
+  assert(NSWidth(content.bounds) == 420 && NSHeight(content.bounds) == 560);
+  NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc]
+      initWithBitmapDataPlanes:NULL
+                    pixelsWide:420
+                    pixelsHigh:560
+                 bitsPerSample:8
+               samplesPerPixel:4
+                      hasAlpha:YES
+                      isPlanar:NO
+                colorSpaceName:NSDeviceRGBColorSpace
+                   bytesPerRow:0
+                  bitsPerPixel:0];
+  [content cacheDisplayInRect:content.bounds toBitmapImageRep:bitmap];
+  NSString *path = [directory stringByAppendingPathComponent:name];
+  assert([[bitmap representationUsingType:NSBitmapImageFileTypePNG
+                              properties:@{}] writeToFile:path atomically:YES]);
+}
+
+static void append_live_turn(ascolto_live_app_t *app, int index) {
+  char block[256];
+  snprintf(block, sizeof(block),
+           "[%02d:%02d] Altri · en\nEnglish sentence %d about the rollback.\n→ Frase italiana %d sul rollback.\n\n",
+           index / 60, index % 60, index, index);
+  pthread_mutex_lock(&app->live_lock);
+  size_t used = strlen(app->live_text);
+  snprintf(app->live_text + used, sizeof(app->live_text) - used, "%s", block);
+  pthread_mutex_unlock(&app->live_lock);
+}
+
+/* The panel is part of the agreed seam: the real app driven through its
+ * floating window. Assertions cover what a user sees and the actions that
+ * change the session or the settings window. */
+static void verify_live_panel(AscoltoMenuController *controller,
+                              ascolto_live_app_t *app, NSString *previews) {
+  const char *previousLanguage = getenv("ASCOLTO_UI_LANGUAGE");
+  char savedLanguage[16] = {0};
+  if (previousLanguage)
+    snprintf(savedLanguage, sizeof(savedLanguage), "%s", previousLanguage);
+  setenv("ASCOLTO_UI_LANGUAGE", "it", 1);
+  /* Enable the surface while idle, then open it through the menu action. */
+  ascolto_live_app_set_live_translation(app, true);
+  [controller rebuildMenu];
+  NSMenuItem *showPanel = find_action(controller.statusMenu, @selector(onShowLivePanel:));
+  assert(showPanel && showPanel.enabled);
+  app->state = ASCOLTO_STATE_RECORDING;
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  app->session_start_epoch_s = (double)now.tv_sec + (double)now.tv_nsec / 1e9 - 8.0;
+  ascolto_live_app_publish_snapshot(app);
+
+  /* The panel opens at the medium text size from the design. */
+  [NSUserDefaults.standardUserDefaults removeObjectForKey:@"livePanelTextSize"];
+  assert(NSApp.activationPolicy == NSApplicationActivationPolicyAccessory);
+  assert([NSApp sendAction:showPanel.action to:showPanel.target from:showPanel]);
+  AscoltoLivePanel *live = [controller valueForKey:@"livePanel"];
+  NSPanel *panel = live.panel;
+  assert(panel.visible);
+  /* The panel never takes focus by itself. */
+  assert((panel.styleMask & NSWindowStyleMaskNonactivatingPanel) != 0);
+  assert(panel.becomesKeyOnlyIfNeeded);
+  assert(!panel.isKeyWindow && NSApp.keyWindow != panel);
+  assert(NSApp.activationPolicy == NSApplicationActivationPolicyAccessory);
+
+  NSView *content = panel.contentView;
+  /* Waiting state: waveform copy and no turns yet. */
+  assert(view_has_text(content, @"In attesa che qualcuno parli"));
+  assert(view_has_text(content, @"La traduzione compare qui, frase per frase."));
+  NSTextField *state = (NSTextField *)view_with_identifier(content, @"liveState");
+  assert(state && [state.stringValue containsString:@"In ascolto · 00:0"]);
+  NSView *empty = [live valueForKey:@"emptyState"];
+  assert(empty && !empty.hidden);
+  /* Previews pin the design appearance instead of the host one. */
+  panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+  write_panel_preview(live, previews, @"waiting.png");
+
+  /* Active: a few turns with the last one highlighted, as in the design. */
+  for (int index = 0; index < 3; index++) append_live_turn(app, index);
+  app->session_start_epoch_s = (double)now.tv_sec + (double)now.tv_nsec / 1e9 - 754.0;
+  ascolto_live_app_publish_snapshot(app);
+  [live refresh];
+  assert(empty.hidden);
+  state = (NSTextField *)view_with_identifier(content, @"liveState");
+  assert(state && [state.stringValue containsString:@"In ascolto · 12:34"]);
+  assert(view_has_text(content, @"Inglese → Italiano"));
+  /* Speakers read Altri, never a generated label. */
+  NSTextField *speaker = (NSTextField *)view_with_identifier(content, @"liveSpeaker");
+  assert(speaker && [speaker.stringValue isEqual:@"Altri"]);
+  assert(!view_has_text(content, @"SPEAKER"));
+  /* Large translation over the small original. */
+  NSTextField *primary = (NSTextField *)view_with_identifier(content, @"livePrimary");
+  NSTextField *secondary = (NSTextField *)view_with_identifier(content, @"liveSecondary");
+  assert(primary && [primary.stringValue isEqual:@"Frase italiana 0 sul rollback."]);
+  assert(secondary && [secondary.stringValue isEqual:@"English sentence 0 about the rollback."]);
+  assert(primary.font.pointSize == 16 && secondary.font.pointSize == 12);
+  write_panel_preview(live, previews, @"active.png");
+
+  /* The panel has its own dark appearance in the design. */
+  panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+  [panel.appearance performAsCurrentDrawingAppearance:^{
+    write_panel_preview(live, previews, @"dark.png");
+  }];
+  panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+
+  /* Header size control grows the translation copy. */
+  NSButton *size = (NSButton *)view_with_identifier(content, @"liveSize");
+  assert(size && size.toolTip.length && size.accessibilityLabel.length);
+  [size performClick:nil];
+  primary = (NSTextField *)view_with_identifier(panel.contentView, @"livePrimary");
+  assert(primary.font.pointSize == 18);
+  assert(!panel.isKeyWindow && NSApp.activationPolicy == NSApplicationActivationPolicyAccessory);
+  /* Back to the medium size used by the remaining design screens. */
+  [size performClick:nil];
+  [size performClick:nil];
+  primary = (NSTextField *)view_with_identifier(panel.contentView, @"livePrimary");
+  assert(primary.font.pointSize == 16);
+
+  /* Enough turns for the follow and missing-language previews. */
+  for (int index = 3; index < 40; index++) append_live_turn(app, index);
+  [live refresh];
+
+  /* Scrolling back stops following and offers a way back to live. */
+  NSScrollView *scroll = [live valueForKey:@"scroll"];
+  NSButton *back = (NSButton *)view_with_identifier(content, @"liveBack");
+  assert(scroll && back);
+  assert(live_panel_at_bottom(scroll) && back.hidden);
+  [scroll.contentView scrollToPoint:NSMakePoint(0, 0)];
+  [scroll reflectScrolledClipView:scroll.contentView];
+  assert(!back.hidden && view_has_text(content, @"Torna al live"));
+  write_panel_preview(live, previews, @"scrolled-back.png");
+  append_live_turn(app, 40);
+  [live refresh];
+  assert(!live_panel_at_bottom(scroll) && !back.hidden);
+  [back performClick:nil];
+  assert(back.hidden && live_panel_at_bottom(scroll));
+  append_live_turn(app, 41);
+  [live refresh];
+  assert(live_panel_at_bottom(scroll) && back.hidden);
+
+  /* Missing language: the original stays, the header offers Settings. */
+  pthread_mutex_lock(&app->live_lock);
+  app->live_language_missing = true;
+  pthread_mutex_unlock(&app->live_lock);
+  [live refresh];
+  NSButton *language = (NSButton *)view_with_identifier(panel.contentView, @"liveLanguage");
+  assert(language && !language.hidden && language.toolTip.length && language.accessibilityLabel.length);
+  assert(view_has_text(panel.contentView, @"Solo originale"));
+  assert(view_has_text(panel.contentView, @"English sentence 0 about the rollback."));
+  assert(!view_has_text(panel.contentView, @"Frase italiana 0 sul rollback."));
+  write_panel_preview(live, previews, @"missing-language.png");
+  /* Original only drops to a quieter size and weight. */
+  NSTextField *original = (NSTextField *)view_with_identifier(panel.contentView, @"livePrimary");
+  assert(original.font.pointSize == 14);
+  AscoltoSettingsWindow *settings = [controller valueForKey:@"settingsWindow"];
+  [settings setValue:@YES forKey:@"busy"];
+  [language performClick:nil];
+  assert(settings.window.visible);
+  assert([[settings valueForKey:@"category"] isEqual:@"Live translation"]);
+  [settings.window close];
+  assert(!panel.isKeyWindow && NSApp.keyWindow != panel);
+  pthread_mutex_lock(&app->live_lock);
+  app->live_language_missing = false;
+  pthread_mutex_unlock(&app->live_lock);
+  [live refresh];
+
+  /* Pause and stop live in the footer; close stays in the header. */
+  NSView *header = [live valueForKey:@"header"], *footer = [live valueForKey:@"footer"];
+  NSButton *pause = (NSButton *)view_with_identifier(content, @"livePause");
+  NSButton *stop = (NSButton *)view_with_identifier(content, @"liveStop");
+  NSButton *close = (NSButton *)view_with_identifier(content, @"liveClose");
+  assert(pause.superview == footer && stop.superview == footer && close.superview == header);
+  assert(pause.toolTip.length && pause.accessibilityLabel.length);
+  assert(close.toolTip.length && close.accessibilityLabel.length);
+  [stop performClick:nil];
+  assert([stop.attributedTitle.string containsString:@"Termina?"]);
+  assert(!panel.isKeyWindow && NSApp.activationPolicy == NSApplicationActivationPolicyAccessory);
+  NSTextField *footerText = (NSTextField *)view_with_identifier(content, @"liveFooter");
+  assert(footerText && [footerText.stringValue isEqual:@"Clic per confermare"]);
+  assert(app->state == ASCOLTO_STATE_RECORDING);
+  write_panel_preview(live, previews, @"stop-confirmation.png");
+  [close performClick:nil];
+  assert(!panel.visible);
+  /* Closing never ends the recording. */
+  assert(app->state == ASCOLTO_STATE_RECORDING);
+  panel.appearance = nil;
+  app->state = ASCOLTO_STATE_IDLE;
+  ascolto_live_app_publish_snapshot(app);
+  if (savedLanguage[0]) setenv("ASCOLTO_UI_LANGUAGE", savedLanguage, 1);
+  else unsetenv("ASCOLTO_UI_LANGUAGE");
+}
+
+int main(int argc, const char **argv) {
   @autoreleasepool {
+    /* Preview files are not source artifacts. */
+    NSString *panelPreviews = @"build/panel-previews";
+    (void)argc; (void)argv;
+    [[NSFileManager defaultManager] createDirectoryAtPath:panelPreviews
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:NULL];
     char directory[] = "/tmp/ascolto-history-macos-XXXXXX";
     assert(mkdtemp(directory));
     char config[512], md[512], jsonl[512], future_output[512];
@@ -576,6 +814,8 @@ int main(void) {
       [mainWindow stopActivityRefresh];
       [mainWindow cancelWorker];
       [original close];
+      controller.app = &app;
+      if (!launch) verify_live_panel(controller, &app, panelPreviews);
       controller.app = NULL;
       /* A changed future output directory must not hide an existing archive
        * reference. */
@@ -592,6 +832,8 @@ int main(void) {
          "Call list groups one card per call, search covers title/date/transcript "
          "and Italian copy says riassunto; "
          "build/history-previews/call-list.png written in light Italian appearance");
+    puts("Live panel: Altri, large translation, follow/return, missing "
+         "language settings link and passive focus PASS");
   }
   return 0;
 }

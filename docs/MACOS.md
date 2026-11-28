@@ -56,7 +56,7 @@ retention of the compressed final archive. Failed/cancelled jobs retain sources.
   launch using argument-based spawning; shutdown waits off-main. Retain originals.
 - `macos/whistle_engine.c` / `macos/diarizer.c`: native engine and speaker identity.
   Keep their contracts separate from the Linux files at the original source paths.
-- `menubar_macos.m` / `macos/settings.m` / `app_main.c`: native UI and bundle startup.
+- `menubar_macos.m` / `macos/live_panel.m` / `macos/settings.m` / `app_main.c`: native UI, floating live panel and bundle startup.
 - `Makefile.macos`: `build/macos` objects, header dependencies and separate app/offline
   source lists. Offline harness and room synthesis stay out of the shipped app.
 
