@@ -9,6 +9,12 @@ The approved FigCraft studies define a shared menu hierarchy for macOS and GNOME
 5. Immediate monitoring shortcuts and archive access.
 6. Transcript, folder, keyword, and quit actions.
 
+The FigCraft file also carries a separate **Redesign proposal (macOS)** page. It
+is not approved and not implemented; the hierarchy and rules below describe the
+shipped UI until the proposal is accepted. The proposal covers onboarding, a
+main window with Home/Call/Settings, the floating live-translation panel and the
+Italian/English copy.
+
 The panel uses the approved ear symbol while idle, the cupped-hand gesture with
 an ear-mounted recording dot while recording, and ear badges for pause and saving.
 Elapsed time stays inside the menu; the panel reserves one compact icon slot.
