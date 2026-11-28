@@ -9,13 +9,14 @@ The approved FigCraft studies define a shared menu hierarchy for macOS and GNOME
 5. Immediate monitoring shortcuts and archive access.
 6. Transcript, folder, keyword, and quit actions.
 
-The FigCraft file also carries a separate **Redesign proposal (macOS)** page.
-Its shell is now implemented on macOS: one shared window with a Home/Call/
-Settings sidebar, the first-run wizard, Home and Calls, the floating
-live-translation panel, the settings pages and the menu above. The Linux
-adapter still follows the earlier hierarchy. See
-[the implemented redesign](design/redesign.md) for the mapped surfaces and the
-copy left in English.
+The FigCraft file also carries a separate **Redesign proposal (macOS)** page and
+the newer **Ascolto / v2 (macOS)** page. Its shell is implemented on macOS: one
+shared window with a Call/Settings sidebar that opens on the searchable call
+list, the first-run wizard, the floating live-translation panel, the settings
+pages and the menu above. The Linux adapter still follows the earlier hierarchy.
+See [the implemented redesign](design/redesign.md) for the mapped surfaces and
+the copy left in English, and [the v2 behavior rules](design/ui-v2.md) for what
+still has to change.
 
 The panel uses the approved ear symbol while idle, the cupped-hand gesture with
 an ear-mounted recording dot while recording, and ear badges for pause and saving.
@@ -57,10 +58,11 @@ native GTK adapter, not a complete live GNOME Shell session.
 The menu bar stays short: state header, start/stop, `Traduzione live`, `Apri
 Ascolto`, the latest phrase, the local queue, Activity, Settings and Quit.
 Archive and permission recovery actions live in one submenu. One native app
-window contains Home, Call, Activity & diagnostics, General, AI providers,
+window contains Call, Activity & diagnostics, General, AI providers,
 Transcription, Live translation, Recording, and Storage. Menu shortcuts select a
-section of that same window. Home is the landing section; macOS remembers the
-category across launches. `ASCOLTO_OPEN_SECTION` and `ASCOLTO_ONBOARDING_STEP`
+section of that same window. Call is the landing section and there is no Home
+destination; macOS remembers the last section while the window stays open.
+`ASCOLTO_OPEN_SECTION` and `ASCOLTO_ONBOARDING_STEP`
 open a section or wizard step for previews. The interface follows the system
 language (Italian or English) and can be pinned from General. Existing language,
 speaker, keywords, source-device, audio archive, and legacy cloud controls remain

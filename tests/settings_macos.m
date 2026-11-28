@@ -96,12 +96,15 @@ int main(int argc, const char **argv) {
     "Original BF16 weights with a bounded SSD expert cache. Experimental: high processing delay. Installation temporarily needs about 134 GB."};
         const char *hints[]={"Default · included · 17 MB", "Best test agreement", "Speed / quality balance", "CPU option · about 7 GB memory", "Q8_0 · SSD cache 4 GiB · CPU / Metal", "BF16 · SSD cache 4 GiB · high delay"};
         for(int i=0;i<ASCOLTO_LOCAL_MODEL_COUNT;i++){snprintf(localModels.models[i].id,40,"%s",ids[i]);snprintf(localModels.models[i].name,80,"%s",names[i]);snprintf(localModels.models[i].description,160,"%s",descriptions[i]);snprintf(localModels.models[i].hint,64,"%s",hints[i]);localModels.models[i].state=i?ASCOLTO_MODEL_MISSING:ASCOLTO_MODEL_INCLUDED;localModels.models[i].selected=i==0;localModels.models[i].bytes=i==1?574041195ULL:i==2?940663680ULL:i==3?4703112789ULL:i==4?36675056006ULL:i==5?67496016428ULL:0;}
+        __block NSInteger microphonePermission = ASCOLTO_PERMISSION_GRANTED;
+        __block NSInteger audioPermission = ASCOLTO_PERMISSION_NOT_DETERMINED;
         AscoltoSettingsWindow *controller = [[AscoltoSettingsWindow alloc] initWithOptions:^NSDictionary* {
             return @{@"localModelsFixture":[NSData dataWithBytes:&localModels length:sizeof(localModels)], @"config": @"/tmp/ascolto-settings-preview/config.json", @"output": @"~/Documents/Ascolto", @"automatic": @YES, @"saveAudio": @YES, @"cloudRecap": @NO, @"tts": @NO, @"busy": @NO,
-                     @"microphonePermission": @(ASCOLTO_PERMISSION_GRANTED), @"audioCapturePermission": @(ASCOLTO_PERMISSION_NOT_DETERMINED),
+                     @"microphonePermission": @(microphonePermission), @"audioCapturePermission": @(audioPermission),
                      @"accessibilityPermission": @(ASCOLTO_PERMISSION_GRANTED), @"calendarPermission": @(ASCOLTO_PERMISSION_DENIED),
                      @"languageMenu": menu(@"Language"), @"speakersMenu": menu(@"Speakers"), @"micMenu": menu(@"Microphone"), @"sysMenu": menu(@"Call audio")};
         } target:target];
+        NSCAssert([[controller valueForKey:@"category"] isEqual:@"Call"], @"The shared window opens on Call, not on Home");
         NSDictionary *profile = @{@"connected": @YES, @"model": @"fixture-model", @"models": @[@{@"id": @"fixture-model", @"name": @"Available model from provider"}], @"transcription_models":@[@{@"id":@"fixture-stt",@"name":@"Dedicated STT model from OpenRouter"}]};
         NSMutableDictionary *openai = [profile mutableCopy]; openai[@"account_label"] = @"person@example.com · abc123"; openai[@"account_id"] = @"fixture-account";
         NSDictionary *fixture = @{@"automatic_recaps": @NO, @"selected_provider": @"openrouter", @"language": @"Italian", @"runtime_ready": @YES,
@@ -213,51 +216,85 @@ int main(int argc, const char **argv) {
             NSCAssert(matchingAction,@"Actions follow the displayed precision");
             NSCAssert(!strcmp(localModels.selected,"whistle"),@"Browsing precision does not activate a model");
         }
-        /* Redesign shell: Home and Calls must render in both appearances and both languages. */
+        /* Two-destination shell: Call opens by default and only Call plus
+           Settings sit at the top level; settings pages are indented below. */
         for (NSString *theme in @[@"light", @"dark"]) {
             controller.window.appearance = [NSAppearance appearanceNamed:[theme isEqual:@"light"] ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua];
-            for (NSString *category in @[@"Home", @"Call"]) {
-                [controller setValue:category forKey:@"category"];
-                [controller.window.appearance performAsCurrentDrawingAppearance:^{
-                    [controller buildPage];
-                    [controller.window.contentView layoutSubtreeIfNeeded];
-                    [controller.window displayIfNeeded];
-                    NSView *section = nil;
-                    for (NSView *view in controller.window.contentView.subviews)
-                        if ([view isKindOfClass:NSClipView.class] && [view superview].superview) section = view;
-                    NSCAssert(controller.window.contentView.bounds.size.width > 800, @"Shell section keeps the shared window");
-                }];
-                (void)theme;
-            }
+            [controller setValue:@"Call" forKey:@"category"];
+            [controller.window.appearance performAsCurrentDrawingAppearance:^{
+                [controller buildPage];
+                [controller.window.contentView layoutSubtreeIfNeeded];
+                [controller.window displayIfNeeded];
+                NSCAssert(controller.window.contentView.bounds.size.width > 800, @"Shell section keeps the shared window");
+                NSData *png = windowPNG(controller);
+                NSString *name = [NSString stringWithFormat:@"settings-%@-call.png", theme];
+                NSCAssert([png writeToFile:[directory stringByAppendingPathComponent:name] atomically:YES], @"Call preview must render");
+            }];
         }
         NSArray *navigation = [controller valueForKey:@"navigationButtons"];
-        NSCAssert(navigation.count == 9, @"Sidebar holds the top level and the settings categories");
+        NSArray *identifiers = [navigation valueForKey:@"identifier"];
+        NSCAssert(navigation.count == 8, @"Sidebar holds Call, Settings and the six settings pages");
+        NSCAssert(![identifiers containsObject:@"Home"], @"There is no Home destination");
+        NSCAssert([identifiers containsObject:@"Call"] && [identifiers containsObject:@"Settings"], @"Call and Settings are the top level");
+        NSCAssert([[controller valueForKey:@"category"] isEqual:@"Call"], @"The window opens on Call");
+        NSStackView *pageNavigation = [controller valueForKey:@"pageNavigation"];
         NSView *sidebar = [controller valueForKey:@"sidebar"];
         [sidebar layoutSubtreeIfNeeded];
-        NSButton *homeButton = navigation.firstObject;
+        NSButton *callButton = navigation.firstObject;
         NSTextField *subtitleLabel = nil;
         for (NSView *view in sidebar.subviews)
             if ([view isKindOfClass:NSTextField.class] && [[(NSTextField *)view stringValue] isEqual:@"on this Mac"]) subtitleLabel = (NSTextField *)view;
         NSCAssert(subtitleLabel != nil, @"Sidebar keeps the Mac subtitle");
-        NSRect homeFrame = [homeButton convertRect:homeButton.bounds toView:sidebar];
+        NSRect callFrame = [callButton convertRect:callButton.bounds toView:sidebar];
         NSRect subtitleFrame = [subtitleLabel convertRect:subtitleLabel.bounds toView:sidebar];
-        NSCAssert(!NSIntersectsRect(homeFrame, subtitleFrame), @"Navigation must not overlap the brand block");
+        NSCAssert(!NSIntersectsRect(callFrame, subtitleFrame), @"Navigation must not overlap the brand block");
         NSCAssert(NSWidth(sidebar.bounds) > 219 && NSWidth(sidebar.bounds) < 221, @"Sidebar keeps the redesigned width");
-        NSCAssert(homeFrame.size.height > 30, @"Navigation rows keep a 32 pt target");
+        NSCAssert(callFrame.size.height >= 30, @"Navigation rows keep a native target");
+        NSCAssert(pageNavigation.hidden, @"Settings pages stay hidden while Call is open");
+
+        /* Required permissions: the banner and the Settings badge appear only
+           while one is missing, and the badge counts required ones. */
+        id calls = [controller valueForKey:@"calls"];
+        NSView *banner = [calls valueForKey:@"banner"];
+        NSView *settingsBadge = [controller valueForKey:@"settingsBadge"];
+        NSTextField *settingsBadgeCount = [controller valueForKey:@"settingsBadgeCount"];
+        NSCAssert(!banner.hidden, @"A missing required permission shows the setup banner");
+        NSCAssert(!settingsBadge.hidden && settingsBadgeCount.integerValue == 1, @"The Settings badge counts one missing permission");
+        NSCAssert(containsLabel(banner, @"System audio is missing"), @"The banner names the missing permission");
+        microphonePermission = ASCOLTO_PERMISSION_GRANTED;
+        audioPermission = ASCOLTO_PERMISSION_GRANTED;
+        [controller refreshNativeValues];
+        [calls performSelector:@selector(refreshSetup)];
+        NSCAssert(banner.hidden && settingsBadge.hidden, @"Banner and badge disappear once required permissions are granted");
+        microphonePermission = ASCOLTO_PERMISSION_NOT_DETERMINED;
+        audioPermission = ASCOLTO_PERMISSION_NOT_DETERMINED;
+        [controller refreshNativeValues];
+        [calls performSelector:@selector(refreshSetup)];
+        NSCAssert(!banner.hidden && !settingsBadge.hidden && settingsBadgeCount.integerValue == 2, @"The badge counts both missing required permissions");
+        microphonePermission = ASCOLTO_PERMISSION_GRANTED;
+        audioPermission = ASCOLTO_PERMISSION_NOT_DETERMINED;
+        [controller refreshNativeValues];
+        [calls performSelector:@selector(refreshSetup)];
+
+        [controller setValue:@"General" forKey:@"category"];
+        [controller buildPage];
+        NSCAssert(!pageNavigation.hidden, @"Settings pages are indented under Settings while one is open");
+        NSCAssert([[[controller valueForKey:@"brandLabel"] stringValue] isEqual:@"Ascolto"], @"The sidebar brand stays the same in Settings");
+        NSCAssert([subtitleLabel.stringValue isEqual:@"on this Mac"], @"The sidebar subtitle stays the same in Settings");
+
         setenv("ASCOLTO_UI_LANGUAGE", "it", 1);
-        [controller setValue:@"Home" forKey:@"category"];
+        [controller setValue:@"Call" forKey:@"category"];
         [controller buildPage];
         [controller.window display];
-        BOOL italian = NO;
-        for (NSView *view in controller.window.contentView.subviews) italian |= containsLabel(view, @"Pronto per una call");
-        NSCAssert(italian, @"Italian copy follows the selected interface language");
+        NSTextField *search = [(id)calls valueForKey:@"search"];
+        NSString *placeholder = search.placeholderAttributedString.string ?: search.placeholderString;
+        NSCAssert([placeholder isEqual:@"Cerca nelle call"], @"Italian copy follows the selected interface language");
         setenv("ASCOLTO_UI_LANGUAGE", "en", 1);
         [controller buildPage];
-        BOOL english = NO;
-        for (NSView *view in controller.window.contentView.subviews) english |= containsLabel(view, @"Ready for a call");
-        NSCAssert(english, @"English copy follows the selected interface language");
+        placeholder = search.placeholderAttributedString.string ?: search.placeholderString;
+        NSCAssert([placeholder isEqual:@"Search calls"], @"English copy follows the selected interface language");
         [controller.window orderOut:nil];
-        puts("Native AppKit Settings preview: PASS (all categories, provider profiles, shell Home/Call, IT/EN, light/dark; no credentials or network)");
+        puts("Native AppKit Settings preview: PASS (all categories, provider profiles, Call shell, banner/badge, IT/EN, light/dark; no credentials or network)");
     }
     return 0;
 }

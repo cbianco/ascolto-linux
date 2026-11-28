@@ -1,6 +1,6 @@
 # 02: Two-destination shell and new call list
 
-Status: ready-for-agent
+Status: done
 Blocked by: None (can start immediately)
 Spec: ../spec.md
 

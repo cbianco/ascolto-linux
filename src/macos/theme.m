@@ -159,6 +159,8 @@ static NSColor* tone(NSInteger light, NSInteger dark) {
 
 + (NSColor*)canvas { return tone(0xE8EBE4, 0x101A16); }
 + (NSColor*)surface { return tone(0xFCFDFB, 0x12211B); }
++ (NSColor*)screen { return tone(0xF7F8F3, 0x12211B); }
++ (NSColor*)field { return tone(0xECEDE5, 0x22342B); }
 + (NSColor*)card { return tone(0xFFFFFF, 0x1A2B23); }
 + (NSColor*)subtle { return tone(0xF1F2ED, 0x22342B); }
 + (NSColor*)rule { return tone(0xDDE4DC, 0x31463B); }

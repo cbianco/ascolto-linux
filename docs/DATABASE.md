@@ -260,7 +260,8 @@ session retains the original call timestamps, while the job's queue timestamp
 records when the new version was requested. Each version uses its own transcript
 artifacts, speaker rows and export outbox.
 
-Activity groups child sessions under their source call, and all implicit
+Activity groups child sessions under their source call, the Calls list shows one
+card per call (searching the versions' text), and all implicit
 latest-call/archive selectors exclude children. No additional schema migration
 is required. Explicit re-transcription never automatically launches recap or cloud
 work. Future session deletion or archive-moving operations must account for this

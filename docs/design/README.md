@@ -10,8 +10,8 @@ AI, ready), Home, Calls, call detail, the floating live panel, menu bar,
 settings, edge states and a handoff summary. Italian and English key screens are
 included; the redesign is macOS-only and Linux keeps its current UI.
 
-The macOS shell, onboarding, Home, Calls and the live panel now follow those
-boards, as do the settings pages.
+The macOS shell, onboarding, the Calls list and the live panel now follow those
+boards, as do the settings pages. The v2 shell drops Home and opens on Call.
 See [the implemented redesign](redesign.md) for the completed surfaces, the
 preview hooks and the open items.
 It contains approved identity vectors, light/dark menu states,

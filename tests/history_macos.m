@@ -2,8 +2,12 @@
 #include "ascolto/json.h"
 #import <Cocoa/Cocoa.h>
 #import "../src/macos/settings.h"
+#import "../src/macos/calls.h"
+#import "../src/macos/history.h"
+#import "../src/macos/strings.h"
 #include <assert.h>
 #include <math.h>
+#include <sqlite3.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -18,6 +22,14 @@
 - (BOOL)applicationShouldHandleReopen:(NSApplication*)sender hasVisibleWindows:(BOOL)visible;
 @end
 
+@interface AscoltoSettingsWindow (HistoryTesting)
+- (void)layoutSharedWindow;
+@end
+
+@interface AscoltoCallsViewController (HistoryTesting)
+- (void)controlTextDidChange:(NSNotification*)notification;
+@end
+
 static NSMenuItem *find_action(NSMenu *menu, SEL action) {
   for (NSMenuItem *item in menu.itemArray) {
     if (item.action == action)
@@ -27,6 +39,280 @@ static NSMenuItem *find_action(NSMenu *menu, SEL action) {
       return nested;
   }
   return nil;
+}
+
+static void pump_run_loop(double seconds) {
+  NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:seconds];
+  while (deadline.timeIntervalSinceNow > 0)
+    [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode
+                          beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+}
+
+static BOOL view_contains_text(NSView *view, NSString *text) {
+  if ([view isKindOfClass:NSTextField.class] &&
+      [[(NSTextField *)view stringValue] containsString:text]) return YES;
+  if ([view isKindOfClass:NSButton.class] &&
+      [[(NSButton *)view title] containsString:text]) return YES;
+  for (NSView *child in view.subviews)
+    if (view_contains_text(child, text)) return YES;
+  return NO;
+}
+
+static void write_text(const char *path, const char *text) {
+  FILE *file = fopen(path, "w");
+  assert(file);
+  fputs(text, file);
+  fclose(file);
+}
+
+static sqlite3 *open_database(const char *directory) {
+  char path[600];
+  snprintf(path, sizeof(path), "%s/ascolto.sqlite3", directory);
+  sqlite3 *db = NULL;
+  assert(sqlite3_open(path, &db) == SQLITE_OK);
+  return db;
+}
+
+static int64_t insert_session(sqlite3 *db, const char *title, int64_t started,
+                              int64_t ended, const char *metadata) {
+  sqlite3_stmt *statement = NULL;
+  assert(sqlite3_prepare_v2(db,
+      "INSERT INTO sessions(started_at_ms,ended_at_ms,state,capture_backend,"
+      "call_title,source_app,vocabulary_snapshot_json,metadata_json) "
+      "VALUES(?1,?2,'completed','coreaudio',?3,'Fixture','[]',?4)",
+      -1, &statement, NULL) == SQLITE_OK);
+  sqlite3_bind_int64(statement, 1, started);
+  if (ended) sqlite3_bind_int64(statement, 2, ended);
+  else sqlite3_bind_null(statement, 2);
+  sqlite3_bind_text(statement, 3, title, -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(statement, 4, metadata ? metadata : "{}", -1, SQLITE_TRANSIENT);
+  assert(sqlite3_step(statement) == SQLITE_DONE);
+  sqlite3_finalize(statement);
+  return sqlite3_last_insert_rowid(db);
+}
+
+static void insert_artifact(sqlite3 *db, int64_t session, const char *kind,
+                            const char *path, const char *state) {
+  sqlite3_stmt *statement = NULL;
+  assert(sqlite3_prepare_v2(db,
+      "INSERT INTO artifacts(session_id,kind,path,state,created_at_ms) "
+      "VALUES(?1,?2,?3,?4,?5)", -1, &statement, NULL) == SQLITE_OK);
+  sqlite3_bind_int64(statement, 1, session);
+  sqlite3_bind_text(statement, 2, kind, -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(statement, 3, path, -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(statement, 4, state, -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(statement, 5, ascolto_db_now_ms());
+  assert(sqlite3_step(statement) == SQLITE_DONE);
+  sqlite3_finalize(statement);
+}
+
+static int64_t insert_speaker(sqlite3 *db, int64_t session, const char *label) {
+  sqlite3_stmt *statement = NULL;
+  assert(sqlite3_prepare_v2(db,
+      "INSERT INTO speakers(session_id,channel,label) VALUES(?1,'SYS',?2)",
+      -1, &statement, NULL) == SQLITE_OK);
+  sqlite3_bind_int64(statement, 1, session);
+  sqlite3_bind_text(statement, 2, label, -1, SQLITE_TRANSIENT);
+  assert(sqlite3_step(statement) == SQLITE_DONE);
+  sqlite3_finalize(statement);
+  return sqlite3_last_insert_rowid(db);
+}
+
+static void insert_utterance(sqlite3 *db, int64_t session, int64_t speaker,
+                             int64_t start_ms, int64_t end_ms, const char *text) {
+  sqlite3_stmt *statement = NULL;
+  assert(sqlite3_prepare_v2(db,
+      "INSERT INTO utterances(session_id,speaker_id,channel,start_ms,end_ms,"
+      "text,language) VALUES(?1,?2,'SYS',?3,?4,?5,'it')",
+      -1, &statement, NULL) == SQLITE_OK);
+  sqlite3_bind_int64(statement, 1, session);
+  sqlite3_bind_int64(statement, 2, speaker);
+  sqlite3_bind_int64(statement, 3, start_ms);
+  sqlite3_bind_int64(statement, 4, end_ms);
+  sqlite3_bind_text(statement, 5, text, -1, SQLITE_TRANSIENT);
+  assert(sqlite3_step(statement) == SQLITE_DONE);
+  sqlite3_finalize(statement);
+}
+
+static int scalar(sqlite3 *db, const char *query) {
+  sqlite3_stmt *statement = NULL;
+  assert(sqlite3_prepare_v2(db, query, -1, &statement, NULL) == SQLITE_OK);
+  assert(sqlite3_step(statement) == SQLITE_ROW);
+  int value = sqlite3_column_int(statement, 0);
+  sqlite3_finalize(statement);
+  return value;
+}
+
+static int64_t local_ms(int year, int month, int day, int hour, int minute) {
+  NSDateComponents *components = [[NSDateComponents alloc] init];
+  components.year = year; components.month = month; components.day = day;
+  components.hour = hour; components.minute = minute;
+  NSDate *date = [NSCalendar.currentCalendar dateFromComponents:components];
+  return (int64_t)llround(date.timeIntervalSince1970 * 1000.0);
+}
+
+static int64_t local_day_ms(int offset_days, int hour, int minute) {
+  NSCalendar *calendar = NSCalendar.currentCalendar;
+  NSDate *day = [calendar dateByAddingUnit:NSCalendarUnitDay value:offset_days
+                                    toDate:NSDate.date options:0];
+  NSDateComponents *components = [calendar components:NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay
+                                             fromDate:day];
+  components.hour = hour;
+  components.minute = minute;
+  return (int64_t)llround([calendar dateFromComponents:components].timeIntervalSince1970 * 1000.0);
+}
+
+/* The design's "Questa settimana" sample: Wednesday afternoon when the current
+ * week still has a day before yesterday, otherwise the latest such day. Monday
+ * and Tuesday have no earlier day in their week, so they return 0. */
+static int64_t this_week_ms(int hour, int minute) {
+  NSCalendar *calendar = NSCalendar.currentCalendar;
+  NSDate *now = NSDate.date;
+  NSDate *weekStart = nil;
+  if (![calendar rangeOfUnit:NSCalendarUnitWeekOfYear startDate:&weekStart interval:NULL forDate:now]) return 0;
+  NSInteger todayIndex = [calendar components:NSCalendarUnitDay fromDate:weekStart toDate:now options:0].day;
+  NSInteger startWeekday = [calendar component:NSCalendarUnitWeekday fromDate:weekStart];
+  NSInteger wednesdayIndex = (4 - startWeekday + 7) % 7;
+  NSInteger index = wednesdayIndex < todayIndex - 1 ? wednesdayIndex : todayIndex - 2;
+  if (index < 0) return 0;
+  NSDate *day = [calendar dateByAddingUnit:NSCalendarUnitDay value:index toDate:weekStart options:0];
+  NSDateComponents *components = [calendar components:NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay fromDate:day];
+  components.hour = hour;
+  components.minute = minute;
+  return (int64_t)llround([calendar dateFromComponents:components].timeIntervalSince1970 * 1000.0);
+}
+
+/* AppKit does not cache the off-screen content view of a window, so compose the
+ * sidebar and the Call page from their own caches. */
+static NSData *shared_window_png(AscoltoSettingsWindow *controller) {
+  NSView *sidebar = [controller valueForKey:@"sidebar"], *page = [controller valueForKey:@"page"];
+  [sidebar layoutSubtreeIfNeeded];
+  [page layoutSubtreeIfNeeded];
+  NSSize size = NSMakeSize(NSWidth(sidebar.bounds) + NSWidth(page.bounds), MAX(NSHeight(sidebar.bounds), NSHeight(page.bounds)));
+  NSBitmapImageRep *left = [sidebar bitmapImageRepForCachingDisplayInRect:sidebar.bounds];
+  [sidebar cacheDisplayInRect:sidebar.bounds toBitmapImageRep:left];
+  NSBitmapImageRep *right = [page bitmapImageRepForCachingDisplayInRect:page.bounds];
+  [page cacheDisplayInRect:page.bounds toBitmapImageRep:right];
+  NSBitmapImageRep *out = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:size.width pixelsHigh:size.height
+      bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+  [NSGraphicsContext saveGraphicsState];
+  NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:out];
+  [[NSColor windowBackgroundColor] setFill];
+  NSRectFill(NSMakeRect(0, 0, size.width, size.height));
+  [left drawInRect:NSMakeRect(0, size.height - NSHeight(sidebar.bounds), NSWidth(sidebar.bounds), NSHeight(sidebar.bounds))];
+  [right drawInRect:NSMakeRect(NSWidth(sidebar.bounds), size.height - NSHeight(page.bounds), NSWidth(page.bounds), NSHeight(page.bounds))
+           fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+  [NSGraphicsContext restoreGraphicsState];
+  return [out representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+}
+
+static NSArray<NSView*> *list_entries(id calls) {
+  NSStackView *stack = [calls valueForKey:@"listStack"];
+  return stack.arrangedSubviews;
+}
+
+static NSArray<NSView*> *call_cards(id calls) {
+  NSMutableArray<NSView*> *cards = [NSMutableArray array];
+  for (NSView *view in list_entries(calls))
+    if ([view.identifier hasPrefix:@"call:"]) [cards addObject:view];
+  return cards;
+}
+
+static void search_calls(AscoltoCallsViewController *calls, NSString *text) {
+  NSTextField *search = [calls valueForKey:@"search"];
+  search.stringValue = text ?: @"";
+  [calls controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:search]];
+}
+
+/* One call, one row: a local retranscription version links to its source
+ * session and must not add another card. */
+static int64_t seed_calls(const char *directory, int64_t *week_session) {
+  sqlite3 *db = open_database(directory);
+  char design[600], design_v2[600], design_recap[600], retro[600], sync[600], planning_recap[600];
+  snprintf(design, sizeof(design), "%s/design-review.md", directory);
+  snprintf(design_v2, sizeof(design_v2), "%s/design-review-v2.md", directory);
+  snprintf(design_recap, sizeof(design_recap), "%s/design-review-recap.md", directory);
+  snprintf(retro, sizeof(retro), "%s/retro-plan.md", directory);
+  snprintf(sync, sizeof(sync), "%s/sync-prodotto.md", directory);
+  snprintf(planning_recap, sizeof(planning_recap), "%s/planning-recap.md", directory);
+  write_text(design, "# Design review\nParliamo del budget per il lancio.\n");
+  write_text(design_v2, "# Design review\nQuesta è la versione riveduta del testo.\n");
+  write_text(design_recap, "# Riassunto\n");
+  write_text(retro, "# Retrospettiva\nNessuna eccezione.\n");
+  write_text(sync, "# Sync\nRilascio confermato.\n");
+  write_text(planning_recap, "# Riassunto\n");
+
+  /* Recent calls keep no transcript, so the imported 2026-10-15 transcript
+   * remains the newest archive shortcut while Oggi/Ieri stay real day headings. */
+  int64_t today = local_day_ms(0, 9, 15);
+  int64_t yesterday = local_day_ms(-1, 16, 45);
+  int64_t week = this_week_ms(15, 0);
+  int64_t older = local_ms(2026, 10, 5, 15, 0);
+  int64_t older_morning = local_ms(2026, 10, 5, 9, 0);
+  int64_t earliest = local_ms(2026, 10, 1, 9, 15);
+
+  /* The preview needs the design's long "Questa settimana" card with its
+   * recap; a recap artifact does not change the newest transcript shortcut. */
+  *week_session = 0;
+  if (week > 0) {
+    *week_session = insert_session(db, "Pianificazione del rilascio beta e piano di rollback",
+                                   week, week + 47 * 60000, NULL);
+    for (int index = 1; index <= 6; index++) {
+      char label[8];
+      snprintf(label, sizeof(label), "S%d", index);
+      insert_speaker(db, *week_session, label);
+    }
+    insert_artifact(db, *week_session, "recap_md", planning_recap, "ready");
+  }
+
+  int64_t standup = insert_session(db, "Standup", today, today + 9 * 60000, NULL);
+  for (int index = 1; index <= 4; index++) {
+    char label[8];
+    snprintf(label, sizeof(label), "S%d", index);
+    insert_speaker(db, standup, label);
+  }
+
+  int64_t demo = insert_session(db, "Demo cliente", yesterday, yesterday + 32 * 60000, NULL);
+  for (int index = 1; index <= 5; index++) {
+    char label[8];
+    snprintf(label, sizeof(label), "S%d", index);
+    insert_speaker(db, demo, label);
+  }
+
+  int64_t parent = insert_session(db, "Design review", older_morning, older_morning + 24 * 60000, NULL);
+  insert_artifact(db, parent, "transcript_md", design, "ready");
+  insert_artifact(db, parent, "recap_md", design_recap, "ready");
+  insert_speaker(db, parent, "S1");
+  insert_speaker(db, parent, "S2");
+  int64_t speaker = insert_speaker(db, parent, "S3");
+  insert_speaker(db, parent, "S4");
+  insert_utterance(db, parent, speaker, 1000, 4000, "Parliamo del budget per il lancio.");
+  char metadata[128];
+  snprintf(metadata, sizeof(metadata),
+           "{\"native_transcription_source_session\":%lld}", (long long)parent);
+  int64_t version = insert_session(db, "Design review", older_morning, older_morning + 24 * 60000, metadata);
+  insert_artifact(db, version, "transcript_md", design_v2, "ready");
+  int64_t version_speaker = insert_speaker(db, version, "S1");
+  insert_utterance(db, version, version_speaker, 1000, 4000, "Questa è la versione riveduta del testo.");
+
+  int64_t retro_call = insert_session(db, "Retrospettiva trimestrale",
+                                      older, older + 47 * 60000, NULL);
+  insert_artifact(db, retro_call, "transcript_md", retro, "ready");
+  int64_t retro_speaker = insert_speaker(db, retro_call, "S1");
+  for (int index = 2; index <= 6; index++) {
+    char label[8];
+    snprintf(label, sizeof(label), "S%d", index);
+    insert_speaker(db, retro_call, label);
+  }
+  insert_utterance(db, retro_call, retro_speaker, 1000, 4000, "Nessuna eccezione.");
+
+  int64_t sync_call = insert_session(db, "Sync prodotto", earliest, earliest + 18 * 60000, NULL);
+  insert_artifact(db, sync_call, "transcript_md", sync, "ready");
+  insert_speaker(db, sync_call, "S1");
+  insert_speaker(db, sync_call, "S2");
+  insert_speaker(db, sync_call, "S3");
+  sqlite3_close(db);
+  return version;
 }
 
 int main(void) {
@@ -95,9 +381,13 @@ int main(void) {
     assert(!ascolto_storage_get(upgraded_db, "save_audio", value, sizeof(value)) && !strcmp(value, "0"));
     ascolto_db_close(upgraded_db);
     ascolto_live_app_free(&upgraded);
+    int64_t version_session = 0;
+    int64_t week_session = 0;
     for (int launch = 0; launch < 2; launch++) {
       ascolto_live_app_t app;
       assert(!ascolto_live_app_init(&app, NULL, config));
+      if (!launch) version_session = seed_calls(directory, &week_session);
+      assert(version_session > 0);
       ascolto_live_snapshot_t snapshot;
       ascolto_live_app_read_snapshot(&app, &snapshot);
       /* Both legacy cloud preferences load off, in the UI snapshot and on
@@ -128,6 +418,7 @@ int main(void) {
       assert(!app.files.database_session && !app.session_generation);
       [NSApplication sharedApplication];
       [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+      AscoltoSetUILanguagePreference(@"it");
       AscoltoMenuController *controller = [[AscoltoMenuController alloc] init];
       controller.app = &app;
       controller.statusMenu =
@@ -154,6 +445,134 @@ int main(void) {
       [controller performSelector:@selector(onActivity:) withObject:nil];
       NSViewController* activity=[mainWindow valueForKey:@"activity"];
       assert(activity.view.window==original);
+
+      /* The menu action opens the two-destination window on Call. */
+      [mainWindow setValue:@YES forKey:@"busy"];
+      [controller performSelector:@selector(onOpenApp:) withObject:nil];
+      assert([[mainWindow valueForKey:@"category"] isEqual:@"Call"]);
+      AscoltoCallsViewController *calls = [mainWindow valueForKey:@"calls"];
+      assert(calls.view.window == original);
+      NSArray *identifiers = [[mainWindow valueForKey:@"navigationButtons"] valueForKey:@"identifier"];
+      assert(![identifiers containsObject:@"Home"]);
+      assert([identifiers containsObject:@"Call"] && [identifiers containsObject:@"Settings"]);
+      pump_run_loop(0.6);
+
+      /* One card per call, grouped by day. */
+      sqlite3 *db = open_database(directory);
+      int parents = scalar(db,
+          "SELECT count(*) FROM sessions WHERE CASE WHEN json_valid(metadata_json) THEN "
+          "json_extract(metadata_json,'$.native_transcription_source_session') END IS NULL");
+      int versions = scalar(db,
+          "SELECT count(*) FROM sessions WHERE CASE WHEN json_valid(metadata_json) THEN "
+          "json_extract(metadata_json,'$.native_transcription_source_session') END IS NOT NULL");
+      sqlite3_close(db);
+      assert(versions == 1);
+      NSArray<NSView*> *entries = list_entries(calls);
+      NSArray<NSView*> *cards = call_cards(calls);
+      assert((int)cards.count == parents);
+      BOOL version_visible = NO;
+      for (NSView *card in cards)
+        if ([card.identifier isEqual:[NSString stringWithFormat:@"call:%lld", (long long)version_session]]) version_visible = YES;
+      assert(!version_visible);
+      NSArray<NSString*> *groupIdentifiers = [entries valueForKey:@"identifier"];
+      assert([groupIdentifiers containsObject:@"group:today"]);
+      assert([groupIdentifiers containsObject:@"group:yesterday"]);
+      BOOL audioOnly = NO;
+      for (NSView *card in call_cards(calls))
+        if (view_contains_text(card, @"Solo audio")) audioOnly = YES;
+      assert(audioOnly);
+      if (week_session > 0) {
+        assert([groupIdentifiers containsObject:@"group:week"]);
+        BOOL weekTitle = NO;
+        for (NSView *entry in entries)
+          if ([entry.identifier isEqual:@"group:week"]) assert(view_contains_text(entry, @"Questa settimana"));
+        for (NSView *card in call_cards(calls))
+          if ([card.accessibilityLabel isEqual:@"Pianificazione del rilascio beta e piano di rollback"])
+            weekTitle = YES;
+        assert(weekTitle && view_contains_text(entries.firstObject, @"Oggi"));
+      }
+      assert([groupIdentifiers containsObject:@"group:2026-10-05"]);
+      assert([entries.firstObject.identifier isEqual:@"group:today"]);
+      assert(view_contains_text(entries.firstObject, @"Oggi"));
+      NSInteger sameDayCards = 0;
+      BOOL inSameDay = NO;
+      for (NSView *entry in entries) {
+        if ([entry.identifier hasPrefix:@"group:"]) inSameDay = [entry.identifier isEqual:@"group:2026-10-05"];
+        else if (inSameDay && [entry.identifier hasPrefix:@"call:"]) sameDayCards++;
+      }
+      assert(sameDayCards == 2);
+
+      /* Search covers title, date and transcript text, including versions. */
+      search_calls(calls, @"Design");
+      assert(call_cards(calls).count == 1);
+      assert([call_cards(calls).firstObject.accessibilityLabel isEqual:@"Design review"]);
+      search_calls(calls, @"budget");
+      assert(call_cards(calls).count == 1);
+      assert([call_cards(calls).firstObject.accessibilityLabel isEqual:@"Design review"]);
+      search_calls(calls, @"versione riveduta");
+      assert(call_cards(calls).count == 1);
+      assert([call_cards(calls).firstObject.accessibilityLabel isEqual:@"Design review"]);
+      NSDateComponents *day = [[NSDateComponents alloc] init];
+      day.year = 2026; day.month = 10; day.day = 5; day.hour = 12;
+      NSDate *octoberFifth = [NSCalendar.currentCalendar dateFromComponents:day];
+      NSDateFormatter *shortDate = [NSDateFormatter new];
+      shortDate.dateStyle = NSDateFormatterShortStyle;
+      shortDate.timeStyle = NSDateFormatterNoStyle;
+      search_calls(calls, [shortDate stringFromDate:octoberFifth]);
+      assert(call_cards(calls).count == 2);
+      NSDateFormatter *medium = [NSDateFormatter new];
+      medium.dateStyle = NSDateFormatterMediumStyle;
+      medium.timeStyle = NSDateFormatterNoStyle;
+      search_calls(calls, [medium stringFromDate:octoberFifth]);
+      assert(call_cards(calls).count >= 2);
+      search_calls(calls, @"nessuna call con questo testo");
+      assert(list_entries(calls).count == 1);
+      assert([list_entries(calls).firstObject.identifier isEqual:@"callListEmpty"]);
+      search_calls(calls, @"");
+
+      /* Italian copy says "riassunto", never "recap". */
+      NSView *designCard = nil;
+      for (NSView *card in call_cards(calls))
+        if ([card.accessibilityLabel isEqual:@"Design review"]) designCard = card;
+      assert(designCard && view_contains_text(designCard, @"Riassunto pronto"));
+      assert(!view_contains_text(designCard, @"Recap"));
+      for (NSView *card in call_cards(calls)) assert(!view_contains_text(card, @"Recap"));
+
+      /* The real Call screen in Italian with the fixture calls, composed from
+       * the sidebar and page caches (AppKit does not cache an off-screen
+       * content view). */
+      if (!launch) {
+        NSString *previewDirectory = @"build/history-previews";
+        [[NSFileManager defaultManager] createDirectoryAtPath:previewDirectory
+                                  withIntermediateDirectories:YES attributes:nil error:NULL];
+        /* Permission substitute for the reference screen: microphone granted,
+         * call audio still missing, so banner and badge match the design. */
+        pthread_mutex_lock(&app.snapshot_lock);
+        app.snapshot.microphone_permission = ASCOLTO_PERMISSION_GRANTED;
+        app.snapshot.audio_capture_permission = ASCOLTO_PERMISSION_NOT_DETERMINED;
+        pthread_mutex_unlock(&app.snapshot_lock);
+        [mainWindow refreshNativeValues];
+        /* The v2 reference is light only; dark appearance is not designed. */
+        original.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        [original.appearance performAsCurrentDrawingAppearance:^{
+          [original setContentSize:NSMakeSize(1080, 720)];
+          [mainWindow layoutSharedWindow];
+          [original.contentView layoutSubtreeIfNeeded];
+          [calls.view layoutSubtreeIfNeeded];
+          [original displayIfNeeded];
+          NSData *png = shared_window_png(mainWindow);
+          assert(png.length > 0 && NSWidth(calls.view.bounds) > 800 &&
+                 NSHeight(calls.view.bounds) > 650);
+          NSBitmapImageRep *bitmap = [NSBitmapImageRep imageRepWithData:png];
+          assert(bitmap.pixelsWide == 1080 && bitmap.pixelsHigh == 720);
+          NSColor *background = [[bitmap colorAtX:700 y:710] colorUsingColorSpace:NSColorSpace.deviceRGBColorSpace];
+          assert(background.redComponent > 0.9 && background.greenComponent > 0.9 &&
+                 background.blueComponent > 0.85);
+          NSString *path = [previewDirectory stringByAppendingPathComponent:@"call-list.png"];
+          assert([png writeToFile:path atomically:YES]);
+        }];
+      }
+      AscoltoSetUILanguagePreference(@"system");
       [mainWindow stopActivityRefresh];
       [mainWindow cancelWorker];
       [original close];
@@ -169,7 +588,10 @@ int main(void) {
     }
     puts("Imported history/restart: AppKit snapshot and archive actions PASS; "
          "legacy cloud preferences retired on upgrade; live counters remain "
-         "zero");
+         "zero; "
+         "Call list groups one card per call, search covers title/date/transcript "
+         "and Italian copy says riassunto; "
+         "build/history-previews/call-list.png written in light Italian appearance");
   }
   return 0;
 }

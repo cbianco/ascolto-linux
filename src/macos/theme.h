@@ -1,6 +1,6 @@
 #import <Cocoa/Cocoa.h>
 
-/* Design tokens from the approved FigCraft redesign proposal.
+/* Design tokens from the approved FigCraft boards (redesign proposal and UI v2).
  * Light values are the board values; dark values keep the same semantics.
  * Always resolve colours inside the current drawing appearance. */
 typedef NS_ENUM(NSInteger, AscoltoTone) {
@@ -41,6 +41,8 @@ typedef NS_ENUM(NSInteger, AscoltoButtonStyle) {
 @interface AscoltoTheme : NSObject
 + (NSColor*)canvas;       /* window canvas #E8EBE4 */
 + (NSColor*)surface;      /* content surface #FCFDFB */
++ (NSColor*)screen;       /* v2 screen background #F7F8F3 */
++ (NSColor*)field;        /* filled search pill #ECEDE5 */
 + (NSColor*)card;         /* raised card #FFFFFF */
 + (NSColor*)subtle;       /* quiet fill #F1F2ED */
 + (NSColor*)rule;         /* 1 px border #DDE4DC */

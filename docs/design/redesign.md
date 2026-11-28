@@ -1,7 +1,9 @@
 # macOS redesign implementation
 
-The FigCraft page **Ascolto / Redesign proposal (macOS)** now drives the shipped
-macOS UI for the shell, onboarding, Home, Calls, the live panel and Settings. This note
+The FigCraft page **Ascolto / Redesign proposal (macOS)** drove the shipped
+macOS UI for the shell, onboarding, Calls, the live panel and Settings. The
+newer **Ascolto / v2 (macOS)** page replaces Home with a two-destination shell
+that opens on the searchable call list; see [ui-v2.md](ui-v2.md). This note
 records what is implemented, where it lives and what remains.
 
 ## Implemented surfaces
@@ -10,17 +12,16 @@ records what is implemented, where it lives and what remains.
 | --- | --- |
 | Foundations 1–3 | `src/macos/theme.{h,m}`: surface, ink, rule, status and live tokens, 4 px spacing, 10/14 pt radii, SF Pro scale. Dark variants keep the same semantics. |
 | Onboarding 1–5 | `src/macos/onboarding.m`: 960×653 welcome, 1080×640 permission/listening/ready steps, 640×600 AI step, progress dashes, real TCC requests, live-translation switch, IT/EN toggle. |
-| Home 1–3 | `src/macos/home.m`: status hero, live translation card, last call, permissions, AI card. Reads copied snapshots only and reloads the latest call every 20 s off-main. |
-| Calls 1–3 | `src/macos/calls.m`: searchable list, empty state, call detail with Recap/Transcript/Translation/Activity tabs. Reads the archive read-only through `src/macos/history.m`. |
+| Calls 1–3 | `src/macos/calls.m`: large search field, one card per call grouped by day, setup banner and Settings badge while a required permission is missing, empty state, call detail with Recap/Transcript/Translation/Activity tabs. Reads one row per call through `src/macos/history.m`; local retranscription versions stay inside their source call. |
 | Live panel 1–2 | `AscoltoLivePanel` in `src/menubar_macos.m`: grouped turns (speaker chip, time, quiet original, prominent translation), status row, whole-call footer, text size, best-effort screen-sharing exclusion, stay-open preference. |
 | Settings 1–4 | `src/macos/settings_pages.inc`: card layout for General, AI providers, Transcription, Live translation, Recording and Storage, with a second-level settings sidebar. Existing controls absent from the compact boards keep their own cards. |
 | Menu bar 1 | `rebuildMenu` in `src/menubar_macos.m`: state header, start/stop, live translation, open window, latest phrase, local queue, Activity, settings, quit; archive and permission recovery in one submenu. |
 
 The shared app window uses a transparent title bar and a full-size content view
-(`src/macos/settings.m`), a 220 pt sidebar with two levels: Home, Calls and Settings, then the settings
-categories with a way back to Home. Activity opens from Recording, Storage and
-the menu bar.
-Cards are borderless; hierarchy comes from surface tones.
+(`src/macos/settings.m`), a 220 pt sidebar with two top-level destinations, Call
+and Settings, and the settings pages indented while one of them is open. There is
+no Home and no back link. Activity opens from Storage and the menu bar.
+Call cards use a quiet rule border; hierarchy comes from surface tones.
 
 ## Copy and language
 
@@ -32,14 +33,19 @@ and tests.
 
 ## Preview and verification hooks
 
-- `ASCOLTO_OPEN_SECTION=Home|Call|…` opens a section on launch.
+- `ASCOLTO_OPEN_SECTION=Call|General|…` opens a section on launch.
 - `ASCOLTO_ONBOARDING_STEP=0…4` opens a wizard step.
 - `ASCOLTO_SKIP_ONBOARDING=1` bypasses the first-run wizard.
 - `ASCOLTO_UI_LANGUAGE=it|en` pins the copy.
-- `make test-settings` renders every settings page plus Home/Call in light/dark
-  and asserts both languages and the sidebar entries. Previews compose the
-  sidebar and page caches because AppKit does not cache the off-screen content
-  view.
+- `make test-settings` renders every settings page plus the Call shell in
+  light/dark and asserts both languages, the sidebar entries and the setup
+  banner/badge. Previews compose the sidebar and page caches because AppKit does
+  not cache the off-screen content view.
+- `make test-history` asserts that the real window opens on Call, groups one card
+  per call by day and searches title, date and transcript text (including local
+  retranscription versions) on a temporary archive. It also writes the Italian
+  Call list preview, composed from the sidebar and page caches, to
+  `build/history-previews/call-list.png`.
 - `make test-activity` and `make test-history` keep the window, Activity and
   archive regressions green.
 

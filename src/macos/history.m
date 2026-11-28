@@ -35,8 +35,14 @@ static void load_calls(NSString* config, NSInteger limit, void (^completion)(NSA
             "(SELECT count(*) FROM speakers p WHERE p.session_id=s.id),"
             "(SELECT a.path FROM artifacts a WHERE a.session_id=s.id AND a.kind='transcript_md' ORDER BY a.id DESC LIMIT 1),"
             "(SELECT a.path FROM artifacts a WHERE a.session_id=s.id AND a.kind='recap_md' AND a.state='ready' ORDER BY a.id DESC LIMIT 1),"
-            "(SELECT u.text FROM utterances u WHERE u.session_id=s.id ORDER BY u.start_ms DESC LIMIT 1) "
-            "FROM sessions s ORDER BY s.started_at_ms DESC LIMIT ?";
+            "(SELECT u.text FROM utterances u WHERE u.session_id=s.id ORDER BY u.start_ms DESC LIMIT 1),"
+            "(SELECT group_concat(u.text,' ') FROM utterances u WHERE u.session_id=s.id "
+            "OR u.session_id IN (SELECT c.id FROM sessions c WHERE CASE WHEN json_valid(c.metadata_json) "
+            "THEN json_extract(c.metadata_json,'$.native_transcription_source_session') END=s.id)) "
+            "FROM sessions s "
+            "WHERE CASE WHEN json_valid(s.metadata_json) THEN "
+            "json_extract(s.metadata_json,'$.native_transcription_source_session') END IS NULL "
+            "ORDER BY s.started_at_ms DESC LIMIT ?";
         sqlite3_stmt* statement = NULL;
         if (sqlite3_prepare_v2(db, sql, -1, &statement, NULL) == SQLITE_OK) {
             sqlite3_bind_int64(statement, 1, (sqlite3_int64)MAX(1, limit));
@@ -54,6 +60,7 @@ static void load_calls(NSString* config, NSInteger limit, void (^completion)(NSA
                 record.transcriptPath = column(statement, 6);
                 record.recapPath = column(statement, 7);
                 record.snippet = column(statement, 8);
+                record.transcriptText = column(statement, 9) ?: record.snippet;
                 if (record.transcriptPath.length) {
                     record.folderPath = record.transcriptPath.stringByDeletingLastPathComponent;
                     NSString* live = [record.folderPath stringByAppendingPathComponent:@"Live-translation/live-translation.jsonl"];

@@ -782,7 +782,7 @@ static void ascolto_live_last_pair(ascolto_live_app_t* app, NSString** original,
 - (void)onOpenApp:(id)sender {
     (void)sender;
     [self prepareSettings];
-    [_settingsWindow showHome];
+    [_settingsWindow showCalls];
 }
 
 - (void)onSettings:(id)sender {
@@ -791,7 +791,8 @@ static void ascolto_live_last_pair(ascolto_live_app_t* app, NSString** original,
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication*)sender hasVisibleWindows:(BOOL)visible {
     (void)sender; (void)visible;
-    [self onSettings:nil];
+    [self prepareSettings];
+    [_settingsWindow presentWindow];
     return YES;
 }
 

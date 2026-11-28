@@ -3,7 +3,9 @@
 @property (readonly) NSInteger attentionCount;
 - (instancetype)initWithOptions:(NSDictionary* (^)(void))options target:(id)target;
 - (void)showSettings;
-- (void)showHome;
+- (void)showCalls;
+/* Re-present the shared window without changing the current section. */
+- (void)presentWindow;
 - (void)showSection:(NSString*)identifier;
 - (void)showActivity;
 - (void)stopActivityRefresh;

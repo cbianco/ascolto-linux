@@ -3,7 +3,6 @@
 #import "app_icon.h"
 #import "theme.h"
 #import "strings.h"
-#import "home.h"
 #import "calls.h"
 #include "ascolto.h"
 #include "ascolto/ai_settings.h"
@@ -106,15 +105,17 @@ static NSString* permission_button_title(NSInteger state) {
 @property BOOL renderingLocal;
 @property BOOL lastLocalBusy;
 @property AscoltoActivityViewController* activity;
-@property AscoltoHomeViewController* home;
 @property AscoltoCallsViewController* calls;
 @property NSArray<NSButton*>* navigationButtons;
+@property NSArray<NSButton*>* pageButtons;
+@property NSStackView* pageNavigation;
+@property NSView* settingsBadge;
+@property NSTextField* settingsBadgeCount;
 @property BOOL userNavigated;
 @property CGFloat contentHeight;
 @property NSString* builtCategory;
 @property NSTextField* brandLabel;
 @property NSTextField* subtitleLabel;
-@property NSButton* backButton;
 
 - (void)layoutSharedWindow;
 - (ascolto_local_models_t*)localModels;
@@ -167,6 +168,13 @@ static NSString* permission_button_title(NSInteger state) {
 - (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; [self updateStyle]; }
 @end
 
+/* Sidebar badge: never steals the click from the row underneath. */
+@interface AscoltoPassThroughView : NSView
+@end
+@implementation AscoltoPassThroughView
+- (NSView*)hitTest:(NSPoint)point { (void)point; return nil; }
+@end
+
 @implementation AscoltoSettingsWindow
 
 - (instancetype)initWithOptions:(NSDictionary* (^)(void))options target:(id)target {
@@ -177,7 +185,7 @@ static NSString* permission_button_title(NSInteger state) {
     if (self) {
         _options = [options copy]; _actionTarget = target;
         _provider = @"opencode-zen";
-        _category = @"AI providers";
+        _category = @"Call";
         window.title = @"Ascolto";
         window.titleVisibility = NSWindowTitleHidden;
         window.titlebarAppearsTransparent = YES;
@@ -215,16 +223,27 @@ static NSString* permission_button_title(NSInteger state) {
         subtitle.translatesAutoresizingMaskIntoConstraints = NO;
         [sidebar addSubview:subtitle];
 
-        NSArray* categories = @[@"Home", @"Call", @"Settings", @"General", @"AI providers", @"Transcription", @"Live translation", @"Recording", @"Storage"];
+        /* Two destinations only: Call and Settings. Settings pages are indented
+           under the Settings row while one is open. */
+        NSArray* topLevel = @[@"Call", @"Settings"];
+        NSArray* pages = @[@"General", @"AI providers", @"Transcription", @"Live translation", @"Recording", @"Storage"];
         NSMutableArray* navigation = [NSMutableArray array];
+        NSMutableArray* pageButtons = [NSMutableArray array];
         NSStackView* nav = [[NSStackView alloc] initWithFrame:NSZeroRect];
         nav.orientation = NSUserInterfaceLayoutOrientationVertical;
         nav.alignment = NSLayoutAttributeLeading;
         nav.spacing = 4;
         nav.translatesAutoresizingMaskIntoConstraints = NO;
         [sidebar addSubview:nav];
-        for (NSString* identifier in categories) {
-            NSString* title = [identifier isEqual:@"Call"] ? ASTR(@"Calls") : ASTR(identifier);
+        NSStackView* pageNav = [[NSStackView alloc] initWithFrame:NSZeroRect];
+        pageNav.orientation = NSUserInterfaceLayoutOrientationVertical;
+        pageNav.alignment = NSLayoutAttributeLeading;
+        pageNav.spacing = 2;
+        pageNav.translatesAutoresizingMaskIntoConstraints = NO;
+        pageNav.hidden = YES;
+        [sidebar addSubview:pageNav];
+        for (NSString* identifier in topLevel) {
+            NSString* title = [identifier isEqual:@"Call"] ? ASTR(@"Call") : ASTR(@"Settings");
             AscoltoNavigationButton* button = [[AscoltoNavigationButton alloc] initWithFrame:NSZeroRect];
             button.title = title;
             button.target = self;
@@ -235,10 +254,45 @@ static NSString* permission_button_title(NSInteger state) {
             [nav addArrangedSubview:button];
             [navigation addObject:button];
         }
+        for (NSString* identifier in pages) {
+            AscoltoNavigationButton* button = [[AscoltoNavigationButton alloc] initWithFrame:NSZeroRect];
+            button.title = ASTR(identifier);
+            button.target = self;
+            button.action = @selector(selectCategory:);
+            button.identifier = identifier;
+            button.translatesAutoresizingMaskIntoConstraints = NO;
+            [button.heightAnchor constraintEqualToConstant:30].active = YES;
+            [pageNav addArrangedSubview:button];
+            [pageButtons addObject:button];
+            [navigation addObject:button];
+        }
+        _pageNavigation = pageNav;
+        _pageButtons = pageButtons;
         NSTextField* footer = [self label:@"Menu bar · v1.0" size:10 bold:NO];
         footer.textColor = AscoltoTheme.muted;
         footer.translatesAutoresizingMaskIntoConstraints = NO;
         [sidebar addSubview:footer];
+
+        /* Missing required permissions only: a quiet triangle and a count. */
+        NSView* badge = [[AscoltoPassThroughView alloc] initWithFrame:NSZeroRect];
+        badge.translatesAutoresizingMaskIntoConstraints = NO;
+        badge.hidden = YES;
+        badge.accessibilityRole = NSAccessibilityStaticTextRole;
+        NSImageView* badgeIcon = [[NSImageView alloc] initWithFrame:NSZeroRect];
+        badgeIcon.image = [AscoltoTheme symbolNamed:@"exclamationmark.triangle.fill" pointSize:11 weight:NSFontWeightSemibold];
+        badgeIcon.contentTintColor = [AscoltoTheme toneInk:AscoltoToneRequired];
+        badgeIcon.translatesAutoresizingMaskIntoConstraints = NO;
+        NSTextField* badgeCount = [self label:@"" size:11 bold:YES];
+        badgeCount.textColor = [AscoltoTheme toneInk:AscoltoToneRequired];
+        badgeCount.translatesAutoresizingMaskIntoConstraints = NO;
+        NSStackView* badgeRow = [NSStackView stackViewWithViews:@[badgeIcon, badgeCount]];
+        badgeRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        badgeRow.spacing = 3;
+        badgeRow.translatesAutoresizingMaskIntoConstraints = NO;
+        [badge addSubview:badgeRow];
+        [sidebar addSubview:badge];
+        _settingsBadge = badge;
+        _settingsBadgeCount = badgeCount;
 
         [NSLayoutConstraint activateConstraints:@[
             [earMark.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:16],
@@ -253,19 +307,23 @@ static NSString* permission_button_title(NSInteger state) {
             [subtitle.topAnchor constraintEqualToAnchor:brand.bottomAnchor constant:-2],
             [nav.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:12],
             [nav.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-12],
-            [nav.topAnchor constraintEqualToAnchor:earMark.bottomAnchor constant:22],
+            [nav.topAnchor constraintEqualToAnchor:earMark.bottomAnchor constant:26],
+            [pageNav.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:26],
+            [pageNav.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-16],
+            [pageNav.topAnchor constraintEqualToAnchor:nav.bottomAnchor constant:2],
             [footer.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:20],
             [footer.bottomAnchor constraintEqualToAnchor:sidebar.bottomAnchor constant:-16],
+            [badgeRow.leadingAnchor constraintEqualToAnchor:badge.leadingAnchor],
+            [badgeRow.trailingAnchor constraintEqualToAnchor:badge.trailingAnchor],
+            [badgeRow.topAnchor constraintEqualToAnchor:badge.topAnchor],
+            [badgeRow.bottomAnchor constraintEqualToAnchor:badge.bottomAnchor],
+            [badge.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-14],
+            [badge.centerYAnchor constraintEqualToAnchor:((NSButton*)navigation[1]).centerYAnchor],
         ]];
         for (NSButton* button in navigation)
-            [button.widthAnchor constraintEqualToAnchor:nav.widthAnchor].active = YES;
+            [button.widthAnchor constraintEqualToAnchor:button.superview.widthAnchor].active = YES;
         _navigationButtons = navigation;
         _brandLabel = brand; _subtitleLabel = subtitle;
-        _backButton = [[AscoltoNavigationButton alloc] initWithFrame:NSMakeRect(12, 40, 196, 32)];
-        _backButton.title = @"‹ Home";
-        _backButton.identifier = @"Home";
-        _backButton.target = self; _backButton.action = @selector(selectCategory:);
-        [sidebar addSubview:_backButton];
         AscoltoFillView* page = [[AscoltoFillView alloc] initWithFrame:NSMakeRect(220, 0, 800, 780)];
         page.fillColor = AscoltoTheme.surface;
         page.topLeftOrigin = NO;
@@ -286,22 +344,21 @@ static NSString* permission_button_title(NSInteger state) {
     return self;
 }
 
-- (BOOL)dashboardCategory {
-    return [_category isEqual:@"Home"] || [_category isEqual:@"Call"];
+- (BOOL)callsCategory {
+    return [_category isEqual:@"Call"];
 }
 
 - (void)layoutSharedWindow {
     NSSize available = _pageScroll.contentView.bounds.size;
     BOOL activity = [_category isEqual:@"Activity & diagnostics"];
-    BOOL dashboard = [self dashboardCategory];
-    NSSize pageSize = dashboard ? NSMakeSize(MAX(680, available.width), MAX(420, available.height))
+    BOOL calls = [self callsCategory];
+    NSSize pageSize = calls ? NSMakeSize(MAX(680, available.width), MAX(420, available.height))
                      : NSMakeSize(MAX(activity ? 680 : 800, available.width),
                                   activity ? MAX(400,available.height) : MAX(_contentHeight, available.height));
     _canvas.frame = NSMakeRect(0,0,pageSize.width,MAX(pageSize.height,available.height));
     _page.frame = NSMakeRect(0,0,pageSize.width,pageSize.height);
     if (activity) _activity.view.frame = _page.bounds;
-    if (dashboard) {
-        _home.view.frame = _page.bounds;
+    if (calls) {
         _calls.view.frame = _page.bounds;
     }
 }
@@ -352,14 +409,6 @@ static NSString* permission_button_title(NSInteger state) {
         [_page addSubview:_activity.view];
         return;
     }
-    if ([_category isEqual:@"Home"]) {
-        AscoltoHomeViewController* home = [self homeController];
-        home.view.frame = _page.bounds;
-        home.view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        [_page addSubview:home.view];
-        [home refresh];
-        return;
-    }
     if ([_category isEqual:@"Call"]) {
         AscoltoCallsViewController* calls = [self callsController];
         calls.view.frame = _page.bounds;
@@ -378,28 +427,50 @@ static NSString* permission_button_title(NSInteger state) {
 }
 
 - (BOOL)settingsCategory {
-    return ![self dashboardCategory];
+    return ![self callsCategory];
 }
 
-/* Home and Calls show the top level; every other section shows the settings level. */
+/* The sidebar is the same everywhere: Call and Settings on top, settings pages
+   indented below while one of them is open. */
 - (void)updateSidebar {
     BOOL settings = [self settingsCategory];
-    _brandLabel.stringValue = settings ? ASTR(@"Settings") : @"Ascolto";
-    _subtitleLabel.stringValue = settings ? @"Ascolto · macOS" : ASTR(@"on this Mac");
-    _backButton.hidden = !settings;
-    NSStackView* nav = (NSStackView*)_navigationButtons.firstObject.superview;
+    _brandLabel.stringValue = @"Ascolto";
+    _subtitleLabel.stringValue = ASTR(@"on this Mac");
+    _pageNavigation.hidden = !settings;
     for (NSButton* button in _navigationButtons) {
-        BOOL topLevel = [@[@"Home", @"Call", @"Settings"] containsObject:button.identifier];
-        button.hidden = settings == topLevel;
         button.state = [button.identifier isEqual:_category] ? NSControlStateValueOn : NSControlStateValueOff;
-        [(AscoltoNavigationButton*)button updateStyle];
+        if ([button.identifier isEqual:@"Settings"]) {
+            /* Open settings read as the section heading, not as a selected row. */
+            button.state = NSControlStateValueOff;
+            button.font = [NSFont systemFontOfSize:13 weight:settings ? NSFontWeightSemibold : NSFontWeightMedium];
+            button.contentTintColor = settings ? AscoltoTheme.ink : AscoltoTheme.muted;
+            NSMutableParagraphStyle* style = [[NSMutableParagraphStyle alloc] init];
+            style.firstLineHeadIndent = 12;
+            button.attributedTitle = [[NSAttributedString alloc] initWithString:button.title attributes:@{
+                NSFontAttributeName: button.font, NSForegroundColorAttributeName: settings ? AscoltoTheme.ink : AscoltoTheme.muted,
+                NSParagraphStyleAttributeName: style}];
+        } else {
+            [(AscoltoNavigationButton*)button updateStyle];
+        }
     }
-    [nav setNeedsLayout:YES];
+    for (NSButton* button in _pageButtons) [(AscoltoNavigationButton*)button updateStyle];
+    [_pageNavigation setNeedsLayout:YES];
+    [self refreshShellBadge];
+}
+
+- (void)refreshShellBadge {
+    NSDictionary* values = _options();
+    NSInteger missing = ([values[@"microphonePermission"] integerValue] != ASCOLTO_PERMISSION_GRANTED ? 1 : 0)
+                      + ([values[@"audioCapturePermission"] integerValue] != ASCOLTO_PERMISSION_GRANTED ? 1 : 0);
+    _settingsBadge.hidden = missing == 0;
+    _settingsBadgeCount.stringValue = [NSString stringWithFormat:@"%ld", (long)missing];
+    _settingsBadge.accessibilityLabel = missing == 1 ? ASTR(@"1 permission missing")
+        : [NSString stringWithFormat:ASTR(@"%ld permissions missing"), (long)missing];
 }
 
 - (void)selectCategoryIdentifier:(NSString*)identifier {
     if (getenv("ASCOLTO_UI_DEBUG")) fprintf(stderr, "[ui] select section %s\n", identifier.UTF8String);
-    _category = identifier;
+    _category = [identifier isEqual:@"Home"] ? @"Call" : identifier;
     _userNavigated = YES;
     [self buildPage];
     if (!_busy) [self request:@{@"action": @"section", @"section":_category}];
@@ -442,24 +513,6 @@ static NSString* permission_button_title(NSInteger state) {
     };
 }
 
-- (AscoltoHomeViewController*)homeController {
-    if (_home) return _home;
-    _home = [[AscoltoHomeViewController alloc] init];
-    __weak AscoltoSettingsWindow* weakSelf = self;
-    _home.snapshot = ^NSDictionary* {
-        AscoltoSettingsWindow* strongSelf = weakSelf;
-        return strongSelf ? [strongSelf dashboardSnapshot] : @{};
-    };
-    _home.openSettings = ^{ [weakSelf selectCategoryIdentifier:@"General"]; };
-    _home.openCalls = ^{ [weakSelf selectCategoryIdentifier:@"Call"]; };
-    _home.openPath = ^(NSString* path) { [weakSelf openArchivedPath:path]; };
-    _home.toggleRecording = ^{ [weakSelf.actionTarget performSelector:@selector(onToggleRecording:) withObject:nil]; };
-    _home.togglePause = ^{ [weakSelf.actionTarget performSelector:@selector(onTogglePause:) withObject:nil]; };
-    _home.openLivePanel = ^{ [weakSelf.actionTarget performSelector:@selector(onShowLivePanel:) withObject:nil]; };
-    _home.toggleLiveTranslation = ^{ [weakSelf.actionTarget performSelector:@selector(onToggleLiveTranslation:) withObject:nil]; };
-    return _home;
-}
-
 - (AscoltoCallsViewController*)callsController {
     if (_calls) return _calls;
     _calls = [[AscoltoCallsViewController alloc] init];
@@ -470,7 +523,6 @@ static NSString* permission_button_title(NSInteger state) {
     };
     _calls.openPath = ^(NSString* path) { [weakSelf openArchivedPath:path]; };
     _calls.openActivity = ^{ [weakSelf showActivity]; };
-    _calls.startRecording = ^{ [weakSelf.actionTarget performSelector:@selector(onToggleRecording:) withObject:nil]; };
     _calls.openSettings = ^{ [weakSelf selectCategoryIdentifier:@"General"]; };
     return _calls;
 }
@@ -712,7 +764,6 @@ static NSString* permission_button_title(NSInteger state) {
 - (void)cancelWorker { _pendingTask=nil; NSTask* task = _worker; _worker = nil; _busy = NO; if (task.running) [task terminate]; }
 - (void)windowWillClose:(NSNotification*)notification {
     (void)notification; _closing = YES; [self cancelWorker];
-    [_home stopRefreshing];
     [_calls stopLoading];
     [_activity cancelLocalPreparation];
     _secureKey.stringValue = @""; _plainKey.stringValue = @"";
@@ -737,9 +788,9 @@ static NSString* permission_button_title(NSInteger state) {
     [self presentMainWindow];
 }
 
-- (void)showHome {
+- (void)showCalls {
     _closing = NO;
-    [self selectCategoryIdentifier:@"Home"];
+    [self selectCategoryIdentifier:@"Call"];
     [self presentMainWindow];
 }
 
@@ -761,13 +812,20 @@ static NSString* permission_button_title(NSInteger state) {
 - (void)rebuildNavigationTitles {
     for (NSButton* button in _navigationButtons) {
         NSString* identifier = button.identifier;
-        button.title = [identifier isEqual:@"Call"] ? ASTR(@"Calls") : ASTR(identifier);
+        button.title = [identifier isEqual:@"Call"] ? ASTR(@"Call") : ASTR(identifier);
     }
     [self updateSidebar];
 }
 
-- (void)showSettings {
+- (void)presentWindow {
     _closing = NO; [self buildPage]; [self presentMainWindow];
+}
+
+/* The Settings destination opens at its first page when the window is on Call. */
+- (void)showSettings {
+    _closing = NO;
+    if ([self callsCategory]) _category = @"General";
+    [self buildPage]; [self presentMainWindow];
     if (!_settings && !_busy) [self request:@{@"action": @"status"}];
 }
 - (void)showActivity {
@@ -800,6 +858,8 @@ static NSString* permission_button_title(NSInteger state) {
     _archiveLocation.stringValue = values[@"output"] ?: @"";
     [self.sidebar setNeedsDisplay:YES];
     [self.page setNeedsDisplay:YES];
+    [self refreshShellBadge];
+    if (_calls && [self callsCategory]) [_calls refreshSetup];
     _monitoring.state = [values[@"automatic"] boolValue]; _saveAudio.state = [values[@"saveAudio"] boolValue];
     _legacy.state = [values[@"cloudRecap"] boolValue]; _legacyTTS.state = [values[@"tts"] boolValue];
     if (!_nativeMenuTracking) {

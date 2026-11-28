@@ -2,6 +2,7 @@
 #import "theme.h"
 #import "strings.h"
 #import "history.h"
+#include "ascolto.h"
 
 /* Top-left origin so the list starts at the top of the scroll area. */
 @interface AscoltoCallsDocument : NSView
@@ -15,61 +16,83 @@
 @implementation AscoltoCallsBackground
 - (BOOL)isOpaque { return YES; }
 - (void)drawRect:(NSRect)dirtyRect {
-    [AscoltoTheme.surface setFill];
+    [AscoltoTheme.screen setFill];
     NSRectFill(NSIntersectionRect(dirtyRect, self.bounds));
 }
 @end
 
-@interface AscoltoCallRowView : NSView
+static NSString* ascolto_status_text(AscoltoCallRecord* record) {
+    if (record.recapPath.length) return ASTR(@"Recap ready");
+    if (record.translationPath.length) return ASTR(@"Translated");
+    if (record.transcriptPath.length) return ASTR(@"Transcribed");
+    return ASTR(@"Audio only");
+}
+
+/* One call: title first, then duration, participants and state. Only the
+ * audio-only state carries a colour. */
+@interface AscoltoCallCardView : NSView
 @property (nonatomic, strong) AscoltoCallRecord* record;
 @property (nonatomic, copy) void (^selection)(AscoltoCallRecord* record);
-@property (nonatomic, assign) BOOL highlighted;
+- (instancetype)initWithRecord:(AscoltoCallRecord*)record time:(NSString*)time;
 @end
-@implementation AscoltoCallRowView
-- (instancetype)initWithRecord:(AscoltoCallRecord*)record {
+@implementation AscoltoCallCardView
+- (instancetype)initWithRecord:(AscoltoCallRecord*)record time:(NSString*)time {
     self = [super initWithFrame:NSZeroRect];
     if (!self) return nil;
     _record = record;
     self.translatesAutoresizingMaskIntoConstraints = NO;
-    self.wantsLayer = YES;
-    self.layer.cornerRadius = 12.0;
-    NSTextField* date = [AscoltoTheme label:@"" font:[AscoltoTheme semiboldFontOfSize:10] color:AscoltoTheme.muted];
-    NSDateFormatter* formatter = [NSDateFormatter new];
-    formatter.dateStyle = NSDateFormatterShortStyle;
-    formatter.timeStyle = NSDateFormatterShortStyle;
-    date.stringValue = record.started ? [formatter stringFromDate:record.started] : @"—";
-    NSTextField* title = [AscoltoTheme label:record.title font:[AscoltoTheme semiboldFontOfSize:14] color:AscoltoTheme.ink];
-    title.maximumNumberOfLines = 2;
+    self.identifier = [NSString stringWithFormat:@"call:%lld", (long long)record.sessionID];
+    self.toolTip = record.title;
+    self.accessibilityRole = NSAccessibilityButtonRole;
+
+    NSTextField* title = [AscoltoTheme label:record.title font:[AscoltoTheme semiboldFontOfSize:16] color:AscoltoTheme.ink];
+    title.maximumNumberOfLines = 1;
     title.lineBreakMode = NSLineBreakByTruncatingTail;
     title.cell.truncatesLastVisibleLine = YES;
-    NSString* participants = record.participants == 1 ? ASTR(@"1 participant")
-        : record.participants > 1 ? [NSString stringWithFormat:@"%@ %@", [record participantsText], ASTR(@"participants")]
-        : @"—";
-    NSTextField* meta = [AscoltoTheme label:[NSString stringWithFormat:@"%@ · %@", [record durationText], participants]
-                                       font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
-    NSString* badge = record.recapPath.length ? ASTR(@"Recap ready") : record.translationPath.length ? ASTR(@"Translated") : record.transcriptPath.length ? ASTR(@"Transcribed") : ASTR(@"Audio only");
-    AscoltoTone badgeTone = record.recapPath.length ? AscoltoToneSuccess : record.translationPath.length ? AscoltoToneSuccess : AscoltoToneNeutral;
-    AscoltoStatusPill* pill = [AscoltoTheme statusPill:badge tone:badgeTone];
-    [pill.widthAnchor constraintGreaterThanOrEqualToConstant:104].active = YES;
 
-    NSStackView* text = [NSStackView stackViewWithViews:@[date, title, meta]];
-    text.orientation = NSUserInterfaceLayoutOrientationVertical;
-    text.alignment = NSLayoutAttributeLeading;
-    text.spacing = 2;
+    NSString* status = ascolto_status_text(record);
+    NSString* participants = record.participants == 1 ? ASTR(@"1 participant")
+        : [NSString stringWithFormat:@"%@ %@", [record participantsText], ASTR(@"participants")];
+    NSString* metaText = [NSString stringWithFormat:@"%@ · %@ · %@", [record durationText], participants, status];
+    NSMutableAttributedString* meta = [[NSMutableAttributedString alloc] initWithString:metaText
+        attributes:@{NSFontAttributeName: [AscoltoTheme captionFont], NSForegroundColorAttributeName: AscoltoTheme.muted}];
+    if (!record.recapPath.length && !record.translationPath.length && !record.transcriptPath.length) {
+        [meta addAttribute:NSForegroundColorAttributeName value:[AscoltoTheme toneInk:AscoltoToneOptional]
+                     range:[metaText rangeOfString:status options:NSBackwardsSearch]];
+    }
+    NSTextField* metaLabel = [NSTextField labelWithString:@""];
+    metaLabel.attributedStringValue = meta;
+    metaLabel.maximumNumberOfLines = 1;
+    metaLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+
+    NSTextField* timeLabel = [AscoltoTheme label:time font:[AscoltoTheme mediumFontOfSize:12] color:AscoltoTheme.muted];
+    timeLabel.alignment = NSTextAlignmentRight;
+    [timeLabel setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [timeLabel setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    /* The time sits on the title line, as in the v2 cards. */
     NSView* spacer = [[NSView alloc] initWithFrame:NSZeroRect];
     [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-    NSStackView* row = [NSStackView stackViewWithViews:@[text, spacer, pill]];
-    row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-    row.alignment = NSLayoutAttributeCenterY;
-    row.spacing = 12;
-    row.translatesAutoresizingMaskIntoConstraints = NO;
-    [self addSubview:row];
+    NSStackView* titleRow = [NSStackView stackViewWithViews:@[title, spacer, timeLabel]];
+    titleRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    titleRow.alignment = NSLayoutAttributeCenterY;
+    titleRow.spacing = 12;
+    titleRow.translatesAutoresizingMaskIntoConstraints = NO;
+    NSStackView* text = [NSStackView stackViewWithViews:@[titleRow, metaLabel]];
+    text.orientation = NSUserInterfaceLayoutOrientationVertical;
+    text.alignment = NSLayoutAttributeLeading;
+    text.spacing = 3;
+    text.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:text];
     [NSLayoutConstraint activateConstraints:@[
-        [row.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:16],
-        [row.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-16],
-        [row.topAnchor constraintEqualToAnchor:self.topAnchor constant:12],
-        [row.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-12],
+        [text.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:20],
+        [text.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-20],
+        [text.topAnchor constraintEqualToAnchor:self.topAnchor constant:9],
+        [text.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-10],
+        [titleRow.widthAnchor constraintEqualToAnchor:text.widthAnchor],
     ]];
+    self.accessibilityLabel = record.title;
+    self.accessibilityValue = metaText;
     NSClickGestureRecognizer* click = [[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(selected:)];
     [self addGestureRecognizer:click];
     return self;
@@ -80,22 +103,34 @@
 }
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
-    NSBezierPath* path = [NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:12 yRadius:12];
+    NSBezierPath* path = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5) xRadius:16 yRadius:16];
     [[AscoltoTheme card] setFill];
     [path fill];
+    [[AscoltoTheme rule] setStroke];
+    path.lineWidth = 1;
+    [path stroke];
 }
 @end
 
-@interface AscoltoCallsViewController () <NSSearchFieldDelegate>
+@interface AscoltoCallsViewController () <NSTextFieldDelegate>
+@property (nonatomic, strong) NSView* listPage;
 @property (nonatomic, strong) NSStackView* listStack;
-@property (nonatomic, strong) NSSearchField* search;
-@property (nonatomic, strong) NSView* listContainer;
+@property (nonatomic, strong) NSTextField* search;
+@property (nonatomic, strong) AscoltoFillView* banner;
+@property (nonatomic, strong) NSTextField* bannerTitle;
+@property (nonatomic, strong) NSTextField* bannerBody;
+@property (nonatomic, strong) AscoltoButton* setupButton;
 @property (nonatomic, strong) NSView* detailContainer;
-@property (nonatomic, strong) NSView* emptyState;
-@property (nonatomic, strong) NSTextField* hint;
-@property (nonatomic, strong) NSButton* startButton;
 @property (nonatomic, strong) NSArray<AscoltoCallRecord*>* calls;
+@property (nonatomic, strong) NSArray<NSString*>* haystacks;
 @property (nonatomic, strong) AscoltoCallRecord* selected;
+@property (nonatomic, strong) NSTimer* setupTimer;
+@property (nonatomic, strong) NSDateFormatter* mediumDateFormatter;
+@property (nonatomic, strong) NSDateFormatter* shortDateFormatter;
+@property (nonatomic, strong) NSDateFormatter* shortTimeFormatter;
+@property (nonatomic, strong) NSDateFormatter* weekdayFormatter;
+@property (nonatomic, strong) NSDateFormatter* weekTimeFormatter;
+@property (nonatomic, strong) NSDateFormatter* groupKeyFormatter;
 @property (nonatomic, assign) BOOL loading;
 @property (nonatomic, assign) NSInteger detailTab;
 @property (nonatomic, strong) NSNumber* detailCallID;
@@ -108,7 +143,27 @@
     if (!self) return nil;
     self.view = [[AscoltoCallsBackground alloc] initWithFrame:NSMakeRect(0, 0, 800, 700)];
     [self buildInterface];
+    [self buildFormatters];
     return self;
+}
+
+/* One set of formatters: search haystacks and visible dates always agree. */
+- (void)buildFormatters {
+    self.mediumDateFormatter = [NSDateFormatter new];
+    self.mediumDateFormatter.dateStyle = NSDateFormatterMediumStyle;
+    self.mediumDateFormatter.timeStyle = NSDateFormatterNoStyle;
+    self.shortDateFormatter = [NSDateFormatter new];
+    self.shortDateFormatter.dateStyle = NSDateFormatterShortStyle;
+    self.shortDateFormatter.timeStyle = NSDateFormatterNoStyle;
+    self.shortTimeFormatter = [NSDateFormatter new];
+    self.shortTimeFormatter.dateStyle = NSDateFormatterNoStyle;
+    self.shortTimeFormatter.timeStyle = NSDateFormatterShortStyle;
+    self.weekdayFormatter = [NSDateFormatter new];
+    self.weekdayFormatter.dateFormat = [NSDateFormatter dateFormatFromTemplate:@"EEEE" options:0 locale:nil];
+    self.weekTimeFormatter = [NSDateFormatter new];
+    self.weekTimeFormatter.dateFormat = [NSDateFormatter dateFormatFromTemplate:@"EEE HH:mm" options:0 locale:nil];
+    self.groupKeyFormatter = [NSDateFormatter new];
+    self.groupKeyFormatter.dateFormat = @"yyyy-MM-dd";
 }
 
 - (void)viewWillAppear {
@@ -118,80 +173,147 @@
 
 - (void)stopLoading {
     self.loading = NO;
+    [self.setupTimer invalidate];
+    self.setupTimer = nil;
+}
+
+- (NSInteger)missingRequiredPermissions {
+    NSDictionary* values = self.snapshot ? self.snapshot() : @{};
+    NSInteger missing = 0;
+    if ([values[@"micPermission"] integerValue] != ASCOLTO_PERMISSION_GRANTED) missing++;
+    if ([values[@"sysPermission"] integerValue] != ASCOLTO_PERMISSION_GRANTED) missing++;
+    return missing;
+}
+
+/* Copy that is created once, not per row, follows a language change. */
+- (void)applyCopy {
+    self.search.placeholderString = ASTR(@"Search calls");
+    self.search.placeholderAttributedString = [[NSAttributedString alloc] initWithString:ASTR(@"Search calls")
+        attributes:@{NSFontAttributeName: self.search.font, NSForegroundColorAttributeName: AscoltoTheme.muted}];
+    self.search.accessibilityLabel = ASTR(@"Search calls");
+    self.bannerTitle.stringValue = ASTR(@"Complete setup");
+    if (![self.setupButton.title isEqual:ASTR(@"Open settings")]) self.setupButton.title = ASTR(@"Open settings");
+}
+
+- (void)refreshSetup {
+    [self applyCopy];
+    NSInteger missing = [self missingRequiredPermissions];
+    self.banner.hidden = missing == 0;
+    if (!missing) return;
+    NSDictionary* values = self.snapshot ? self.snapshot() : @{};
+    BOOL microphone = [values[@"micPermission"] integerValue] != ASCOLTO_PERMISSION_GRANTED;
+    BOOL systemAudio = [values[@"sysPermission"] integerValue] != ASCOLTO_PERMISSION_GRANTED;
+    self.bannerBody.stringValue = microphone && systemAudio ? ASTR(@"Microphone and system audio are missing.")
+        : microphone ? ASTR(@"Microphone is missing. Without it Ascolto cannot transcribe your voice.")
+        : ASTR(@"System audio is missing. You can start with microphone only.");
+    self.banner.accessibilityLabel = [NSString stringWithFormat:@"%@. %@", self.bannerTitle.stringValue, self.bannerBody.stringValue];
 }
 
 - (void)buildInterface {
+    /* Call page: title, setup banner, search pill and the grouped list. */
+    self.listPage = [[NSView alloc] initWithFrame:NSZeroRect];
+    self.listPage.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.listPage];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.listPage.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.listPage.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [self.listPage.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [self.listPage.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+    ]];
+
     NSStackView* layout = [[NSStackView alloc] initWithFrame:NSZeroRect];
     layout.orientation = NSUserInterfaceLayoutOrientationVertical;
     layout.alignment = NSLayoutAttributeLeading;
-    layout.spacing = 12;
+    layout.spacing = 14;
     layout.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:layout];
+    [self.listPage addSubview:layout];
     [NSLayoutConstraint activateConstraints:@[
-        [layout.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24],
-        [layout.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24],
-        [layout.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:20],
-        [layout.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor constant:-20],
+        [layout.leadingAnchor constraintEqualToAnchor:self.listPage.leadingAnchor constant:32],
+        [layout.trailingAnchor constraintEqualToAnchor:self.listPage.trailingAnchor constant:-32],
+        [layout.topAnchor constraintEqualToAnchor:self.listPage.topAnchor constant:26],
+        [layout.bottomAnchor constraintEqualToAnchor:self.listPage.bottomAnchor constant:-20],
     ]];
 
-    NSTextField* title = [AscoltoTheme label:ASTR(@"Calls") font:[AscoltoTheme semiboldFontOfSize:24] color:AscoltoTheme.ink];
-    NSView* spacer = [[NSView alloc] initWithFrame:NSZeroRect];
-    [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-    self.hint = [AscoltoTheme label:ASTR(@"Newest calls first. Search filters title, date and participants.") font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
-    NSStackView* header = [NSStackView stackViewWithViews:@[title, spacer]];
-    header.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-    [layout addArrangedSubview:header];
-    [header.widthAnchor constraintEqualToAnchor:layout.widthAnchor].active = YES;
+    NSTextField* title = [AscoltoTheme label:ASTR(@"Call") font:[AscoltoTheme semiboldFontOfSize:24] color:AscoltoTheme.ink];
+    [layout addArrangedSubview:title];
+    [title.widthAnchor constraintEqualToAnchor:layout.widthAnchor].active = YES;
+    [layout setCustomSpacing:18 afterView:title];
 
-    NSView* rule = [AscoltoTheme ruleView];
-    [rule.heightAnchor constraintEqualToConstant:1].active = YES;
-    [layout addArrangedSubview:rule];
-    [rule.widthAnchor constraintEqualToAnchor:layout.widthAnchor].active = YES;
+    /* Setup banner: only while a required permission is missing. */
+    self.banner = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
+    self.banner.fillColor = [AscoltoTheme toneFill:AscoltoToneOptional];
+    self.banner.cornerRadius = 14;
+    self.banner.translatesAutoresizingMaskIntoConstraints = NO;
+    self.bannerTitle = [AscoltoTheme label:ASTR(@"Complete setup") font:[AscoltoTheme semiboldFontOfSize:16] color:AscoltoTheme.ink];
+    self.bannerBody = [AscoltoTheme label:@"" font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
+    self.bannerBody.maximumNumberOfLines = 2;
+    NSStackView* bannerText = [NSStackView stackViewWithViews:@[self.bannerTitle, self.bannerBody]];
+    bannerText.orientation = NSUserInterfaceLayoutOrientationVertical;
+    bannerText.alignment = NSLayoutAttributeLeading;
+    bannerText.spacing = 2;
+    AscoltoButton* setup = [AscoltoButton title:ASTR(@"Open settings") style:AscoltoButtonStylePrimary target:self action:@selector(openSettingsPressed:)];
+    [setup.heightAnchor constraintEqualToConstant:34].active = YES;
+    [setup.widthAnchor constraintGreaterThanOrEqualToConstant:150].active = YES;
+    self.setupButton = setup;
+    NSView* bannerSpacer = [[NSView alloc] initWithFrame:NSZeroRect];
+    [bannerSpacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSStackView* bannerRow = [NSStackView stackViewWithViews:@[bannerText, bannerSpacer, setup]];
+    bannerRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    bannerRow.alignment = NSLayoutAttributeCenterY;
+    bannerRow.spacing = 16;
+    bannerRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.banner addSubview:bannerRow];
+    [NSLayoutConstraint activateConstraints:@[
+        [bannerRow.leadingAnchor constraintEqualToAnchor:self.banner.leadingAnchor constant:20],
+        [bannerRow.trailingAnchor constraintEqualToAnchor:self.banner.trailingAnchor constant:-20],
+        [bannerRow.topAnchor constraintEqualToAnchor:self.banner.topAnchor constant:14],
+        [bannerRow.bottomAnchor constraintEqualToAnchor:self.banner.bottomAnchor constant:-14],
+    ]];
+    [layout addArrangedSubview:self.banner];
+    [self.banner.widthAnchor constraintEqualToAnchor:layout.widthAnchor].active = YES;
+    [layout setCustomSpacing:40 afterView:self.banner];
 
-    self.search = [[NSSearchField alloc] initWithFrame:NSZeroRect];
-    self.search.placeholderString = ASTR(@"Search by title, date or participant");
+    /* Large filled search pill; the field itself stays borderless. */
+    AscoltoFillView* searchPill = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
+    searchPill.fillColor = AscoltoTheme.field;
+    searchPill.cornerRadius = 28;
+    searchPill.translatesAutoresizingMaskIntoConstraints = NO;
+    NSImageView* magnifier = [[NSImageView alloc] initWithFrame:NSZeroRect];
+    magnifier.image = [AscoltoTheme symbolNamed:@"magnifyingglass" pointSize:16 weight:NSFontWeightRegular];
+    magnifier.contentTintColor = AscoltoTheme.muted;
+    magnifier.translatesAutoresizingMaskIntoConstraints = NO;
+    self.search = [[NSTextField alloc] initWithFrame:NSZeroRect];
+    self.search.bordered = NO;
+    self.search.drawsBackground = NO;
+    self.search.focusRingType = NSFocusRingTypeNone;
+    self.search.font = [NSFont systemFontOfSize:16 weight:NSFontWeightRegular];
+    self.search.textColor = AscoltoTheme.ink;
     self.search.delegate = self;
+    self.search.identifier = @"callSearch";
+    self.search.accessibilityLabel = ASTR(@"Search calls");
     self.search.translatesAutoresizingMaskIntoConstraints = NO;
-    [layout addArrangedSubview:self.search];
-    [self.search.widthAnchor constraintEqualToAnchor:layout.widthAnchor].active = YES;
-    [self.search.heightAnchor constraintEqualToConstant:32].active = YES;
-
-    self.listContainer = [[NSView alloc] initWithFrame:NSZeroRect];
-    self.listContainer.translatesAutoresizingMaskIntoConstraints = NO;
-    self.detailContainer = [[NSView alloc] initWithFrame:NSZeroRect];
-    self.detailContainer.translatesAutoresizingMaskIntoConstraints = NO;
-    self.detailContainer.hidden = YES;
-    [layout addArrangedSubview:self.listContainer];
-    [layout addArrangedSubview:self.detailContainer];
-    [self.listContainer.widthAnchor constraintEqualToAnchor:layout.widthAnchor].active = YES;
-    [self.detailContainer.widthAnchor constraintEqualToAnchor:layout.widthAnchor].active = YES;
-    [self.listContainer.heightAnchor constraintGreaterThanOrEqualToConstant:400].active = YES;
-
-    /* Empty state */
-    self.emptyState = [[NSView alloc] initWithFrame:NSZeroRect];
-    self.emptyState.translatesAutoresizingMaskIntoConstraints = NO;
-    NSTextField* emptyTitle = [AscoltoTheme label:ASTR(@"No calls yet") font:[AscoltoTheme semiboldFontOfSize:20] color:AscoltoTheme.ink];
-    NSTextField* emptyBody = [AscoltoTheme label:ASTR(@"Ascolto is listening: your first call will appear here.") font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
-    self.startButton = [AscoltoButton title:ASTR(@"Start manually") style:AscoltoButtonStylePrimary target:self action:@selector(start:)];
-    [self.startButton.heightAnchor constraintEqualToConstant:36].active = YES;
-    [self.startButton.widthAnchor constraintEqualToConstant:180].active = YES;
-    NSStackView* empty = [NSStackView stackViewWithViews:@[emptyTitle, emptyBody, self.startButton]];
-    empty.orientation = NSUserInterfaceLayoutOrientationVertical;
-    empty.alignment = NSLayoutAttributeLeading;
-    empty.spacing = 10;
-    empty.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.emptyState addSubview:empty];
+    [searchPill addSubview:magnifier];
+    [searchPill addSubview:self.search];
     [NSLayoutConstraint activateConstraints:@[
-        [empty.leadingAnchor constraintEqualToAnchor:self.emptyState.leadingAnchor],
-        [empty.trailingAnchor constraintEqualToAnchor:self.emptyState.trailingAnchor],
-        [empty.topAnchor constraintEqualToAnchor:self.emptyState.topAnchor constant:40],
-        [self.emptyState.heightAnchor constraintGreaterThanOrEqualToConstant:220],
+        [searchPill.heightAnchor constraintEqualToConstant:56],
+        [magnifier.leadingAnchor constraintEqualToAnchor:searchPill.leadingAnchor constant:20],
+        [magnifier.centerYAnchor constraintEqualToAnchor:searchPill.centerYAnchor],
+        [magnifier.widthAnchor constraintEqualToConstant:20],
+        [magnifier.heightAnchor constraintEqualToConstant:20],
+        [self.search.leadingAnchor constraintEqualToAnchor:magnifier.trailingAnchor constant:14],
+        [self.search.trailingAnchor constraintEqualToAnchor:searchPill.trailingAnchor constant:-20],
+        [self.search.centerYAnchor constraintEqualToAnchor:searchPill.centerYAnchor],
     ]];
+    NSClickGestureRecognizer* focusSearch = [[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(focusSearch:)];
+    [searchPill addGestureRecognizer:focusSearch];
+    [layout addArrangedSubview:searchPill];
+    [searchPill.widthAnchor constraintEqualToAnchor:layout.widthAnchor].active = YES;
 
     self.listStack = [[NSStackView alloc] initWithFrame:NSZeroRect];
     self.listStack.orientation = NSUserInterfaceLayoutOrientationVertical;
     self.listStack.alignment = NSLayoutAttributeLeading;
-    self.listStack.spacing = 8;
+    self.listStack.spacing = 7;
+    self.listStack.translatesAutoresizingMaskIntoConstraints = NO;
 
     NSScrollView* scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
     scroll.hasVerticalScroller = YES;
@@ -201,7 +323,6 @@
     NSView* document = [[AscoltoCallsDocument alloc] initWithFrame:NSMakeRect(0, 0, 600, 400)];
     document.translatesAutoresizingMaskIntoConstraints = NO;
     scroll.documentView = document;
-    self.listStack.translatesAutoresizingMaskIntoConstraints = NO;
     [document addSubview:self.listStack];
     [NSLayoutConstraint activateConstraints:@[
         [self.listStack.leadingAnchor constraintEqualToAnchor:document.leadingAnchor],
@@ -210,24 +331,30 @@
         [self.listStack.bottomAnchor constraintEqualToAnchor:document.bottomAnchor],
         [document.widthAnchor constraintEqualToAnchor:scroll.contentView.widthAnchor],
     ]];
-    [self.listContainer addSubview:scroll];
-    [self.listContainer addSubview:self.emptyState];
+    [layout addArrangedSubview:scroll];
+    [scroll.widthAnchor constraintEqualToAnchor:layout.widthAnchor].active = YES;
+    [scroll.heightAnchor constraintGreaterThanOrEqualToConstant:240].active = YES;
+    [scroll setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationVertical];
+
+    /* Call detail replaces the list until it is closed. */
+    self.detailContainer = [[NSView alloc] initWithFrame:NSZeroRect];
+    self.detailContainer.translatesAutoresizingMaskIntoConstraints = NO;
+    self.detailContainer.hidden = YES;
+    [self.view addSubview:self.detailContainer];
     [NSLayoutConstraint activateConstraints:@[
-        [scroll.leadingAnchor constraintEqualToAnchor:self.listContainer.leadingAnchor],
-        [scroll.trailingAnchor constraintEqualToAnchor:self.listContainer.trailingAnchor],
-        [scroll.topAnchor constraintEqualToAnchor:self.listContainer.topAnchor],
-        [scroll.bottomAnchor constraintEqualToAnchor:self.listContainer.bottomAnchor],
-        [self.emptyState.leadingAnchor constraintEqualToAnchor:self.listContainer.leadingAnchor],
-        [self.emptyState.trailingAnchor constraintEqualToAnchor:self.listContainer.trailingAnchor],
-        [self.emptyState.topAnchor constraintEqualToAnchor:self.listContainer.topAnchor],
+        [self.detailContainer.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:28],
+        [self.detailContainer.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-28],
+        [self.detailContainer.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:24],
+        [self.detailContainer.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor constant:-20],
     ]];
-    [layout addArrangedSubview:self.hint];
-    [self.hint.widthAnchor constraintEqualToAnchor:layout.widthAnchor].active = YES;
+    [self refreshSetup];
 }
 
 - (void)reload {
     NSDictionary* values = self.snapshot ? self.snapshot() : @{};
     NSString* config = values[@"configPath"];
+    [self startSetupTimer];
+    [self refreshSetup];
     if (!config.length) { [self renderCalls:@[]]; return; }
     self.loading = YES;
     __weak AscoltoCallsViewController* weakSelf = self;
@@ -239,22 +366,95 @@
     });
 }
 
-- (NSArray<AscoltoCallRecord*>*)filtered {
-    NSString* query = [self.search.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].lowercaseString;
-    if (!query.length) return self.calls ?: @[];
-    NSMutableArray* result = [NSMutableArray array];
-    NSDateFormatter* formatter = [NSDateFormatter new];
-    formatter.dateStyle = NSDateFormatterMediumStyle;
-    for (AscoltoCallRecord* call in self.calls ?: @[]) {
-        NSString* haystack = [NSString stringWithFormat:@"%@ %@ %@", call.title ?: @"", call.started ? [formatter stringFromDate:call.started] : @"", call.snippet ?: @""].lowercaseString;
-        if ([haystack containsString:query]) [result addObject:call];
+- (void)startSetupTimer {
+    if (self.setupTimer) return;
+    __weak AscoltoCallsViewController* weakSelf = self;
+    self.setupTimer = [NSTimer timerWithTimeInterval:1.5 repeats:YES block:^(NSTimer* timer) {
+        (void)timer;
+        [weakSelf refreshSetup];
+    }];
+    [NSRunLoop.mainRunLoop addTimer:self.setupTimer forMode:NSRunLoopCommonModes];
+}
+
+/* Title, every localized date and the committed transcript text are searched;
+ * local retranscription versions are part of their source call. */
+- (NSString*)haystackForRecord:(AscoltoCallRecord*)call {
+    NSMutableString* text = [NSMutableString stringWithString:call.title ?: @""];
+    if (call.transcriptText.length) [text appendFormat:@" %@", call.transcriptText];
+    if (call.started) {
+        [text appendFormat:@" %@ %@ %@ %@", [self.mediumDateFormatter stringFromDate:call.started],
+            [self.shortDateFormatter stringFromDate:call.started], [self.shortTimeFormatter stringFromDate:call.started],
+            [self.weekdayFormatter stringFromDate:call.started]];
+        NSCalendar* calendar = NSCalendar.currentCalendar;
+        if ([calendar isDateInToday:call.started]) [text appendFormat:@" %@", ASTR(@"Today")];
+        else if ([calendar isDateInYesterday:call.started]) [text appendFormat:@" %@", ASTR(@"Yesterday")];
     }
-    return result;
+    return text.lowercaseString;
 }
 
 - (void)renderCalls:(NSArray<AscoltoCallRecord*>*)calls {
     self.calls = calls;
+    NSMutableArray<NSString*>* haystacks = [NSMutableArray arrayWithCapacity:calls.count];
+    for (AscoltoCallRecord* call in calls) [haystacks addObject:[self haystackForRecord:call]];
+    self.haystacks = haystacks;
     [self renderList];
+}
+
+- (NSArray<AscoltoCallRecord*>*)filtered {
+    NSString* query = [self.search.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
+    if (!query.length) return self.calls ?: @[];
+    NSArray<NSString*>* terms = [query componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    NSMutableArray<AscoltoCallRecord*>* result = [NSMutableArray array];
+    for (NSUInteger index = 0; index < self.calls.count; index++) {
+        NSString* haystack = index < self.haystacks.count ? self.haystacks[index] : @"";
+        BOOL matches = YES;
+        for (NSString* term in terms) {
+            if (!term.length) continue;
+            if (![haystack containsString:term]) { matches = NO; break; }
+        }
+        if (matches) [result addObject:self.calls[index]];
+    }
+    return result;
+}
+
+- (NSString*)groupIdentifierForDate:(NSDate*)date {
+    if (!date) return @"unknown";
+    NSCalendar* calendar = NSCalendar.currentCalendar;
+    if ([calendar isDateInToday:date]) return @"today";
+    if ([calendar isDateInYesterday:date]) return @"yesterday";
+    if ([calendar isDate:date equalToDate:NSDate.date toUnitGranularity:NSCalendarUnitWeekOfYear]) return @"week";
+    return [self.groupKeyFormatter stringFromDate:date];
+}
+
+- (NSString*)groupTitleForIdentifier:(NSString*)identifier date:(NSDate*)date {
+    if ([identifier isEqual:@"today"]) return ASTR(@"Today");
+    if ([identifier isEqual:@"yesterday"]) return ASTR(@"Yesterday");
+    if ([identifier isEqual:@"week"]) return ASTR(@"This week");
+    return date ? [self.mediumDateFormatter stringFromDate:date] : ASTR(@"Unknown call");
+}
+
+/* Today and dated groups need only the time; "This week" adds the weekday
+ * because its heading names no day. */
+- (NSString*)timeTextForDate:(NSDate*)date group:(NSString*)group {
+    NSDateFormatter* formatter = [group isEqual:@"week"] ? self.weekTimeFormatter : self.shortTimeFormatter;
+    return date ? [formatter stringFromDate:date] : @"—";
+}
+
+- (NSView*)groupHeader:(NSString*)identifier title:(NSString*)title {
+    NSTextField* label = [AscoltoTheme label:title font:[AscoltoTheme semiboldFontOfSize:12] color:AscoltoTheme.muted];
+    label.identifier = [@"group:" stringByAppendingString:identifier];
+    NSView* container = [[NSView alloc] initWithFrame:NSZeroRect];
+    container.translatesAutoresizingMaskIntoConstraints = NO;
+    container.identifier = [@"group:" stringByAppendingString:identifier];
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    [container addSubview:label];
+    [NSLayoutConstraint activateConstraints:@[
+        [label.leadingAnchor constraintEqualToAnchor:container.leadingAnchor constant:16],
+        [label.trailingAnchor constraintLessThanOrEqualToAnchor:container.trailingAnchor],
+        [label.topAnchor constraintEqualToAnchor:container.topAnchor constant:6],
+        [label.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
+    ]];
+    return container;
 }
 
 - (void)renderList {
@@ -262,23 +462,44 @@
         [self.listStack removeArrangedSubview:view];
         [view removeFromSuperview];
     }
-    NSArray<AscoltoCallRecord*>* visible = [self filtered];
-    self.emptyState.hidden = visible.count > 0;
-    self.hint.stringValue = visible.count ? [NSString stringWithFormat:@"%@", ASTR(@"Newest calls first. Search filters title, date and participants.")] : ASTR(@"Ascolto is listening: your first call will appear here.");
-    self.listContainer.hidden = self.selected != nil;
+    self.listPage.hidden = self.selected != nil;
     self.detailContainer.hidden = self.selected == nil;
+    if (self.selected) return;
+
+    NSArray<AscoltoCallRecord*>* visible = [self filtered];
+    if (!visible.count) {
+        NSString* text = (self.calls.count || self.search.stringValue.length) ? ASTR(@"No call matches this search.")
+                                                                           : ASTR(@"No calls yet");
+        NSTextField* empty = [AscoltoTheme label:text font:[AscoltoTheme mediumFontOfSize:15] color:AscoltoTheme.muted];
+        empty.identifier = @"callListEmpty";
+        [self.listStack addArrangedSubview:empty];
+        [empty.widthAnchor constraintEqualToAnchor:self.listStack.widthAnchor].active = YES;
+        return;
+    }
+    NSString* previousGroup = nil;
+    NSView* previousCard = nil;
     for (AscoltoCallRecord* call in visible) {
-        AscoltoCallRowView* row = [[AscoltoCallRowView alloc] initWithRecord:call];
+        NSString* group = [self groupIdentifierForDate:call.started];
+        if (!previousGroup || ![group isEqual:previousGroup]) {
+            NSView* header = [self groupHeader:group title:[self groupTitleForIdentifier:group date:call.started]];
+            if (previousCard) [self.listStack setCustomSpacing:13 afterView:previousCard];
+            [self.listStack addArrangedSubview:header];
+            [header.widthAnchor constraintEqualToAnchor:self.listStack.widthAnchor].active = YES;
+            [self.listStack setCustomSpacing:5 afterView:header];
+            previousGroup = group;
+        }
+        AscoltoCallCardView* card = [[AscoltoCallCardView alloc] initWithRecord:call time:[self timeTextForDate:call.started group:group]];
         __weak AscoltoCallsViewController* weakSelf = self;
-        row.selection = ^(AscoltoCallRecord* record) {
+        card.selection = ^(AscoltoCallRecord* record) {
             AscoltoCallsViewController* strongSelf = weakSelf;
             if (!strongSelf) return;
             strongSelf.selected = record;
             [strongSelf renderList];
             [strongSelf renderDetail];
         };
-        [self.listStack addArrangedSubview:row];
-        [row.widthAnchor constraintEqualToAnchor:self.listStack.widthAnchor].active = YES;
+        [self.listStack addArrangedSubview:card];
+        [card.widthAnchor constraintEqualToAnchor:self.listStack.widthAnchor].active = YES;
+        previousCard = card;
     }
 }
 
@@ -287,9 +508,14 @@
     [self renderList];
 }
 
-- (void)start:(id)sender {
+- (void)focusSearch:(id)sender {
     (void)sender;
-    if (self.startRecording) self.startRecording();
+    [self.view.window makeFirstResponder:self.search];
+}
+
+- (void)openSettingsPressed:(id)sender {
+    (void)sender;
+    if (self.openSettings) self.openSettings();
 }
 
 - (NSString*)detailTextFor:(AscoltoCallRecord*)call tab:(NSInteger)tab {
@@ -319,7 +545,7 @@
         [layout.topAnchor constraintEqualToAnchor:self.detailContainer.topAnchor],
         [layout.bottomAnchor constraintEqualToAnchor:self.detailContainer.bottomAnchor],
     ]];
-    NSButton* back = [NSButton buttonWithTitle:@"‹  Calls" target:self action:@selector(back:)];
+    NSButton* back = [NSButton buttonWithTitle:ASTR(@"‹ Calls") target:self action:@selector(back:)];
     back.bezelStyle = NSBezelStyleInline;
     back.contentTintColor = AscoltoTheme.accent;
     [layout addArrangedSubview:back];
