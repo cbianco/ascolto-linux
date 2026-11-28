@@ -41,6 +41,35 @@ static void verifySignInButton(AscoltoSettingsWindow *controller, NSString *dire
     button.enabled = YES;
 }
 
+/* AppKit does not cache the full-size content view of an off-screen window, so
+ * compose the sidebar and the whole page from their own caches. */
+static NSData *windowPNG(AscoltoSettingsWindow *controller) {
+    NSView *sidebar = [controller valueForKey:@"sidebar"], *page = [controller valueForKey:@"page"];
+    NSSize size = NSMakeSize(NSWidth(sidebar.bounds) + NSWidth(page.bounds), MAX(NSHeight(sidebar.bounds), NSHeight(page.bounds)));
+    NSBitmapImageRep *left = [sidebar bitmapImageRepForCachingDisplayInRect:sidebar.bounds];
+    [sidebar cacheDisplayInRect:sidebar.bounds toBitmapImageRep:left];
+    NSBitmapImageRep *right = [page bitmapImageRepForCachingDisplayInRect:page.bounds];
+    [page cacheDisplayInRect:page.bounds toBitmapImageRep:right];
+    NSBitmapImageRep *out = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:size.width pixelsHigh:size.height
+        bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:out];
+    [[NSColor windowBackgroundColor] setFill];
+    NSRectFill(NSMakeRect(0, 0, size.width, size.height));
+    [left drawInRect:NSMakeRect(0, size.height - NSHeight(sidebar.bounds), NSWidth(sidebar.bounds), NSHeight(sidebar.bounds))];
+    [right drawInRect:NSMakeRect(NSWidth(sidebar.bounds), size.height - NSHeight(page.bounds), NSWidth(page.bounds), NSHeight(page.bounds))
+             fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+    [NSGraphicsContext restoreGraphicsState];
+    return [out representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+}
+
+static BOOL containsLabel(NSView *view, NSString *text) {
+    if ([view isKindOfClass:NSTextField.class] && [[(NSTextField *)view stringValue] containsString:text]) return YES;
+    if ([view isKindOfClass:NSButton.class] && [[(NSButton *)view title] containsString:text]) return YES;
+    for (NSView *child in view.subviews) if (containsLabel(child, text)) return YES;
+    return NO;
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc != 2) return 2;
@@ -84,7 +113,7 @@ int main(int argc, const char **argv) {
         for (NSString *appearanceName in @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) {
             controller.window.appearance = [NSAppearance appearanceNamed:appearanceName];
             NSString *theme = [appearanceName isEqual:NSAppearanceNameAqua] ? @"light" : @"dark";
-            for (NSString *category in @[@"General", @"AI providers", @"Transcription", @"Recording", @"Storage"]) {
+            for (NSString *category in @[@"General", @"AI providers", @"Transcription", @"Live translation", @"Recording", @"Storage"]) {
                 NSArray *providers = [category isEqual:@"AI providers"] ? @[@"opencode-zen", @"opencode-go", @"openrouter", @"openai"] : @[@"opencode-zen"];
                 for (NSString *provider in providers) {
                     [controller setValue:category forKey:@"category"]; [controller setValue:provider forKey:@"provider"];
@@ -92,10 +121,7 @@ int main(int argc, const char **argv) {
                         [controller buildPage];
                         [controller.window.contentView layoutSubtreeIfNeeded];
                         [controller.window displayIfNeeded];
-                        NSView *view = controller.window.contentView;
-                        NSBitmapImageRep *rep = [view bitmapImageRepForCachingDisplayInRect:view.bounds];
-                        [view cacheDisplayInRect:view.bounds toBitmapImageRep:rep];
-                        NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                        NSData *png = windowPNG(controller);
                         NSString *name = [NSString stringWithFormat:@"settings-%@-%@-%@.png", theme, [category stringByReplacingOccurrencesOfString:@" " withString:@"-"], provider];
                         NSCAssert([png writeToFile:[directory stringByAppendingPathComponent:name] atomically:YES], @"Native preview must render");
                         if ([provider isEqual:@"openai"]) {
@@ -113,10 +139,10 @@ int main(int argc, const char **argv) {
                             NSButton *audio = [controller valueForKey:@"audioPermissionButton"];
                             NSButton *ax = [controller valueForKey:@"accessibilityPermissionButton"];
                             NSButton *calendar = [controller valueForKey:@"calendarPermissionButton"];
-                            NSCAssert([mic.title isEqual:@"Microphone access: Allowed"] && !mic.enabled, @"Granted microphone must be shown as allowed");
-                            NSCAssert([audio.title isEqual:@"Allow call audio capture…"] && audio.enabled, @"Undetermined call audio must stay actionable");
-                            NSCAssert([ax.title isEqual:@"Accessibility access: Allowed"] && !ax.enabled, @"Granted accessibility must be shown as allowed");
-                            NSCAssert([calendar.title isEqual:@"Calendar access: Open Settings…"] && calendar.enabled, @"Denied calendar must link to settings");
+                            NSCAssert([mic.title isEqual:@"Granted"] && !mic.enabled, @"Granted microphone must be shown as allowed");
+                            NSCAssert([audio.title isEqual:@"Allow…"] && audio.enabled, @"Undetermined call audio must stay actionable");
+                            NSCAssert([ax.title isEqual:@"Granted"] && !ax.enabled, @"Granted accessibility must be shown as allowed");
+                            NSCAssert([calendar.title isEqual:@"Open Settings…"] && calendar.enabled, @"Denied calendar must link to settings");
                             NSCAssert(mic.action == NSSelectorFromString(@"onMicrophonePrivacy:") &&
                                       audio.action == NSSelectorFromString(@"onRequestSysAudioPermission:") &&
                                       ax.action == NSSelectorFromString(@"onRequestAccessibility:") &&
@@ -166,7 +192,7 @@ int main(int argc, const char **argv) {
                     localModels.models[4].transferred=9000000000ULL;
                 }
                 snprintf(localModels.active,40,"%s",[state isEqual:@"recording"]?"whisper-turbo-q5":"");localModels.models[1].active=[state isEqual:@"recording"];localModels.revision++;
-                [controller.window.appearance performAsCurrentDrawingAppearance:^{[controller buildPage];if([state hasPrefix:@"nemotron-"]||[state hasPrefix:@"bf16-"]||[state hasPrefix:@"q8-"]){NSView *rows=[controller valueForKey:@"localRows"];[rows scrollRectToVisible:NSMakeRect(0,0,rows.bounds.size.width,88)];} [controller.window displayIfNeeded];NSView *view=controller.window.contentView;NSBitmapImageRep *rep=[view bitmapImageRepForCachingDisplayInRect:view.bounds];[view cacheDisplayInRect:view.bounds toBitmapImageRep:rep];NSString *name=[NSString stringWithFormat:@"local-models-%@-%@.png",theme,state];NSCAssert([[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[directory stringByAppendingPathComponent:name] atomically:YES],@"Local model preview must render");}];
+                [controller.window.appearance performAsCurrentDrawingAppearance:^{[controller buildPage];if([state hasPrefix:@"nemotron-"]||[state hasPrefix:@"bf16-"]||[state hasPrefix:@"q8-"]){NSView *rows=[controller valueForKey:@"localRows"];[rows scrollRectToVisible:NSMakeRect(0,0,rows.bounds.size.width,88)];} [controller.window displayIfNeeded];NSString *name=[NSString stringWithFormat:@"local-models-%@-%@.png",theme,state];NSCAssert([windowPNG(controller) writeToFile:[directory stringByAppendingPathComponent:name] atomically:YES],@"Local model preview must render");}];
             }
         }
         [controller setValue:@0 forKey:@"transcriptionTab"];
@@ -187,8 +213,51 @@ int main(int argc, const char **argv) {
             NSCAssert(matchingAction,@"Actions follow the displayed precision");
             NSCAssert(!strcmp(localModels.selected,"whistle"),@"Browsing precision does not activate a model");
         }
+        /* Redesign shell: Home and Calls must render in both appearances and both languages. */
+        for (NSString *theme in @[@"light", @"dark"]) {
+            controller.window.appearance = [NSAppearance appearanceNamed:[theme isEqual:@"light"] ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua];
+            for (NSString *category in @[@"Home", @"Call"]) {
+                [controller setValue:category forKey:@"category"];
+                [controller.window.appearance performAsCurrentDrawingAppearance:^{
+                    [controller buildPage];
+                    [controller.window.contentView layoutSubtreeIfNeeded];
+                    [controller.window displayIfNeeded];
+                    NSView *section = nil;
+                    for (NSView *view in controller.window.contentView.subviews)
+                        if ([view isKindOfClass:NSClipView.class] && [view superview].superview) section = view;
+                    NSCAssert(controller.window.contentView.bounds.size.width > 800, @"Shell section keeps the shared window");
+                }];
+                (void)theme;
+            }
+        }
+        NSArray *navigation = [controller valueForKey:@"navigationButtons"];
+        NSCAssert(navigation.count == 9, @"Sidebar holds the top level and the settings categories");
+        NSView *sidebar = [controller valueForKey:@"sidebar"];
+        [sidebar layoutSubtreeIfNeeded];
+        NSButton *homeButton = navigation.firstObject;
+        NSTextField *subtitleLabel = nil;
+        for (NSView *view in sidebar.subviews)
+            if ([view isKindOfClass:NSTextField.class] && [[(NSTextField *)view stringValue] isEqual:@"on this Mac"]) subtitleLabel = (NSTextField *)view;
+        NSCAssert(subtitleLabel != nil, @"Sidebar keeps the Mac subtitle");
+        NSRect homeFrame = [homeButton convertRect:homeButton.bounds toView:sidebar];
+        NSRect subtitleFrame = [subtitleLabel convertRect:subtitleLabel.bounds toView:sidebar];
+        NSCAssert(!NSIntersectsRect(homeFrame, subtitleFrame), @"Navigation must not overlap the brand block");
+        NSCAssert(NSWidth(sidebar.bounds) > 219 && NSWidth(sidebar.bounds) < 221, @"Sidebar keeps the redesigned width");
+        NSCAssert(homeFrame.size.height > 30, @"Navigation rows keep a 32 pt target");
+        setenv("ASCOLTO_UI_LANGUAGE", "it", 1);
+        [controller setValue:@"Home" forKey:@"category"];
+        [controller buildPage];
+        [controller.window display];
+        BOOL italian = NO;
+        for (NSView *view in controller.window.contentView.subviews) italian |= containsLabel(view, @"Pronto per una call");
+        NSCAssert(italian, @"Italian copy follows the selected interface language");
+        setenv("ASCOLTO_UI_LANGUAGE", "en", 1);
+        [controller buildPage];
+        BOOL english = NO;
+        for (NSView *view in controller.window.contentView.subviews) english |= containsLabel(view, @"Ready for a call");
+        NSCAssert(english, @"English copy follows the selected interface language");
         [controller.window orderOut:nil];
-        puts("Native AppKit Settings preview: PASS (all categories, provider profiles, light/dark; no credentials or network)");
+        puts("Native AppKit Settings preview: PASS (all categories, provider profiles, shell Home/Call, IT/EN, light/dark; no credentials or network)");
     }
     return 0;
 }

@@ -53,7 +53,13 @@ the saved model choice.
 `make test-local-stt` checks synthetic download, cancellation, integrity, explicit
 selection, active-model removal protection, missing-model errors and cloud
 preference independence without network or speech weights. `make test-settings`
-renders catalog/download/retry/recording/unsupported/cloud states in light/dark.
+renders catalog/download/retry/recording/unsupported/cloud states in light/dark,
+plus the redesigned Home/Call shell in both appearances and both languages.
+Preview hooks: `ASCOLTO_UI_LANGUAGE=it|en` pins the copy,
+`ASCOLTO_OPEN_SECTION=<section>` opens a window section on launch,
+`ASCOLTO_ONBOARDING_STEP=0…4` opens a wizard step and
+`ASCOLTO_SKIP_ONBOARDING=1` bypasses the first-run wizard. See
+[the redesign implementation](design/redesign.md).
 See [LOCAL_STT.md](LOCAL_STT.md) for opt-in native runtime and production-pipeline
 verification with preinstalled weights and synthetic speech.
 

@@ -1,15 +1,19 @@
 #import "settings.h"
 #import "activity.h"
 #import "app_icon.h"
+#import "theme.h"
+#import "strings.h"
+#import "home.h"
+#import "calls.h"
 #include "ascolto.h"
 #include "ascolto/ai_settings.h"
 #include "ascolto/local_stt.h"
 
-static NSString* permission_button_title(NSString* name, NSString* allow, NSInteger state) {
-    if (state == ASCOLTO_PERMISSION_GRANTED) return [name stringByAppendingString:@": Allowed"];
+static NSString* permission_button_title(NSInteger state) {
+    if (state == ASCOLTO_PERMISSION_GRANTED) return ASTR(@"Granted");
     if (state == ASCOLTO_PERMISSION_DENIED || state == ASCOLTO_PERMISSION_RESTRICTED)
-        return [name stringByAppendingString:@": Open Settings…"];
-    return allow;
+        return ASTR(@"Open Settings…");
+    return ASTR(@"Allow…");
 }
 
 /* Explicit foreground drawing keeps the branded button readable in key and
@@ -102,8 +106,65 @@ static NSString* permission_button_title(NSString* name, NSString* allow, NSInte
 @property BOOL renderingLocal;
 @property BOOL lastLocalBusy;
 @property AscoltoActivityViewController* activity;
+@property AscoltoHomeViewController* home;
+@property AscoltoCallsViewController* calls;
+@property NSArray<NSButton*>* navigationButtons;
 @property BOOL userNavigated;
+@property CGFloat contentHeight;
+@property NSString* builtCategory;
+@property NSTextField* brandLabel;
+@property NSTextField* subtitleLabel;
+@property NSButton* backButton;
 
+- (void)layoutSharedWindow;
+- (ascolto_local_models_t*)localModels;
+- (void)renderLocalModels;
+
+@end
+
+
+@interface AscoltoSettingsWindow (Pages)
+- (void)buildProviders;
+- (void)buildLiveTranslation;
+- (void)buildGeneral;
+- (void)buildTranscription;
+- (void)buildRecording;
+- (void)buildStorage;
+@end
+
+/* Sidebar row from the redesign: quiet by default, card pill when selected. */
+@interface AscoltoNavigationButton : NSButton
+@end
+@implementation AscoltoNavigationButton
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    self.bordered = NO;
+    self.buttonType = NSButtonTypeToggle;
+    self.alignment = NSTextAlignmentLeft;
+    self.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+    self.wantsLayer = YES;
+    self.layer.cornerRadius = 10;
+    self.contentTintColor = AscoltoTheme.muted;
+    self.focusRingType = NSFocusRingTypeNone;
+    return self;
+}
+- (void)setState:(NSInteger)state {
+    [super setState:state];
+    [self updateStyle];
+}
+- (void)updateStyle {
+    BOOL on = self.state == NSControlStateValueOn;
+    [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        self.layer.backgroundColor = (on ? AscoltoTheme.card : [NSColor clearColor]).CGColor;
+    }];
+    self.font = [NSFont systemFontOfSize:13 weight:on ? NSFontWeightSemibold : NSFontWeightMedium];
+    self.contentTintColor = on ? AscoltoTheme.ink : AscoltoTheme.muted;
+    NSMutableParagraphStyle* indented = [[NSMutableParagraphStyle alloc] init];
+    indented.firstLineHeadIndent = 12;
+    self.attributedTitle = [[NSAttributedString alloc] initWithString:self.title attributes:@{NSFontAttributeName: self.font,
+        NSForegroundColorAttributeName: on ? AscoltoTheme.ink : AscoltoTheme.muted, NSParagraphStyleAttributeName: indented}];
+}
+- (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; [self updateStyle]; }
 @end
 
 @implementation AscoltoSettingsWindow
@@ -118,39 +179,103 @@ static NSString* permission_button_title(NSString* name, NSString* allow, NSInte
         _provider = @"opencode-zen";
         _category = @"AI providers";
         window.title = @"Ascolto";
+        window.titleVisibility = NSWindowTitleHidden;
+        window.titlebarAppearsTransparent = YES;
+        window.styleMask |= NSWindowStyleMaskFullSizeContentView;
+        window.backgroundColor = AscoltoTheme.surface;
         window.delegate = self;
         window.releasedWhenClosed = NO;
         window.contentMinSize = NSMakeSize(900, 540);
         window.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
         [window center];
-        NSView* sidebar = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 190, 780)];
-        sidebar.wantsLayer = YES;
-        sidebar.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;
+        AscoltoFillView* sidebar = [[AscoltoFillView alloc] initWithFrame:NSMakeRect(0, 0, 220, 780)];
+        sidebar.fillColor = AscoltoTheme.subtle;
+        sidebar.topLeftOrigin = NO;
+        sidebar.cornerRadius = 0;
         _sidebar = sidebar;
         sidebar.autoresizingMask = NSViewHeightSizable;
         [window.contentView addSubview:sidebar];
-        NSTextField* brand = [self label:@"Ascolto" size:21 bold:YES];
-        brand.frame = NSMakeRect(24, 700, 150, 30); [sidebar addSubview:brand];
-        brand.autoresizingMask = NSViewMinYMargin;
-        NSArray* categories = @[@"Activity & diagnostics", @"General", @"AI providers", @"Transcription", @"Recording", @"Storage"];
-        for (NSUInteger index = 0; index < categories.count; index++) {
-            NSButton* button = [self button:categories[index] action:@selector(selectCategory:)];
-            button.frame = NSMakeRect(16, 624 - index * 46, 158, 36);
-            button.identifier = categories[index];
-            button.buttonType = NSButtonTypePushOnPushOff;
-            button.autoresizingMask = NSViewMinYMargin;
-            [sidebar addSubview:button];
+
+        AscoltoFillView* earMark = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
+        earMark.fillColor = AscoltoTheme.primaryButton;
+        earMark.cornerRadius = 8;
+        earMark.translatesAutoresizingMaskIntoConstraints = NO;
+        [sidebar addSubview:earMark];
+        NSTextField* earGlyph = [self label:@"◉" size:13 bold:YES];
+        earGlyph.textColor = NSColor.whiteColor;
+        earGlyph.alignment = NSTextAlignmentCenter;
+        earGlyph.translatesAutoresizingMaskIntoConstraints = NO;
+        [sidebar addSubview:earGlyph];
+        NSTextField* brand = [self label:@"Ascolto" size:17 bold:YES];
+        brand.textColor = AscoltoTheme.ink;
+        brand.translatesAutoresizingMaskIntoConstraints = NO;
+        [sidebar addSubview:brand];
+        NSTextField* subtitle = [self label:ASTR(@"on this Mac") size:11 bold:NO];
+        subtitle.textColor = AscoltoTheme.muted;
+        subtitle.translatesAutoresizingMaskIntoConstraints = NO;
+        [sidebar addSubview:subtitle];
+
+        NSArray* categories = @[@"Home", @"Call", @"Settings", @"General", @"AI providers", @"Transcription", @"Live translation", @"Recording", @"Storage"];
+        NSMutableArray* navigation = [NSMutableArray array];
+        NSStackView* nav = [[NSStackView alloc] initWithFrame:NSZeroRect];
+        nav.orientation = NSUserInterfaceLayoutOrientationVertical;
+        nav.alignment = NSLayoutAttributeLeading;
+        nav.spacing = 4;
+        nav.translatesAutoresizingMaskIntoConstraints = NO;
+        [sidebar addSubview:nav];
+        for (NSString* identifier in categories) {
+            NSString* title = [identifier isEqual:@"Call"] ? ASTR(@"Calls") : ASTR(identifier);
+            AscoltoNavigationButton* button = [[AscoltoNavigationButton alloc] initWithFrame:NSZeroRect];
+            button.title = title;
+            button.target = self;
+            button.action = @selector(selectCategory:);
+            button.identifier = identifier;
+            button.translatesAutoresizingMaskIntoConstraints = NO;
+            [button.heightAnchor constraintEqualToConstant:32].active = YES;
+            [nav addArrangedSubview:button];
+            [navigation addObject:button];
         }
-        NSTextField* local = [self label:@"Local transcription\nOn this device" size:11 bold:NO];
-        local.textColor = NSColor.secondaryLabelColor;
-        local.frame = NSMakeRect(24, 28, 156, 42); [sidebar addSubview:local];
-        _page = [[NSView alloc] initWithFrame:NSMakeRect(190, 0, 830, 780)];
-        _page.wantsLayer = YES;
-        _pageScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(190,0,830,780)];
+        NSTextField* footer = [self label:@"Menu bar · v1.0" size:10 bold:NO];
+        footer.textColor = AscoltoTheme.muted;
+        footer.translatesAutoresizingMaskIntoConstraints = NO;
+        [sidebar addSubview:footer];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [earMark.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:16],
+            [earMark.topAnchor constraintEqualToAnchor:sidebar.topAnchor constant:34],
+            [earMark.widthAnchor constraintEqualToConstant:28],
+            [earMark.heightAnchor constraintEqualToConstant:28],
+            [earGlyph.centerXAnchor constraintEqualToAnchor:earMark.centerXAnchor],
+            [earGlyph.centerYAnchor constraintEqualToAnchor:earMark.centerYAnchor],
+            [brand.leadingAnchor constraintEqualToAnchor:earMark.trailingAnchor constant:12],
+            [brand.topAnchor constraintEqualToAnchor:earMark.topAnchor constant:-3],
+            [subtitle.leadingAnchor constraintEqualToAnchor:brand.leadingAnchor],
+            [subtitle.topAnchor constraintEqualToAnchor:brand.bottomAnchor constant:-2],
+            [nav.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:12],
+            [nav.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-12],
+            [nav.topAnchor constraintEqualToAnchor:earMark.bottomAnchor constant:22],
+            [footer.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:20],
+            [footer.bottomAnchor constraintEqualToAnchor:sidebar.bottomAnchor constant:-16],
+        ]];
+        for (NSButton* button in navigation)
+            [button.widthAnchor constraintEqualToAnchor:nav.widthAnchor].active = YES;
+        _navigationButtons = navigation;
+        _brandLabel = brand; _subtitleLabel = subtitle;
+        _backButton = [[AscoltoNavigationButton alloc] initWithFrame:NSMakeRect(12, 40, 196, 32)];
+        _backButton.title = @"‹ Home";
+        _backButton.identifier = @"Home";
+        _backButton.target = self; _backButton.action = @selector(selectCategory:);
+        [sidebar addSubview:_backButton];
+        AscoltoFillView* page = [[AscoltoFillView alloc] initWithFrame:NSMakeRect(220, 0, 800, 780)];
+        page.fillColor = AscoltoTheme.surface;
+        page.topLeftOrigin = NO;
+        page.cornerRadius = 0;
+        _page = page;
+        _pageScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(220,0,800,780)];
         _pageScroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         _pageScroll.hasVerticalScroller = YES; _pageScroll.hasHorizontalScroller = YES;
         _pageScroll.autohidesScrollers = YES;
-        _canvas = [[AscoltoSettingsCanvas alloc] initWithFrame:NSMakeRect(0,0,830,780)];
+        _canvas = [[AscoltoSettingsCanvas alloc] initWithFrame:NSMakeRect(0,0,800,780)];
         _pageScroll.documentView = _canvas;
         [_canvas addSubview:_page];
         [window.contentView addSubview:_pageScroll];
@@ -161,13 +286,24 @@ static NSString* permission_button_title(NSString* name, NSString* allow, NSInte
     return self;
 }
 
+- (BOOL)dashboardCategory {
+    return [_category isEqual:@"Home"] || [_category isEqual:@"Call"];
+}
+
 - (void)layoutSharedWindow {
     NSSize available = _pageScroll.contentView.bounds.size;
     BOOL activity = [_category isEqual:@"Activity & diagnostics"];
-    NSSize pageSize = NSMakeSize(MAX(activity ? 680 : 830, available.width), activity ? MAX(400,available.height) : 780);
+    BOOL dashboard = [self dashboardCategory];
+    NSSize pageSize = dashboard ? NSMakeSize(MAX(680, available.width), MAX(420, available.height))
+                     : NSMakeSize(MAX(activity ? 680 : 800, available.width),
+                                  activity ? MAX(400,available.height) : MAX(_contentHeight, available.height));
     _canvas.frame = NSMakeRect(0,0,pageSize.width,MAX(pageSize.height,available.height));
     _page.frame = NSMakeRect(0,0,pageSize.width,pageSize.height);
     if (activity) _activity.view.frame = _page.bounds;
+    if (dashboard) {
+        _home.view.frame = _page.bounds;
+        _calls.view.frame = _page.bounds;
+    }
 }
 
 - (void)windowDidResize:(NSNotification*)notification { (void)notification; [self layoutSharedWindow]; }
@@ -184,32 +320,8 @@ static NSString* permission_button_title(NSString* name, NSString* allow, NSInte
     return [NSButton buttonWithTitle:title target:self action:action];
 }
 
-- (void)addLabel:(NSString*)text y:(CGFloat)y size:(CGFloat)size bold:(BOOL)bold {
-    NSTextField* label = [self label:text size:size bold:bold];
-    label.frame = NSMakeRect(30, y, 770, size > 20 ? 38 : 42);
-    if (!bold) label.textColor = NSColor.secondaryLabelColor;
-    [_page addSubview:label];
-}
-
-- (NSButton*)nativeButton:(NSString*)title selector:(SEL)selector y:(CGFloat)y check:(BOOL)check value:(BOOL)value {
-    NSButton* button = check ? [NSButton checkboxWithTitle:title target:_actionTarget action:selector] : [NSButton buttonWithTitle:title target:_actionTarget action:selector];
-    button.frame = NSMakeRect(30, y, 600, 32); button.state = value;
-    [_page addSubview:button]; return button;
-}
-
-- (void)addPopup:(NSMenu*)menu label:(NSString*)label y:(CGFloat)y {
-    [self addLabel:label y:y+34 size:12 bold:NO];
-    NSPopUpButton* popup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(30, y, 560, 30) pullsDown:NO];
-    popup.menu = [menu copy];
-    popup.menu.delegate = self;
-    popup.identifier = [@{@"Transcription language": @"languageMenu", @"Speaker recognition": @"speakersMenu", @"Microphone": @"micMenu", @"Call audio": @"sysMenu"} objectForKey:label];
-    [_nativePopups addObject:popup];
-    for (NSMenuItem* item in popup.itemArray) if (item.state == NSControlStateValueOn) [popup selectItem:item];
-    [_page addSubview:popup];
-}
-
 - (void)selectCategory:(NSButton*)sender {
-    _category = sender.identifier;
+    _category = [sender.identifier isEqual:@"Settings"] ? @"General" : sender.identifier;
     _userNavigated = YES;
 
     [self buildPage];
@@ -217,94 +329,165 @@ static NSString* permission_button_title(NSString* name, NSString* allow, NSInte
 }
 
 - (void)buildPage {
+    if (getenv("ASCOLTO_UI_DEBUG")) fprintf(stderr, "[ui] build section %s\n", _category.UTF8String);
     for (NSView* view in _page.subviews.copy) [view removeFromSuperview];
     _nativePopups = [NSMutableArray array];
-    [self.window.effectiveAppearance performAsCurrentDrawingAppearance:^{
-        self.sidebar.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;
-        self.page.layer.backgroundColor = NSColor.controlBackgroundColor.CGColor;
-    }];
-    for (NSView* view in _sidebar.subviews) if ([view isKindOfClass:NSButton.class]) {
-        NSButton* button = (NSButton*)view; button.state = [button.identifier isEqual:_category];
-    }
+    [self.sidebar setNeedsDisplay:YES];
+    [self.page setNeedsDisplay:YES];
+    [self updateSidebar];
     _localRows = nil;
     _notice = nil; _archiveLocation = nil; _monitoring = nil; _saveAudio = nil; _legacy = nil; _legacyTTS = nil;
     _microphonePermissionButton = nil; _audioPermissionButton = nil;
     _accessibilityPermissionButton = nil; _calendarPermissionButton = nil;
+    _contentHeight = 0;
     [self layoutSharedWindow];
+    if (![_builtCategory isEqual:_category]) {
+        [_pageScroll.contentView scrollToPoint:NSZeroPoint];
+        [_pageScroll reflectScrolledClipView:_pageScroll.contentView];
+        _builtCategory = _category;
+    }
     if ([_category isEqual:@"Activity & diagnostics"]) {
         _activity.view.frame = _page.bounds;
         _activity.view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         [_page addSubview:_activity.view];
         return;
     }
-    [self addLabel:_category y:704 size:25 bold:YES];
-    NSDictionary* values = _options();
-    if ([_category isEqual:@"AI providers"]) { [self buildProviders]; return; }
-    if ([_category isEqual:@"General"]) {
-        [self addLabel:@"Choose when Ascolto listens and manage system permissions." y:660 size:13 bold:NO];
-        _monitoring = [self nativeButton:@"Automatic monitoring" selector:@selector(onToggleAutoTrigger:) y:596 check:YES value:[values[@"automatic"] boolValue]];
-        [self addLabel:@"Mirrors the shortcut in the menu bar. Microphone activity from call apps starts recording. Local transcription runs after the call." y:538 size:12 bold:NO];
-        [self addLabel:@"Permissions" y:464 size:17 bold:YES];
-        _microphonePermissionButton = [self nativeButton:permission_button_title(@"Microphone access", @"Allow microphone access…", [values[@"microphonePermission"] integerValue]) selector:@selector(onMicrophonePrivacy:) y:418 check:NO value:NO];
-        _audioPermissionButton = [self nativeButton:permission_button_title(@"Call audio capture", @"Allow call audio capture…", [values[@"audioCapturePermission"] integerValue]) selector:@selector(onRequestSysAudioPermission:) y:372 check:NO value:NO];
-        _accessibilityPermissionButton = [self nativeButton:permission_button_title(@"Accessibility access", @"Allow Accessibility access…", [values[@"accessibilityPermission"] integerValue]) selector:@selector(onRequestAccessibility:) y:326 check:NO value:NO];
-        _calendarPermissionButton = [self nativeButton:permission_button_title(@"Calendar access", @"Allow Calendar access…", [values[@"calendarPermission"] integerValue]) selector:@selector(onRequestCalendar:) y:280 check:NO value:NO];
-    } else if ([_category isEqual:@"Transcription"]) {
-        NSSegmentedControl* tabs = [NSSegmentedControl segmentedControlWithLabels:@[@"On device", @"Cloud after calls"] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(selectTranscriptionTab:)];
-        tabs.frame = NSMakeRect(30, 658, 470, 32); tabs.selectedSegment = _transcriptionTab; [_page addSubview:tabs];
-        if (_transcriptionTab == 0) {
-            [self buildLocalTranscription:values];
-            [self refreshNativeValues];
-            return;
-        }
-        [self addLabel:@"Optional cloud work is independent of the model selected on this device." y:600 size:13 bold:NO];
-        [self addLabel:@"Optional post-call cloud transcription" y:544 size:17 bold:YES];
-        [self addLabel:@"OpenRouter transcription models only. ChatGPT sign-in supports text recaps. Save audio in Recording to upload the complete MIC/SYS timeline." y:494 size:12 bold:NO];
-        NSDictionary* preference=_settings[@"transcription"];
-        _transcriptionModel=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(30,456,490,30) pullsDown:NO];
-        [_transcriptionModel addItemWithTitle:@"Local transcription only"];_transcriptionModel.lastItem.representedObject=@"";
-        for(NSDictionary* model in _settings[@"profiles"][@"openrouter"][@"transcription_models"]){[_transcriptionModel addItemWithTitle:model[@"name"] ?: model[@"id"]];_transcriptionModel.lastItem.representedObject=model[@"id"];if([model[@"id"] isEqual:preference[@"model"]])[_transcriptionModel selectItem:_transcriptionModel.lastItem];}
-        _transcriptionModel.enabled=!_busy;[_page addSubview:_transcriptionModel];
-        NSButton* refresh=[self button:@"Refresh transcription models" action:@selector(refreshTranscription:)];refresh.frame=NSMakeRect(530,456,260,30);refresh.enabled=!_busy;[_page addSubview:refresh];
-        _audioConsent=[NSButton checkboxWithTitle:@"Allow uploading saved MIC and SYS audio to the selected OpenRouter model" target:nil action:nil];_audioConsent.frame=NSMakeRect(30,414,740,30);_audioConsent.state=[preference[@"cloud_audio_opt_in"] boolValue];[_page addSubview:_audioConsent];
-        _autoTranscription=[NSButton checkboxWithTitle:@"Transcribe complete saved audio automatically after each session" target:nil action:nil];_autoTranscription.frame=NSMakeRect(30,378,740,30);_autoTranscription.state=[preference[@"enabled"] boolValue];[_page addSubview:_autoTranscription];
-        NSButton* save=[self button:@"Save cloud preferences" action:@selector(saveTranscription:)];save.frame=NSMakeRect(30,338,240,30);save.enabled=!_busy;[_page addSubview:save];
-        NSButton* plan=[self button:@"Preview latest audio upload" action:@selector(planTranscription:)];plan.frame=NSMakeRect(30,294,300,30);plan.enabled=!_busy;[_page addSubview:plan];
-        NSButton* transcribe=[self button:@"Transcribe latest saved session" action:@selector(runTranscription:)];transcribe.frame=NSMakeRect(350,294,320,30);transcribe.enabled=!_busy;[_page addSubview:transcribe];
-        _notice=[self label:_message ?: @"Cloud transcription is off by default; remote speaker identity stays UNKNOWN without local evidence." size:12 bold:NO];_notice.frame=NSMakeRect(30,228,640,56);[_page addSubview:_notice];
-    } else if ([_category isEqual:@"Recording"]) {
-        [self addLabel:@"Choose audio sources and optional archives. Changes apply to the next session." y:660 size:13 bold:NO];
-        [self addPopup:values[@"micMenu"] label:@"Microphone" y:574];
-        [self addPopup:values[@"sysMenu"] label:@"Call audio" y:476];
-        _saveAudio = [self nativeButton:@"Keep compressed audio after transcription (M4A · about 21 MB/hour)" selector:@selector(onToggleSaveAudio:) y:394 check:YES value:[values[@"saveAudio"] boolValue]];
-        [self addLabel:@"Temporary local audio uses about 461 MB/hour until transcription finishes. Failed or cancelled jobs retain audio for retry." y:344 size:12 bold:NO];
-        [self addLabel:@"Legacy cloud tools" y:292 size:17 bold:YES];
-        [self addLabel:@"Separate opt-in workflow: uploads audio to OpenAI for transcription, then uses Claude CLI. Requires its existing API key and CLI setup." y:226 size:12 bold:NO];
-        _legacy = [self nativeButton:@"Legacy automatic cloud transcription and recap" selector:@selector(onToggleCloudRecap:) y:182 check:YES value:[values[@"cloudRecap"] boolValue]];
-        _legacyTTS = [self nativeButton:@"Legacy spoken recap (OpenAI TTS)" selector:@selector(onToggleRecapTTS:) y:140 check:YES value:[values[@"tts"] boolValue]];
-        [self nativeButton:@"Generate latest legacy cloud recap" selector:@selector(onRunLegacyRecap:) y:88 check:NO value:NO];
-    } else if ([_category isEqual:@"Storage"]) {
-        [self addLabel:@"Archive folder" y:624 size:17 bold:YES];
-        NSTextField* location = [self label:values[@"output"] size:14 bold:NO];
-        _archiveLocation = location;
-        location.selectable = YES; location.frame = NSMakeRect(30, 558, 740, 50); [_page addSubview:location];
-        NSButton* folder=[self nativeButton:@"Open archive folder…" selector:@selector(onOpenOutputFolder:) y:498 check:NO value:NO];folder.frame=NSMakeRect(30,498,300,32);
-        NSButton* change=[self nativeButton:@"Change folder…" selector:@selector(onChangeOutputFolder:) y:498 check:NO value:NO];change.frame=NSMakeRect(350,498,240,32);
-        [self addLabel:@"Each call keeps transcript.md and recap.md together, with Audio, Data and Recap-history folders. Folder changes apply to new calls; existing files keep their paths." y:430 size:12 bold:NO];
-        NSArray* kinds=@[@"call_directory",@"transcript",@"recap"];
-        NSArray* titles=@[@"Open latest call",@"Open transcript",@"Open recap"];
-        for(NSUInteger i=0;i<kinds.count;i++){NSButton* open=[self button:titles[i] action:@selector(openArchiveItem:)];open.identifier=kinds[i];open.frame=NSMakeRect(30+i*250,370,240,32);open.enabled=!_busy;[_page addSubview:open];}
-        NSButton* provisional=[self button:@"Provisional recap so far" action:@selector(runProvisional:)];provisional.frame=NSMakeRect(30,320,300,32);provisional.enabled=!_busy;[_page addSubview:provisional];
-        NSButton* final=[self button:@"Generate final recap of latest session" action:@selector(runFinal:)];final.frame=NSMakeRect(30,274,380,32);final.enabled=!_busy;[_page addSubview:final];
-        [self nativeButton:@"View activity…" selector:@selector(onActivity:) y:180 check:NO value:NO];
-        NSButton* status=[self button:@"Refresh AI job status" action:@selector(refreshJobStatus:)];status.frame=NSMakeRect(30,224,260,32);status.enabled=!_busy;[_page addSubview:status];
-        NSDictionary* job=[_settings[@"jobs"] firstObject];
-        NSString* jobText=job ? [NSString stringWithFormat:@"Latest %@: %@ · %@%@",job[@"task"],job[@"status"],job[@"model_label_snapshot"],job[@"error_code"]!=NSNull.null ? [@" · " stringByAppendingString:job[@"error_code"] ?: @""] : @""] : @"No AI jobs yet.";
-        [self addLabel:_message ?: jobText y:106 size:12 bold:NO];
+    if ([_category isEqual:@"Home"]) {
+        AscoltoHomeViewController* home = [self homeController];
+        home.view.frame = _page.bounds;
+        home.view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [_page addSubview:home.view];
+        [home refresh];
+        return;
     }
-    if(_latestAIOutput && [_category isEqual:@"Storage"]){NSButton* open=[self button:@"Open latest AI output…" action:@selector(openAIOutput:)];open.frame=NSMakeRect(320,224,280,32);[_page addSubview:open];}
-    if(_busy){NSButton* cancel=[self button:@"Cancel" action:@selector(cancelRequest:)];cancel.frame=NSMakeRect(680,46,90,30);[_page addSubview:cancel];}
+    if ([_category isEqual:@"Call"]) {
+        AscoltoCallsViewController* calls = [self callsController];
+        calls.view.frame = _page.bounds;
+        calls.view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [_page addSubview:calls.view];
+        [calls reload];
+        return;
+    }
+    if ([_category isEqual:@"AI providers"]) [self buildProviders];
+    else if ([_category isEqual:@"Live translation"]) [self buildLiveTranslation];
+    else if ([_category isEqual:@"General"]) [self buildGeneral];
+    else if ([_category isEqual:@"Transcription"]) [self buildTranscription];
+    else if ([_category isEqual:@"Recording"]) [self buildRecording];
+    else if ([_category isEqual:@"Storage"]) [self buildStorage];
     [self refreshNativeValues];
+}
+
+- (BOOL)settingsCategory {
+    return ![self dashboardCategory];
+}
+
+/* Home and Calls show the top level; every other section shows the settings level. */
+- (void)updateSidebar {
+    BOOL settings = [self settingsCategory];
+    _brandLabel.stringValue = settings ? ASTR(@"Settings") : @"Ascolto";
+    _subtitleLabel.stringValue = settings ? @"Ascolto · macOS" : ASTR(@"on this Mac");
+    _backButton.hidden = !settings;
+    NSStackView* nav = (NSStackView*)_navigationButtons.firstObject.superview;
+    for (NSButton* button in _navigationButtons) {
+        BOOL topLevel = [@[@"Home", @"Call", @"Settings"] containsObject:button.identifier];
+        button.hidden = settings == topLevel;
+        button.state = [button.identifier isEqual:_category] ? NSControlStateValueOn : NSControlStateValueOff;
+        [(AscoltoNavigationButton*)button updateStyle];
+    }
+    [nav setNeedsLayout:YES];
+}
+
+- (void)selectCategoryIdentifier:(NSString*)identifier {
+    if (getenv("ASCOLTO_UI_DEBUG")) fprintf(stderr, "[ui] select section %s\n", identifier.UTF8String);
+    _category = identifier;
+    _userNavigated = YES;
+    [self buildPage];
+    if (!_busy) [self request:@{@"action": @"section", @"section":_category}];
+}
+
+- (NSDictionary*)dashboardSnapshot {
+    NSDictionary* values = _options();
+    NSDictionary* preferences = _settings;
+    BOOL automatic = preferences[@"automatic_recaps"] ? [preferences[@"automatic_recaps"] boolValue] : [values[@"cloudRecap"] boolValue];
+    NSString* provider = nil;
+    NSString* selected = preferences[@"selected_provider"];
+    NSDictionary* profiles = preferences[@"profiles"];
+    if ([selected isKindOfClass:NSString.class] && [profiles isKindOfClass:NSDictionary.class]) {
+        NSDictionary* profile = profiles[selected];
+        NSString* label = [profile[@"account_label"] isKindOfClass:NSString.class] ? profile[@"account_label"] : nil;
+        provider = label.length ? [NSString stringWithFormat:@"%@ · %@", selected, label] : selected;
+    }
+    if (!provider.length) provider = values[@"aiLabel"] ?: @"";
+    NSInteger mic = [values[@"microphonePermission"] integerValue];
+    NSInteger audio = [values[@"audioCapturePermission"] integerValue];
+    return @{
+        @"state": values[@"state"] ?: @0,
+        @"paused": values[@"paused"] ?: @NO,
+        @"busy": values[@"busy"] ?: @NO,
+        @"callTitle": values[@"callTitle"] ?: @"",
+        @"elapsed": values[@"elapsed"] ?: @0,
+        @"liveEnabled": values[@"liveEnabled"] ?: @NO,
+        @"liveStatus": values[@"liveStatus"] ?: @"",
+        @"livePhrase": values[@"livePhrase"] ?: @"",
+        @"liveTranslation": values[@"liveTranslation"] ?: @"",
+        @"micPermission": @(mic),
+        @"sysPermission": @(audio),
+        @"axPermission": values[@"accessibilityPermission"] ?: @0,
+        @"calendarPermission": values[@"calendarPermission"] ?: @0,
+        @"aiActive": @(automatic),
+        @"aiLabel": provider,
+        @"setupIncomplete": @(mic != 2 || audio != 2),
+        @"autoMonitoring": values[@"automatic"] ?: @YES,
+        @"configPath": values[@"config"] ?: @"",
+    };
+}
+
+- (AscoltoHomeViewController*)homeController {
+    if (_home) return _home;
+    _home = [[AscoltoHomeViewController alloc] init];
+    __weak AscoltoSettingsWindow* weakSelf = self;
+    _home.snapshot = ^NSDictionary* {
+        AscoltoSettingsWindow* strongSelf = weakSelf;
+        return strongSelf ? [strongSelf dashboardSnapshot] : @{};
+    };
+    _home.openSettings = ^{ [weakSelf selectCategoryIdentifier:@"General"]; };
+    _home.openCalls = ^{ [weakSelf selectCategoryIdentifier:@"Call"]; };
+    _home.openPath = ^(NSString* path) { [weakSelf openArchivedPath:path]; };
+    _home.toggleRecording = ^{ [weakSelf.actionTarget performSelector:@selector(onToggleRecording:) withObject:nil]; };
+    _home.togglePause = ^{ [weakSelf.actionTarget performSelector:@selector(onTogglePause:) withObject:nil]; };
+    _home.openLivePanel = ^{ [weakSelf.actionTarget performSelector:@selector(onShowLivePanel:) withObject:nil]; };
+    _home.toggleLiveTranslation = ^{ [weakSelf.actionTarget performSelector:@selector(onToggleLiveTranslation:) withObject:nil]; };
+    return _home;
+}
+
+- (AscoltoCallsViewController*)callsController {
+    if (_calls) return _calls;
+    _calls = [[AscoltoCallsViewController alloc] init];
+    __weak AscoltoSettingsWindow* weakSelf = self;
+    _calls.snapshot = ^NSDictionary* {
+        AscoltoSettingsWindow* strongSelf = weakSelf;
+        return strongSelf ? [strongSelf dashboardSnapshot] : @{};
+    };
+    _calls.openPath = ^(NSString* path) { [weakSelf openArchivedPath:path]; };
+    _calls.openActivity = ^{ [weakSelf showActivity]; };
+    _calls.startRecording = ^{ [weakSelf.actionTarget performSelector:@selector(onToggleRecording:) withObject:nil]; };
+    _calls.openSettings = ^{ [weakSelf selectCategoryIdentifier:@"General"]; };
+    return _calls;
+}
+
+- (void)openArchivedPath:(NSString*)path {
+    if (!path.length) return;
+    BOOL directory = NO;
+    if (![NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&directory]) return;
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:path isDirectory:directory]];
+}
+
+- (void)selectPanelTextSize:(NSSegmentedControl*)sender {
+    [NSUserDefaults.standardUserDefaults setInteger:sender.selectedSegment forKey:@"livePanelTextSize"];
+}
+
+- (void)togglePanelDefaults:(NSButton*)sender {
+    [NSUserDefaults.standardUserDefaults setBool:sender.state == NSControlStateValueOn forKey:sender.identifier];
 }
 
 - (ascolto_local_models_t*)localModels {
@@ -312,32 +495,6 @@ static NSString* permission_button_title(NSString* name, NSString* allow, NSInte
 }
 - (void)selectTranscriptionTab:(NSSegmentedControl*)sender {
     _transcriptionTab = sender.selectedSegment; [self buildPage];
-}
-- (void)buildLocalTranscription:(NSDictionary*)values {
-    NSScrollView* catalog = [[NSScrollView alloc] initWithFrame:NSMakeRect(30,254,770,394)];
-    catalog.hasVerticalScroller = YES;
-    catalog.autohidesScrollers = NO;
-    catalog.drawsBackground = NO;
-    _localRows = [[NSView alloc] initWithFrame:NSMakeRect(0,0,750,42+88*(ASCOLTO_LOCAL_MODEL_COUNT-1)+42)];
-    catalog.documentView = _localRows;
-    [_page addSubview:catalog];
-    [self renderLocalModels];
-    [catalog.contentView scrollToPoint:NSMakePoint(0,_localRows.frame.size.height-catalog.contentSize.height)];
-    [catalog reflectScrolledClipView:catalog.contentView];
-    NSTextField* note = [self label:@"Small Italian sample, automatic reference; not certified accuracy. Whisper shares the reference model family." size:11 bold:NO];
-    note.textColor = NSColor.secondaryLabelColor; note.frame = NSMakeRect(30, 210, 600, 36); [_page addSubview:note];
-    NSButton* comparison = [self button:@"View comparison…" action:@selector(showLocalComparison:)]; comparison.frame = NSMakeRect(640, 216, 160, 30); [_page addSubview:comparison];
-    [self addPopup:values[@"languageMenu"] label:@"Transcription language" y:152];
-    _page.subviews[_page.subviews.count-2].frame = NSMakeRect(30,188,350,20);
-    NSPopUpButton* language = _nativePopups.lastObject; language.frame = NSMakeRect(30, 152, 350, 30);
-    [self addPopup:values[@"speakersMenu"] label:@"Speaker recognition" y:88];
-    _page.subviews[_page.subviews.count-2].frame = NSMakeRect(30,124,350,20);
-    NSPopUpButton* speakers = _nativePopups.lastObject; speakers.frame = NSMakeRect(30, 88, 350, 30);
-    NSTextField* title = [self label:@"Custom keywords (comma separated)" size:12 bold:NO]; title.frame=NSMakeRect(410,186,380,28); [_page addSubview:title];
-    _keywords = [NSTextField textFieldWithString:_settings[@"keywords"] ?: @""];
-    _keywords.frame=NSMakeRect(410,152,380,28); [_page addSubview:_keywords];
-    NSButton* save=[self button:@"Save keywords" action:@selector(saveKeywords:)];save.frame=NSMakeRect(410,88,160,30);[_page addSubview:save];
-    _notice=[self label:_message ?: @"Downloads and recognition stay on this device. Choosing a model does not enable cloud audio upload." size:12 bold:NO];_notice.frame=NSMakeRect(30,22,740,48);[_page addSubview:_notice];
 }
 - (void)selectNemotronBits:(NSSegmentedControl*)sender {
     _nemotronBits = [sender tagForSegment:sender.selectedSegment];
@@ -353,12 +510,13 @@ static NSString* permission_button_title(NSString* name, NSString* allow, NSInte
     if (fixture.length == sizeof(snapshot)) memcpy(&snapshot, fixture.bytes, sizeof(snapshot));
     _localRevision = snapshot.revision;
     _lastLocalBusy = [_options()[@"busy"] boolValue];
+    CGFloat wide=_localRows.bounds.size.width, text=wide-170;
     NSString* selected=@(snapshot.selected);NSString* active=@(snapshot.active);
     for(int i=0;i<ASCOLTO_LOCAL_MODEL_COUNT;i++){if(!strcmp(snapshot.models[i].id,snapshot.selected))selected=@(snapshot.models[i].name);if(!strcmp(snapshot.models[i].id,snapshot.active))active=@(snapshot.models[i].name);}
     NSString* status = snapshot.active[0] ? [NSString stringWithFormat:@"Transcribing with %@ · Next call: %@", active, selected] : [NSString stringWithFormat:@"Next call: %@ · %.2f GB available", selected, snapshot.available_bytes / 1e9];
     if (snapshot.error[0]) status = @(snapshot.error);
     CGFloat top=_localRows.bounds.size.height-38;
-    NSTextField* header=[self label:status size:12 bold:NO]; header.frame=NSMakeRect(0,top,750,38);header.textColor=snapshot.error[0]?NSColor.systemRedColor:NSColor.secondaryLabelColor;[_localRows addSubview:header];
+    NSTextField* header=[self label:status size:12 bold:NO]; header.frame=NSMakeRect(0,top,wide,38);header.textColor=snapshot.error[0]?NSColor.systemRedColor:NSColor.secondaryLabelColor;[_localRows addSubview:header];
     if (!_nemotronBits) {
         _nemotronBits = ascolto_nemotron_bits(snapshot.selected);
         if (!_nemotronBits) _nemotronBits = 8;
@@ -370,7 +528,7 @@ static NSString* permission_button_title(NSString* name, NSString* allow, NSInte
         if (bits && bits != _nemotronBits) continue;
         if (!model->id[0]) continue;
         CGFloat y=top-90-row++*88-(bits?42:0);
-        NSTextField* name=[self label:bits?@"Nemotron 3.5 Transcribe":@(model->name) size:14 bold:YES];name.frame=NSMakeRect(0,y+58+(bits?42:0),575,24);[_localRows addSubview:name];
+        NSTextField* name=[self label:bits?@"Nemotron 3.5 Transcribe":@(model->name) size:14 bold:YES];name.frame=NSMakeRect(0,y+58+(bits?42:0),text,24);[_localRows addSubview:name];
         if (bits) {
             NSSegmentedControl* precision=[NSSegmentedControl segmentedControlWithLabels:@[@"8 bit", @"16 bit"] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(selectNemotronBits:)];
             precision.identifier=@"nemotronPrecision"; precision.accessibilityLabel=@"Nemotron weight precision";
@@ -388,7 +546,7 @@ static NSString* permission_button_title(NSString* name, NSString* allow, NSInte
             }
             [_localRows addSubview:precision];
         }
-        NSTextField* description=[self label:@(model->description) size:12 bold:NO];description.frame=NSMakeRect(0,y+30,585,30);description.textColor=NSColor.secondaryLabelColor;[_localRows addSubview:description];
+        NSTextField* description=[self label:@(model->description) size:12 bold:NO];description.frame=NSMakeRect(0,y+30,text,30);description.textColor=NSColor.secondaryLabelColor;[_localRows addSubview:description];
         NSString* detail;
         if (model->state==ASCOLTO_MODEL_DOWNLOADING) detail=[NSString stringWithFormat:@"Downloading %.1f / %.1f MB",model->transferred/1e6,model->bytes/1e6];
         else if (model->state==ASCOLTO_MODEL_VERIFYING) detail=model->message[0]?@(model->message):@"Verifying download…";
@@ -398,17 +556,17 @@ static NSString* permission_button_title(NSString* name, NSString* allow, NSInte
         if(model->bytes && (model->state==ASCOLTO_MODEL_MISSING || model->state==ASCOLTO_MODEL_READY)) detail=[NSString stringWithFormat:@"%@ · %@ · %.1f MB download",detail,@(model->hint),model->bytes/1e6];
         if(i==2 && model->selected)detail=[detail stringByAppendingString:@" · Automatic language; keyword prompts unavailable"];
         if(model->selected)detail=[@"Selected · " stringByAppendingString:detail];
-        NSTextField* state=[self label:detail size:11 bold:NO];state.frame=NSMakeRect(0,y+5,585,27);[_localRows addSubview:state];
-        if(model->state==ASCOLTO_MODEL_DOWNLOADING){NSProgressIndicator* progress=[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0,y+1,575,5)];progress.indeterminate=NO;progress.maxValue=model->bytes;progress.doubleValue=model->transferred;[_localRows addSubview:progress];}
+        NSTextField* state=[self label:detail size:11 bold:NO];state.frame=NSMakeRect(0,y+5,text,27);[_localRows addSubview:state];
+        if(model->state==ASCOLTO_MODEL_DOWNLOADING){NSProgressIndicator* progress=[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0,y+1,text,5)];progress.indeterminate=NO;progress.maxValue=model->bytes;progress.doubleValue=model->transferred;[_localRows addSubview:progress];}
         NSString* action;NSString* title;
         if(model->state==ASCOLTO_MODEL_INCLUDED || model->state==ASCOLTO_MODEL_READY){action=@"use";title=model->selected?@"Selected":snapshot.active[0]?@"Use next session":@"Use model";}
         else if(model->state==ASCOLTO_MODEL_DOWNLOADING || model->state==ASCOLTO_MODEL_VERIFYING){action=@"cancel";title=@"Cancel";}
         else {action=@"download";title=model->state==ASCOLTO_MODEL_ERROR?@"Retry download":@"Download";}
-        NSButton* button=[self button:title action:@selector(localModelAction:)];button.identifier=[NSString stringWithFormat:@"%@:%s",action,model->id];button.frame=NSMakeRect(595,y+46,155,30);button.enabled=![_options()[@"busy"] boolValue] && (!model->selected || ![action isEqual:@"use"]) && model->state!=ASCOLTO_MODEL_CHECKING && model->state!=ASCOLTO_MODEL_UNSUPPORTED;
+        AscoltoButton* button=[AscoltoButton title:title style:AscoltoButtonStylePlain target:self action:@selector(localModelAction:)];button.identifier=[NSString stringWithFormat:@"%@:%s",action,model->id];button.frame=NSMakeRect(wide-155,y+46,155,30);button.enabled=![_options()[@"busy"] boolValue] && (!model->selected || ![action isEqual:@"use"]) && model->state!=ASCOLTO_MODEL_CHECKING && model->state!=ASCOLTO_MODEL_UNSUPPORTED;
         if([action isEqual:@"cancel"])button.enabled=YES;
         button.accessibilityLabel=[NSString stringWithFormat:@"%@: %@",title,@(model->name)];
         [_localRows addSubview:button];
-        if(i && !model->selected && !model->active && (model->state==ASCOLTO_MODEL_READY || model->state==ASCOLTO_MODEL_ERROR)){NSButton* remove=[self button:@"Remove…" action:@selector(localModelAction:)];remove.identifier=[@"remove:" stringByAppendingString:@(model->id)];remove.accessibilityLabel=[NSString stringWithFormat:@"Remove %@",@(model->name)];remove.frame=NSMakeRect(595,y+10,155,28);remove.enabled=![_options()[@"busy"] boolValue];[_localRows addSubview:remove];}
+        if(i && !model->selected && !model->active && (model->state==ASCOLTO_MODEL_READY || model->state==ASCOLTO_MODEL_ERROR)){AscoltoButton* remove=[AscoltoButton title:@"Remove…" style:AscoltoButtonStylePlain target:self action:@selector(localModelAction:)];remove.identifier=[@"remove:" stringByAppendingString:@(model->id)];remove.accessibilityLabel=[NSString stringWithFormat:@"Remove %@",@(model->name)];remove.frame=NSMakeRect(wide-155,y+10,155,28);remove.enabled=![_options()[@"busy"] boolValue];[_localRows addSubview:remove];}
     }
     _renderingLocal = NO;
 }
@@ -426,101 +584,6 @@ static NSString* permission_button_title(NSString* name, NSString* allow, NSInte
     NSAlert* alert=[[NSAlert alloc] init];alert.messageText=@"Local model comparison";
     alert.informativeText=@"These descriptions summarize a small Italian call sample against an automatic cloud reference, not human ground truth or certified accuracy. Whisper is in the same model family as the reference. Processing delay, recognition agreement and memory use are different measurements. Whistle is the included lightweight baseline; Whisper had the closest reference agreement, Parakeet had very low processing delay, and Qwen used more memory. Language and custom keywords depend on the selected engine; Parakeet detects language automatically.";
     [alert beginSheetModalForWindow:self.window completionHandler:nil];
-}
-
-- (void)buildProviders {
-    [self addLabel:@"Choose how Ascolto generates your recaps. Only transcript text is sent." y:662 size:13 bold:NO];
-    NSArray* names = @[@"OpenCode\nZen / Go · API key", @"OpenRouter\nAPI key", @"OpenAI\nYour ChatGPT plan"];
-    NSArray* ids = @[@"opencode", @"openrouter", @"openai"];
-    for (NSUInteger index = 0; index < 3; index++) {
-        NSString* key = ids[index];
-        BOOL selected = [_settings[@"selected_provider"] hasPrefix:key];
-        BOOL connectedCard = [key isEqual:@"opencode"] ? ([_settings[@"profiles"][@"opencode-zen"][@"connected"] boolValue] || [_settings[@"profiles"][@"opencode-go"][@"connected"] boolValue]) : [_settings[@"profiles"][key][@"connected"] boolValue];
-        NSString* title = [names[index] stringByAppendingFormat:@"\n%@", selected ? @"✓ Selected for recaps" : connectedCard ? @"Connected" : @"Not connected"];
-        NSButton* card = [self button:title action:@selector(selectProvider:)];
-        card.buttonType = NSButtonTypePushOnPushOff;
-        card.frame = NSMakeRect(30 + index * 260, 570, 246, 76);
-        card.identifier = ids[index];
-        card.state = [_provider hasPrefix:ids[index]] ? NSControlStateValueOn : NSControlStateValueOff;
-        card.bezelStyle = NSBezelStyleRegularSquare;
-        [_page addSubview:card];
-    }
-    NSDictionary* profile = _settings[@"profiles"][_provider] ?: @{};
-    BOOL openai = [_provider isEqual:@"openai"], opencode = [_provider hasPrefix:@"opencode"];
-    BOOL connected = [profile[@"connected"] boolValue];
-    [self addLabel:openai ? @"Connect OpenAI" : opencode ? @"Connect OpenCode" : @"Connect OpenRouter" y:516 size:19 bold:YES];
-    if (opencode) {
-        NSSegmentedControl* plan = [NSSegmentedControl segmentedControlWithLabels:@[@"Zen · pay as you go", @"Go · subscription"] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(selectPlan:)];
-        plan.frame = NSMakeRect(30, 476, 450, 30); plan.selectedSegment = [_provider isEqual:@"opencode-go"] ? 1 : 0; plan.enabled = !_busy; [_page addSubview:plan];
-    }
-    if (openai) {
-        _account = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(30, 470, 500, 30) pullsDown:NO];
-        [_account addItemWithTitle:@"Add another ChatGPT account"];
-        _account.lastItem.representedObject = @"";
-        for (NSDictionary* account in _settings[@"accounts"]) {
-            [_account addItemWithTitle:account[@"label"]]; _account.lastItem.representedObject = account[@"id"];
-            if ([account[@"id"] isEqual:profile[@"account_id"]]) [_account selectItem:_account.lastItem];
-        }
-        _account.enabled = !_busy; [_page addSubview:_account];
-        _connect = [AscoltoChatGPTButton buttonWithTitle:@"Continue with ChatGPT" target:self action:@selector(signIn:)];
-        _connect.bordered = NO;
-        _connect.frame = NSMakeRect(30, 425, 290, 32);
-        NSString* logoPath = [[NSBundle mainBundle] pathForResource:@"chatgpt-logo" ofType:@"svg"];
-        if (!logoPath) {
-            NSString* executable = [NSProcessInfo processInfo].arguments.firstObject;
-            logoPath = [[executable stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"../assets/chatgpt-logo.svg"];
-        }
-        NSImage* logo = [[NSImage alloc] initWithContentsOfFile:logoPath];
-        logo.size = NSMakeSize(20, 20); logo.template = NO;
-        _connect.image = logo; _connect.imagePosition = NSImageLeft;
-        [_page addSubview:_connect];
-        NSButton* usage = [self button:@"Manage usage ↗" action:@selector(manageUsage:)];
-        usage.frame = NSMakeRect(552, 425, 218, 32); [_page addSubview:usage];
-        [self addLabel:connected ? [@"Using ChatGPT plan · " stringByAppendingString:profile[@"account_label"] ?: @""] : @"Use an eligible personal ChatGPT plan (Plus / Pro). Your browser opens for secure sign-in." y:374 size:12 bold:NO];
-    } else {
-        NSButton* getKey = [self button:@"Get an API key ↗" action:@selector(getAPIKey:)];
-        getKey.frame = NSMakeRect(opencode ? 490 : 30, 478, opencode ? 130 : 210, 30); [_page addSubview:getKey];
-        _secureKey = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(30, 424, 470, 30)];
-        _plainKey = [[NSTextField alloc] initWithFrame:_secureKey.frame];
-        _secureKey.placeholderString = connected ? @"Enter a replacement API key" : @"Paste your API key";
-        _plainKey.placeholderString = _secureKey.placeholderString; _plainKey.hidden = YES;
-        [_page addSubview:_secureKey]; [_page addSubview:_plainKey];
-        NSButton* reveal = [NSButton checkboxWithTitle:@"Show" target:self action:@selector(revealKey:)];
-        reveal.frame = NSMakeRect(506, 424, 70, 30); [_page addSubview:reveal];
-        _connect = [self button:connected ? @"Verify replacement" : @"Verify & connect" action:@selector(connectKey:)];
-        _connect.frame = NSMakeRect(580, 424, 190, 32); [_page addSubview:_connect];
-        [self addLabel:connected ? @"Connected · Key stored in Keychain. An invalid replacement keeps the existing connection." : @"Your key is masked and stored in the system credential manager." y:378 size:12 bold:NO];
-        if ([_provider isEqual:@"opencode-go"]) [self addLabel:@"Go is intended for coding agents. Confirm provider support before using it for call recaps." y:332 size:12 bold:NO];
-    }
-    NSButton* disconnect = [self button:@"Disconnect…" action:@selector(disconnectProvider:)];
-    disconnect.frame = NSMakeRect(622, 478, 148, 30); disconnect.enabled = connected && !_busy; [_page addSubview:disconnect];
-    [self addLabel:@"Recap preferences" y:284 size:17 bold:YES];
-    _model = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(30, 242, 465, 30) pullsDown:NO];
-    [_model addItemWithTitle:connected ? @"Choose a model" : @"Connect a provider to load models"];
-    _model.lastItem.representedObject = @"";
-    for (NSDictionary* model in profile[@"models"]) {
-        [_model addItemWithTitle:model[@"name"]]; _model.lastItem.representedObject = model[@"id"];
-        if ([model[@"id"] isEqual:profile[@"model"]]) [_model selectItem:_model.lastItem];
-    }
-    _model.enabled = connected && !_busy; _model.target = self; _model.action = @selector(modelChanged:); [_page addSubview:_model];
-    NSButton* refresh = [self button:@"Refresh" action:@selector(refreshModels:)];
-    refresh.frame = NSMakeRect(500, 242, 88, 30); refresh.enabled = connected && !_busy; [_page addSubview:refresh];
-    _language = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(600, 242, 170, 30) pullsDown:NO];
-    [_language addItemsWithTitles:@[@"Italian", @"English", @"German", @"French", @"Spanish", @"Dutch", @"Polish"]];
-    [_language selectItemWithTitle:_settings[@"language"] ?: @"Italian"];
-    _language.target = self; _language.action = @selector(updatePreferences:); _language.enabled = !_busy; [_page addSubview:_language];
-    _useProvider = [self button:@"Use for recaps" action:@selector(useForRecaps:)];
-    _useProvider.frame = NSMakeRect(30, 194, 210, 32); _useProvider.enabled = connected && !_busy && [_model.selectedItem.representedObject length]; [_page addSubview:_useProvider];
-    NSString* selected = _settings[@"selected_provider"] ?: @"";
-    [self addLabel:[selected isEqual:_provider] ? @"Selected for recaps" : selected.length ? [@"Current recap provider: " stringByAppendingString:selected] : @"No provider selected. Recaps are off by default." y:148 size:12 bold:NO];
-    _automatic = [NSButton checkboxWithTitle:@"Generate a recap after each session" target:self action:@selector(updatePreferences:)];
-    _automatic.frame = NSMakeRect(30, 110, 600, 30); _automatic.state = [_settings[@"automatic_recaps"] boolValue];
-    _automatic.enabled = selected.length && !_busy; [_page addSubview:_automatic];
-    NSString* help = [_settings[@"runtime_ready"] boolValue] ? @"Only transcript text is sent. On-device transcription and audio archives are unchanged." : @"AI dependencies are missing. Run make recap-deps and rebuild the app bundle.";
-    _notice = [self label:_message ?: _settings[@"secure_store_message"] ?: help size:12 bold:NO];
-    _notice.textColor = NSColor.secondaryLabelColor; _notice.frame = NSMakeRect(30, 40, 640, 62); [_page addSubview:_notice];
-    NSButton* cancel = [self button:@"Cancel" action:@selector(cancelRequest:)]; cancel.frame = NSMakeRect(680, 48, 90, 30); cancel.hidden = !_busy; [_page addSubview:cancel];
-    _connect.enabled = !_busy;
 }
 
 - (void)selectProvider:(NSButton*)sender {
@@ -649,6 +712,8 @@ static NSString* permission_button_title(NSString* name, NSString* allow, NSInte
 - (void)cancelWorker { _pendingTask=nil; NSTask* task = _worker; _worker = nil; _busy = NO; if (task.running) [task terminate]; }
 - (void)windowWillClose:(NSNotification*)notification {
     (void)notification; _closing = YES; [self cancelWorker];
+    [_home stopRefreshing];
+    [_calls stopLoading];
     [_activity cancelLocalPreparation];
     _secureKey.stringValue = @""; _plainKey.stringValue = @"";
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
@@ -666,6 +731,41 @@ static NSString* permission_button_title(NSString* name, NSString* allow, NSInte
     (void)notification;
     ascolto_apply_application_icon();
 }
+- (void)showSection:(NSString*)identifier {
+    _closing = NO;
+    [self selectCategoryIdentifier:identifier];
+    [self presentMainWindow];
+}
+
+- (void)showHome {
+    _closing = NO;
+    [self selectCategoryIdentifier:@"Home"];
+    [self presentMainWindow];
+}
+
+- (void)selectInterfaceLanguage:(NSSegmentedControl*)sender {
+    BOOL italian = sender.selectedSegment == 0;
+    AscoltoSetUILanguagePreference(italian ? @"it" : @"en");
+    [NSUserDefaults.standardUserDefaults setObject:AscoltoUILanguagePreference() forKey:@"uiLanguage"];
+    [self rebuildNavigationTitles];
+    [self buildPage];
+}
+
+- (void)toggleFollowSystemLanguage:(NSButton*)sender {
+    AscoltoSetFollowSystemLanguage(sender.state == NSControlStateValueOn);
+    [NSUserDefaults.standardUserDefaults setObject:AscoltoUILanguagePreference() forKey:@"uiLanguage"];
+    [self rebuildNavigationTitles];
+    [self buildPage];
+}
+
+- (void)rebuildNavigationTitles {
+    for (NSButton* button in _navigationButtons) {
+        NSString* identifier = button.identifier;
+        button.title = [identifier isEqual:@"Call"] ? ASTR(@"Calls") : ASTR(identifier);
+    }
+    [self updateSidebar];
+}
+
 - (void)showSettings {
     _closing = NO; [self buildPage]; [self presentMainWindow];
     if (!_settings && !_busy) [self request:@{@"action": @"status"}];
@@ -698,10 +798,8 @@ static NSString* permission_button_title(NSString* name, NSString* allow, NSInte
         if (snapshot.revision != _localRevision || _lastLocalBusy != [values[@"busy"] boolValue]) [self renderLocalModels];
     }
     _archiveLocation.stringValue = values[@"output"] ?: @"";
-    [self.window.effectiveAppearance performAsCurrentDrawingAppearance:^{
-        self.sidebar.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;
-        self.page.layer.backgroundColor = NSColor.controlBackgroundColor.CGColor;
-    }];
+    [self.sidebar setNeedsDisplay:YES];
+    [self.page setNeedsDisplay:YES];
     _monitoring.state = [values[@"automatic"] boolValue]; _saveAudio.state = [values[@"saveAudio"] boolValue];
     _legacy.state = [values[@"cloudRecap"] boolValue]; _legacyTTS.state = [values[@"tts"] boolValue];
     if (!_nativeMenuTracking) {
@@ -714,15 +812,17 @@ static NSString* permission_button_title(NSString* name, NSString* allow, NSInte
     }
     BOOL enabled = ![values[@"busy"] boolValue];
     _monitoring.enabled = enabled; _saveAudio.enabled = enabled; _legacy.enabled = enabled; _legacyTTS.enabled = enabled;
-    NSString* names[] = { @"Microphone access", @"Call audio capture", @"Accessibility access", @"Calendar access" };
-    NSString* allows[] = { @"Allow microphone access…", @"Allow call audio capture…", @"Allow Accessibility access…", @"Allow Calendar access…" };
     NSButton* buttons[] = { _microphonePermissionButton, _audioPermissionButton, _accessibilityPermissionButton, _calendarPermissionButton };
     NSInteger states[] = { [values[@"microphonePermission"] integerValue], [values[@"audioCapturePermission"] integerValue],
                            [values[@"accessibilityPermission"] integerValue], [values[@"calendarPermission"] integerValue] };
     for (NSUInteger index = 0; index < 4; index++) {
         if (!buttons[index]) continue;
-        buttons[index].title = permission_button_title(names[index], allows[index], states[index]);
+        buttons[index].title = permission_button_title(states[index]);
+        ((AscoltoButton*)buttons[index]).style = states[index] == ASCOLTO_PERMISSION_GRANTED ? AscoltoButtonStyleText : AscoltoButtonStylePlain;
+        [(AscoltoButton*)buttons[index] setTitle:buttons[index].title];
         buttons[index].enabled = enabled && states[index] != ASCOLTO_PERMISSION_GRANTED;
     }
 }
 @end
+
+#include "settings_pages.inc"

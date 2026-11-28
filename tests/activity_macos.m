@@ -214,7 +214,7 @@ int main(int argc, const char** argv) {
         [host.window setContentSize:NSMakeSize(1280,920)];
         [host.window.contentView layoutSubtreeIfNeeded];
         NSScrollView* viewport=[host valueForKey:@"pageScroll"];
-        NSCAssert(fabs(NSWidth(viewport.frame)-(NSWidth(host.window.contentView.bounds)-190))<2,@"The content viewport must grow with the window");
+        NSCAssert(fabs(NSWidth(viewport.frame)-(NSWidth(host.window.contentView.bounds)-220))<2,@"The content viewport must grow with the window");
         NSCAssert(NSWidth(controller.view.bounds)>1000 && fabs(NSHeight(controller.view.bounds)-NSHeight(viewport.contentView.bounds))<2,@"Activity must fill the available enlarged viewport");
         NSCAssert([controller valueForKey:@"selectedID"]!=nil,@"Resizing must retain the selected call");
         [host setValue:@"Transcription" forKey:@"category"]; [host performSelector:@selector(buildPage)];
