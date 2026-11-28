@@ -20,7 +20,10 @@ use copied snapshots; capture producers only enqueue PCM.
 Config startup runs standard-library bootstrap before the UI/control server.
 A `bootstrap_state` marker distinguishes adoption from defaults created by an AI
 worker. Later native saves update SQLite, leaving imported JSON/INI/keyword files
-unchanged. The `native_settings.local_transcription_model` key stores the next-session local
+unchanged. macOS configuration load retires the legacy `cloud_recap` and
+`recap_tts` preferences stored by earlier builds, persisting both as off so no
+upload can continue; every other setting keeps its value. The
+`native_settings.local_transcription_model` key stores the next-session local
 engine ID (default `whistle` when absent). It is independent of cloud transcription
 preferences; missing/invalid artifacts never rewrite the selection. Model files
 live beside the configuration under `local-models/`, not in SQLite. Session and
@@ -230,8 +233,9 @@ transactions.
 application wiring tests. Coverage includes commit failure, copied queued buffers,
 interrupted two-file publication, metadata, Unicode/apostrophes and relative config
 paths. Tests use temporary data and mocks, without credentials or cloud calls.
-`make test-history` verifies AppKit restart/archive actions; `make test-tray` covers
-GTK, zero restored live counters and menu responsiveness with a busy writer.
+`make test-history` verifies AppKit restart/archive actions and the legacy cloud
+preference retirement; `make test-tray` covers GTK, zero restored live counters
+and menu responsiveness with a busy writer.
 Linux verification compiles an isolated source copy, never the host's macOS
 `bin/` or `build/` outputs.
 

@@ -71,11 +71,17 @@ int ascolto_config_load(ascolto_config_t *cfg, const char *override) {
   if (!ascolto_storage_get(db, "live_translation", value, sizeof(value))) {
     cfg->live_translation = atoi(value) != 0;
   }
-  if (!ascolto_storage_get(db, "cloud_recap", value, sizeof(value))) {
-    cfg->cloud_recap = atoi(value) != 0;
+  /* UI v2 removed the legacy cloud switches. Loading a configuration written
+   * by an earlier build retires both preferences, so no upload can continue
+   * with no switch left to stop it; spoken recap is not carried over. Other
+   * settings stay as they are. */
+  cfg->cloud_recap = false;
+  cfg->recap_tts = false;
+  if (!ascolto_storage_get(db, "cloud_recap", value, sizeof(value)) && atoi(value)) {
+    ascolto_storage_set(db, "cloud_recap", "0");
   }
-  if (!ascolto_storage_get(db, "recap_tts", value, sizeof(value))) {
-    cfg->recap_tts = atoi(value) != 0;
+  if (!ascolto_storage_get(db, "recap_tts", value, sizeof(value)) && atoi(value)) {
+    ascolto_storage_set(db, "recap_tts", "0");
   }
   ascolto_storage_read_text(db, "transcription_language", cfg->language, sizeof(cfg->language));
   if (!ascolto_storage_get(db, "mic_device_ref", value, sizeof(value))) {
