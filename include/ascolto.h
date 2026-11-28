@@ -33,6 +33,7 @@ typedef struct {
     char control_socket[512];      /* Private local CLI socket */
     char recap_python[512];        /* Interpreter with scripts/requirements-recap.txt installed */
     bool save_audio;                /* Save compressed stereo .m4a (L=MIC, R=SYS) for reprocessing */
+    bool live_translation;          /* Translate completed SYS turns into Italian during the call */
     char language[16];              /* "auto", "it", "en", "de", "fr", "es", "nl", "pl" */
     uint32_t mic_device_id;         /* 0 = system default input device */
     uint32_t sys_device_id;         /* 0 = auto loopback/virtual device */
@@ -300,7 +301,13 @@ typedef struct ascolto_live_app_s {
     pthread_mutex_t lock;
     pthread_cond_t session_cond;
     pthread_mutex_t snapshot_lock;
+    pthread_mutex_t asr_lock;
+    pthread_mutex_t live_lock;
     ascolto_live_snapshot_t snapshot;
+    struct ascolto_live_runtime *live_runtime;
+    bool live_active;
+    char live_status[128];
+    char live_text[16384];
     ascolto_macos_capture_t* capture;
     uint64_t session_generation;
     ascolto_config_t config;
@@ -359,6 +366,8 @@ void ascolto_live_app_on_mic_hardware_change(ascolto_live_app_t* app, bool mic_a
 void ascolto_live_app_set_paused(ascolto_live_app_t* app, bool paused);
 void ascolto_live_app_set_auto_trigger(ascolto_live_app_t* app, bool enabled);
 void ascolto_live_app_set_save_audio(ascolto_live_app_t* app, bool enabled);
+void ascolto_live_app_set_live_translation(ascolto_live_app_t* app, bool enabled);
+void ascolto_live_app_copy_live_state(ascolto_live_app_t* app, char* text, size_t text_cap, char* status, size_t status_cap, bool* active);
 void ascolto_live_app_set_cloud_recap(ascolto_live_app_t* app, bool enabled);
 void ascolto_live_app_set_recap_tts(ascolto_live_app_t* app, bool enabled);
 int ascolto_recap_start(const ascolto_config_t* config, const char* md_path, bool mp3_only, bool prepare_only);
@@ -382,6 +391,12 @@ void ascolto_live_app_feed_audio(
 /* Formats the current status bar title string (e.g. "🎙️ Ascolto" or "🔴 01:23" or "⏸️ Ascolto") */
 void ascolto_live_app_format_statusbar(ascolto_live_app_t* app, char* out_buf, size_t out_cap);
 void ascolto_live_app_read_snapshot(ascolto_live_app_t* app, ascolto_live_snapshot_t* snapshot);
+
+/* Opaque live translation runtime; start/stop are serialized with the session. */
+typedef struct ascolto_live_runtime ascolto_live_runtime_t;
+ascolto_live_runtime_t* ascolto_live_runtime_start(ascolto_live_app_t* app);
+void ascolto_live_runtime_stop(ascolto_live_runtime_t* runtime);
+void ascolto_live_runtime_feed(ascolto_live_runtime_t* runtime, const float* samples, int count);
 
 /* --------------------------------------------------------------------------
  * Real-Time macOS Audio Capture Engine (AudioQueue / CoreAudio)

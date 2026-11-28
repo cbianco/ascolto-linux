@@ -1,0 +1,247 @@
+#include "ascolto.h"
+#include "ascolto/filesystem.h"
+#include "ascolto/json.h"
+#include "ascolto/live_translation.h"
+#include "ascolto/translation.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+struct ascolto_live_runtime {
+    ascolto_live_app_t *app;
+    ascolto_live_worker_t *worker;
+    ascolto_translation_t *translator;
+    char language[16];
+    char keywords[4096];
+    char directory[512];
+    char jsonl_path[1024];
+    char md_path[1024];
+    FILE *jsonl;
+    FILE *md;
+    int turns;
+};
+
+static void set_status(ascolto_live_runtime_t *runtime, const char *status) {
+    if (!runtime) return;
+    pthread_mutex_lock(&runtime->app->live_lock);
+    snprintf(runtime->app->live_status, sizeof(runtime->app->live_status), "%s", status ? status : "");
+    pthread_mutex_unlock(&runtime->app->live_lock);
+}
+
+static void append_live_text(ascolto_live_runtime_t *runtime, const char *text) {
+    if (!runtime || !text || !text[0]) return;
+    pthread_mutex_lock(&runtime->app->live_lock);
+    size_t used = strlen(runtime->app->live_text);
+    size_t add = strlen(text);
+    if (used + add + 1 >= sizeof(runtime->app->live_text)) {
+        size_t keep = sizeof(runtime->app->live_text) / 2;
+        if (used > keep) {
+            memmove(runtime->app->live_text, runtime->app->live_text + used - keep, keep);
+            used = keep;
+            runtime->app->live_text[used] = '\0';
+        }
+    }
+    if (used + add + 1 < sizeof(runtime->app->live_text)) {
+        memcpy(runtime->app->live_text + used, text, add + 1);
+    }
+    pthread_mutex_unlock(&runtime->app->live_lock);
+}
+
+static void timestamp(double seconds, char *out, size_t cap) {
+    unsigned long total = seconds > 0 ? (unsigned long)(seconds + 0.5) : 0;
+    snprintf(out, cap, "%02lu:%02lu", total / 60, total % 60);
+}
+
+static int ensure_artifact(ascolto_live_runtime_t *runtime) {
+    if (runtime->jsonl && runtime->md) return 0;
+    if (!runtime->directory[0]) return -1;
+    if (ascolto_mkdir_p(runtime->directory)) return -1;
+    chmod(runtime->directory, 0700);
+    snprintf(runtime->jsonl_path, sizeof(runtime->jsonl_path),
+             "%s/live-translation.jsonl", runtime->directory);
+    snprintf(runtime->md_path, sizeof(runtime->md_path),
+             "%s/live-translation.md", runtime->directory);
+    int new_file = access(runtime->md_path, F_OK) != 0;
+    runtime->jsonl = fopen(runtime->jsonl_path, "a");
+    runtime->md = fopen(runtime->md_path, "a");
+    if (!runtime->jsonl || !runtime->md) {
+        if (runtime->jsonl) fclose(runtime->jsonl);
+        if (runtime->md) fclose(runtime->md);
+        runtime->jsonl = runtime->md = NULL;
+        return -1;
+    }
+    chmod(runtime->jsonl_path, 0600);
+    chmod(runtime->md_path, 0600);
+    if (new_file) fprintf(runtime->md, "# Live translation\n\n");
+    return 0;
+}
+
+static void write_start(ascolto_live_runtime_t *runtime) {
+    if (ensure_artifact(runtime)) return;
+    fprintf(runtime->jsonl, "{\"event\":\"live_translation_start\",\"provisional\":true,"
+            "\"source_language\":\"auto\",\"target_language\":\"it\","
+            "\"model\":\"%s\"}\n", runtime->translator ? "apple" : "unavailable");
+    fflush(runtime->jsonl);
+}
+
+static void write_caption(ascolto_live_runtime_t *runtime, double start_s, double end_s,
+                          const char *source, const char *translated,
+                          const char *language, bool translated_ok) {
+    if (ensure_artifact(runtime)) {
+        set_status(runtime, "Impossibile scrivere il file della traduzione");
+        return;
+    }
+    char time[16];
+    timestamp(start_s, time, sizeof(time));
+    fprintf(runtime->jsonl, "{\"event\":\"live_translation\",\"provisional\":true,"
+            "\"channel\":\"SYS\",\"speaker\":\"Altri\",\"start_s\":%.3f,\"end_s\":%.3f,"
+            "\"text\":", start_s, end_s);
+    ascolto_write_json_string(runtime->jsonl, source);
+    fprintf(runtime->jsonl, ",\"language\":");
+    ascolto_write_json_string(runtime->jsonl, language && language[0] ? language : "unknown");
+    fprintf(runtime->jsonl, ",\"translation\":{\"target_language\":\"it\",\"text\":");
+    ascolto_write_json_string(runtime->jsonl, translated ? translated : "");
+    fprintf(runtime->jsonl, ",\"model\":\"%s\",\"status\":\"%s\"}}\n",
+            runtime->translator ? "apple" : "unavailable",
+            translated_ok ? "ok" : "unavailable");
+    fflush(runtime->jsonl);
+
+    fprintf(runtime->md, "## [%s] Altri\n\n%s\n\n", time, source);
+    if (translated_ok && translated && translated[0]) fprintf(runtime->md, "%s\n\n", translated);
+    else fprintf(runtime->md, "_Traduzione non disponibile._\n\n");
+    fflush(runtime->md);
+
+    char block[4096];
+    snprintf(block, sizeof(block), "[%s] Altri%s\n%s\n", time,
+             language && language[0] ? " · " : "", source);
+    append_live_text(runtime, block);
+    if (translated_ok && translated && translated[0]) {
+        snprintf(block, sizeof(block), "→ %s\n\n", translated);
+        append_live_text(runtime, block);
+    } else {
+        append_live_text(runtime, "→ Traduzione non disponibile\n\n");
+    }
+    runtime->turns++;
+    char status[128];
+    if (translated_ok) snprintf(status, sizeof(status), "Traduzione live · %d turni", runtime->turns);
+    else snprintf(status, sizeof(status), "Traduzione non disponibile · originale visibile");
+    set_status(runtime, status);
+}
+
+static int transcribe_cb(void *context, const float *pcm, int count,
+                         char *text, size_t text_cap,
+                         char *language, size_t language_cap) {
+    ascolto_live_runtime_t *runtime = context;
+    if (!runtime || !runtime->app->whistle || !runtime->app->whistle->loaded) return -1;
+    ascolto_transcript_result_t result = {0};
+    pthread_mutex_lock(&runtime->app->asr_lock);
+    int rc = ascolto_whistle_transcribe(runtime->app->whistle, pcm, count,
+                                        runtime->language,
+                                        runtime->keywords[0] ? runtime->keywords : NULL,
+                                        true, &result);
+    pthread_mutex_unlock(&runtime->app->asr_lock);
+    if (rc < 0) return -1;
+    snprintf(text, text_cap, "%s", result.text);
+    snprintf(language, language_cap, "%s", result.language);
+    return 0;
+}
+
+static int translate_cb(void *context, const char *text, const char *source_language,
+                        char *translated, size_t translated_cap,
+                        char *error, size_t error_cap) {
+    ascolto_live_runtime_t *runtime = context;
+    if (!runtime || !text) return -1;
+    if (source_language && (!strncmp(source_language, "it", 2) || !strcmp(source_language, "it"))) {
+        snprintf(translated, translated_cap, "%s", text);
+        return 0;
+    }
+    if (!runtime->translator) {
+        if (error && error_cap) snprintf(error, error_cap, "translator_unavailable");
+        return -1;
+    }
+    return ascolto_translation_translate(runtime->translator, text,
+                                         source_language && source_language[0] ? source_language : "en",
+                                         "it", translated, translated_cap, error, error_cap);
+}
+
+static void caption_cb(void *context, double start_s, double end_s,
+                       const char *source, const char *translated,
+                       const char *language, bool translated_ok) {
+    ascolto_live_runtime_t *runtime = context;
+    if (!runtime || !source || !source[0]) return;
+    write_caption(runtime, start_s, end_s, source, translated, language, translated_ok);
+}
+
+ascolto_live_runtime_t *ascolto_live_runtime_start(ascolto_live_app_t *app) {
+    if (!app || !app->files.md_path[0]) return NULL;
+    ascolto_live_runtime_t *runtime = calloc(1, sizeof(*runtime));
+    if (!runtime) return NULL;
+    runtime->app = app;
+    snprintf(runtime->language, sizeof(runtime->language), "%s",
+             app->config.language[0] ? app->config.language : "auto");
+    ascolto_config_load_keywords(&app->config, runtime->keywords, sizeof(runtime->keywords));
+    char parent[512];
+    snprintf(parent, sizeof(parent), "%s", app->files.md_path);
+    char *slash = strrchr(parent, '/');
+    if (!slash) {
+        set_status(runtime, "Cartella della call non disponibile");
+        free(runtime);
+        return NULL;
+    }
+    *slash = '\0';
+    snprintf(runtime->directory, sizeof(runtime->directory), "%s/Live-translation", parent);
+
+    char helper[1024];
+    if (ascolto_translation_default_helper(helper, sizeof(helper)) == 0)
+        runtime->translator = ascolto_translation_create(helper);
+    runtime->worker = ascolto_live_worker_create(NULL, ASCOLTO_SAMPLE_RATE * 2,
+                                                 transcribe_cb, translate_cb, caption_cb, runtime);
+    if (!runtime->worker) {
+        ascolto_translation_destroy(runtime->translator);
+        set_status(runtime, "Impossibile avviare la traduzione live");
+        free(runtime);
+        return NULL;
+    }
+    pthread_mutex_lock(&app->live_lock);
+    app->live_active = true;
+    app->live_text[0] = '\0';
+    snprintf(app->live_status, sizeof(app->live_status), "%s",
+             runtime->translator ? "Traduzione live attiva" : "Motore di traduzione non disponibile");
+    pthread_mutex_unlock(&app->live_lock);
+    write_start(runtime);
+
+    if (ascolto_live_worker_start(runtime->worker)) {
+        ascolto_live_worker_destroy(runtime->worker);
+        ascolto_translation_destroy(runtime->translator);
+        pthread_mutex_lock(&app->live_lock);
+        app->live_active = false;
+        snprintf(app->live_status, sizeof(app->live_status), "Impossibile avviare la traduzione live");
+        pthread_mutex_unlock(&app->live_lock);
+        free(runtime);
+        return NULL;
+    }
+    return runtime;
+}
+
+void ascolto_live_runtime_feed(ascolto_live_runtime_t *runtime, const float *samples, int count) {
+    if (!runtime || !runtime->worker) return;
+    int accepted = ascolto_live_worker_feed(runtime->worker, samples, count);
+    if (accepted < count) set_status(runtime, "Traduzione live · audio in ritardo");
+}
+
+void ascolto_live_runtime_stop(ascolto_live_runtime_t *runtime) {
+    if (!runtime) return;
+    ascolto_live_worker_stop(runtime->worker);
+    ascolto_live_worker_destroy(runtime->worker);
+    ascolto_translation_destroy(runtime->translator);
+    if (runtime->jsonl) fclose(runtime->jsonl);
+    if (runtime->md) fclose(runtime->md);
+    pthread_mutex_lock(&runtime->app->live_lock);
+    runtime->app->live_active = false;
+    snprintf(runtime->app->live_status, sizeof(runtime->app->live_status), "Traduzione live terminata");
+    pthread_mutex_unlock(&runtime->app->live_lock);
+    free(runtime);
+}

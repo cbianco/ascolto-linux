@@ -15,6 +15,88 @@ static NSString* menu_text(const char* text) {
     return text ? ([NSString stringWithUTF8String:text] ?: @"") : @"";
 }
 
+
+@interface AscoltoLivePanel : NSObject <NSWindowDelegate>
+@property (nonatomic, strong) NSPanel* panel;
+@property (nonatomic, strong) NSTextView* textView;
+@property (nonatomic, strong) NSTextField* statusLabel;
+@property (nonatomic, assign) ascolto_live_app_t* app;
+- (instancetype)initWithApp:(ascolto_live_app_t*)app;
+- (void)show;
+- (void)hide;
+- (void)refresh;
+@end
+
+@implementation AscoltoLivePanel
+
+- (instancetype)initWithApp:(ascolto_live_app_t*)app {
+    self = [super init];
+    if (!self) return nil;
+    _app = app;
+    _panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 560, 420)
+                                        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                                  NSWindowStyleMaskResizable | NSWindowStyleMaskNonactivatingPanel
+                                          backing:NSBackingStoreBuffered
+                                            defer:NO];
+    _panel.title = @"Traduzione live";
+    _panel.level = NSFloatingWindowLevel;
+    _panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                NSWindowCollectionBehaviorFullScreenAuxiliary;
+    _panel.hidesOnDeactivate = NO;
+    _panel.becomesKeyOnlyIfNeeded = YES;
+    _panel.releasedWhenClosed = NO;
+    _panel.delegate = self;
+
+    NSView* content = _panel.contentView;
+    _statusLabel = [NSTextField labelWithString:@"In attesa"];
+    _statusLabel.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+    _statusLabel.textColor = NSColor.secondaryLabelColor;
+    _statusLabel.frame = NSMakeRect(16, 388, 528, 18);
+    _statusLabel.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+    [content addSubview:_statusLabel];
+
+    NSScrollView* scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 560, 380)];
+    scroll.hasVerticalScroller = YES;
+    scroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    _textView = [[NSTextView alloc] initWithFrame:scroll.bounds];
+    _textView.editable = NO;
+    _textView.selectable = YES;
+    _textView.drawsBackground = NO;
+    _textView.font = [NSFont systemFontOfSize:13];
+    _textView.textContainerInset = NSMakeSize(16, 14);
+    _textView.string = @"In attesa di una call…";
+    scroll.documentView = _textView;
+    [content addSubview:scroll];
+    return self;
+}
+
+- (void)show {
+    [_panel orderFrontRegardless];
+    [self refresh];
+}
+
+- (void)hide {
+    [_panel orderOut:nil];
+}
+
+- (void)refresh {
+    char text[16384] = {0};
+    char status[128] = {0};
+    bool active = false;
+    ascolto_live_app_copy_live_state(_app, text, sizeof(text), status, sizeof(status), &active);
+    NSString* statusText = status[0] ? [NSString stringWithUTF8String:status] : nil;
+    _statusLabel.stringValue = statusText ?: @"In attesa";
+    NSString* value = text[0] ? [NSString stringWithUTF8String:text] : nil;
+    if (!value) value = @"In attesa di una call…";
+    if (![value isEqualToString:_textView.string]) {
+        _textView.string = value;
+        [_textView scrollToEndOfDocument:nil];
+    }
+    _statusLabel.textColor = active ? NSColor.systemGreenColor : NSColor.secondaryLabelColor;
+}
+
+@end
+
 @interface AscoltoMenuController : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @property (nonatomic, assign) ascolto_live_app_t* app;
 @property (nonatomic, assign) ascolto_macos_capture_t** capture;
@@ -36,6 +118,7 @@ static NSString* menu_text(const char* text) {
 @property (nonatomic, assign) int smokeMainThreadTicks;
 @property (nonatomic, assign) BOOL captureSmokeFailed;
 @property (nonatomic, strong) AscoltoSettingsWindow* settingsWindow;
+@property (nonatomic, strong) AscoltoLivePanel* livePanel;
 @property (nonatomic, strong) NSDictionary* settingsMenus;
 @property (nonatomic, assign) BOOL statusMenuTracking;
 
@@ -88,6 +171,10 @@ static NSString* menu_text(const char* text) {
     if (_settingsWindow.window.visible && !_statusMenuTracking) [self rebuildMenu];
     [_settingsWindow refreshNativeValues];
     [self updateStatusBarTitle];
+    ascolto_live_snapshot_t liveSnapshot;
+    ascolto_live_app_read_snapshot(_app, &liveSnapshot);
+    if (!liveSnapshot.config.live_translation) [self.livePanel hide];
+    else if (self.livePanel && self.livePanel.panel.isVisible) [self.livePanel refresh];
     if (_smokeMainThreadTicks == 1) {
         NSRect frame = _statusItem.button.window.frame;
         ascolto_diagnostic("Status item visible=%d image=%d frame=%.0f,%.0f,%.0f,%.0f",
@@ -331,6 +418,14 @@ static NSString* menu_text(const char* text) {
         [_statusMenu addItem:startItem];
     }
 
+    NSMenuItem* liveItem = [self itemWithTitle:snapshot.config.live_translation ? @"Traduzione live: attiva" : @"Traduzione live" action:@selector(onToggleLiveTranslation:) key:@"l"];
+    liveItem.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
+    liveItem.state = snapshot.config.live_translation ? NSControlStateValueOn : NSControlStateValueOff;
+    [_statusMenu addItem:liveItem];
+    if (snapshot.config.live_translation) {
+        [_statusMenu addItem:[self itemWithTitle:@"Mostra pannello traduzione" action:@selector(onShowLivePanel:) key:@""]];
+    }
+
     if (deferred) {
         NSString* queueTitle = @"Local transcription: No pending calls";
         if (!queue.available) queueTitle = @"Local transcription: Unavailable";
@@ -560,6 +655,35 @@ static NSString* menu_text(const char* text) {
 - (void)onSelectAIRecap:(id)sender {
     (void)sender;
     [self performSessionAction:^(ascolto_live_app_t* app) { ascolto_live_app_set_cloud_recap(app, false); }];
+}
+
+- (void)showLivePanel {
+    if (!self.livePanel) self.livePanel = [[AscoltoLivePanel alloc] initWithApp:_app];
+    [self.livePanel show];
+}
+
+- (void)onShowLivePanel:(id)sender {
+    (void)sender;
+    [self showLivePanel];
+}
+
+- (void)onToggleLiveTranslation:(id)sender {
+    (void)sender;
+    ascolto_live_snapshot_t snapshot;
+    ascolto_live_app_read_snapshot(_app, &snapshot);
+    BOOL enable = !snapshot.config.live_translation;
+    if (enable) [self showLivePanel];
+    else [self.livePanel hide];
+    __weak AscoltoMenuController* weakSelf = self;
+    dispatch_async(_sessionQueue, ^{
+        ascolto_live_app_set_live_translation(_app, enable);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            AscoltoMenuController* strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf rebuildMenu];
+            if (enable) [strongSelf showLivePanel];
+        });
+    });
 }
 
 - (void)onMicrophonePrivacy:(id)sender {
