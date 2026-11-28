@@ -2,6 +2,27 @@
 #import "strings.h"
 #import <sqlite3.h>
 
+static dispatch_queue_t history_queue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ queue = dispatch_queue_create("ascolto.history", DISPATCH_QUEUE_SERIAL); });
+    return queue;
+}
+
+static sqlite3* open_history_database(NSString* config) {
+    NSString* path = [config stringByDeletingLastPathComponent];
+    NSString* database = [path stringByAppendingPathComponent:@"ascolto.sqlite3"];
+    sqlite3* db = NULL;
+    if (sqlite3_open_v2(database.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, NULL) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return NULL;
+    }
+    return db;
+}
+
+@implementation AscoltoCallDetail
+@end
+
 @implementation AscoltoCallRecord
 
 - (NSString*)durationText {
@@ -61,8 +82,11 @@ static void load_calls(NSString* config, NSInteger limit, void (^completion)(NSA
                 record.recapPath = column(statement, 7);
                 record.snippet = column(statement, 8);
                 record.transcriptText = column(statement, 9) ?: record.snippet;
-                if (record.transcriptPath.length) {
+                if (!record.folderPath.length && record.transcriptPath.length)
                     record.folderPath = record.transcriptPath.stringByDeletingLastPathComponent;
+                if (!record.folderPath.length && record.recapPath.length)
+                    record.folderPath = record.recapPath.stringByDeletingLastPathComponent;
+                if (record.folderPath.length) {
                     NSString* live = [record.folderPath stringByAppendingPathComponent:@"Live-translation/live-translation.jsonl"];
                     if ([NSFileManager.defaultManager fileExistsAtPath:live]) record.translationPath = live;
                 }
@@ -83,11 +107,78 @@ void AscoltoLoadRecentCalls(NSString* configPath, NSInteger limit, void (^comple
         dispatch_async(dispatch_get_main_queue(), ^{ completion(@[]); });
         return;
     }
-    static dispatch_queue_t queue;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ queue = dispatch_queue_create("ascolto.history", DISPATCH_QUEUE_SERIAL); });
     NSString* config = [configPath copy];
-    dispatch_async(queue, ^{ load_calls(config, limit, completion); });
+    dispatch_async(history_queue(), ^{ load_calls(config, limit, completion); });
+}
+
+static void load_detail(NSString* config, int64_t sessionID, void (^completion)(AscoltoCallDetail*)) {
+    AscoltoCallDetail* detail = [AscoltoCallDetail new];
+    detail.speakerLabels = @[];
+    detail.artifacts = @{};
+    detail.language = @"";
+    detail.transcriptionModelID = @"";
+    sqlite3* db = open_history_database(config);
+    if (db) {
+        sqlite3_stmt* statement = NULL;
+        const char* sql =
+            "SELECT coalesce(nullif(json_extract(s.metadata_json,'$.local_model'),''),"
+            " (SELECT nullif(json_extract(u.metadata_json,'$.local_model'),'') FROM utterances u"
+            "  WHERE u.session_id=s.id AND json_valid(u.metadata_json) ORDER BY u.id DESC LIMIT 1),''),"
+            "(SELECT u.language FROM utterances u WHERE u.session_id=s.id AND u.language IS NOT NULL"
+            " AND u.language<>'' ORDER BY u.id DESC LIMIT 1),"
+            "(SELECT count(*) FROM utterances u WHERE u.session_id=s.id) FROM sessions s WHERE s.id=?1";
+        if (sqlite3_prepare_v2(db, sql, -1, &statement, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(statement, 1, (sqlite3_int64)sessionID);
+            if (sqlite3_step(statement) == SQLITE_ROW) {
+                detail.transcriptionModelID = column(statement, 0) ?: @"";
+                detail.language = column(statement, 1) ?: @"";
+                detail.turnCount = sqlite3_column_int(statement, 2);
+            }
+            sqlite3_finalize(statement);
+        }
+        NSMutableArray<NSString*>* labels = [NSMutableArray array];
+        if (sqlite3_prepare_v2(db, "SELECT label FROM speakers WHERE session_id=?1 ORDER BY channel,id", -1, &statement, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(statement, 1, (sqlite3_int64)sessionID);
+            while (sqlite3_step(statement) == SQLITE_ROW) {
+                NSString* label = column(statement, 0);
+                if (label.length) [labels addObject:label];
+            }
+            sqlite3_finalize(statement);
+        }
+        detail.speakerLabels = labels;
+        NSMutableDictionary<NSString*, NSString*>* artifacts = [NSMutableDictionary dictionary];
+        NSString* recapPath = nil;
+        NSString* transcriptPath = nil;
+        if (sqlite3_prepare_v2(db, "SELECT kind,path FROM artifacts WHERE session_id=?1 ORDER BY id", -1, &statement, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(statement, 1, (sqlite3_int64)sessionID);
+            while (sqlite3_step(statement) == SQLITE_ROW) {
+                NSString* kind = column(statement, 0);
+                NSString* path = column(statement, 1);
+                if (!kind.length || !path.length) continue;
+                artifacts[kind] = path;
+                /* The latest attempt may have left no file; read the newest
+                 * one that is actually there, like the details column. */
+                if ([kind isEqual:@"recap_md"] && [NSFileManager.defaultManager fileExistsAtPath:path]) recapPath = path;
+                if ([kind isEqual:@"transcript_md"] && [NSFileManager.defaultManager fileExistsAtPath:path]) transcriptPath = path;
+            }
+            sqlite3_finalize(statement);
+        }
+        detail.artifacts = artifacts;
+        sqlite3_close(db);
+        detail.recapMarkdown = AscoltoReadPreview(recapPath, 12000);
+        detail.transcriptMarkdown = AscoltoReadPreview(transcriptPath, 12000);
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{ completion(detail); });
+}
+
+void AscoltoLoadCallDetail(NSString* configPath, int64_t sessionID, void (^completion)(AscoltoCallDetail* detail)) {
+    if (!completion) return;
+    if (!configPath.length || sessionID <= 0) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion([AscoltoCallDetail new]); });
+        return;
+    }
+    NSString* config = [configPath copy];
+    dispatch_async(history_queue(), ^{ load_detail(config, sessionID, completion); });
 }
 
 NSString* AscoltoReadPreview(NSString* path, NSUInteger maxCharacters) {

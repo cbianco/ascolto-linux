@@ -25,5 +25,20 @@
 
 /* Runs the query on a private serial queue and calls back on the main queue. */
 void AscoltoLoadRecentCalls(NSString* configPath, NSInteger limit, void (^completion)(NSArray<AscoltoCallRecord*>* calls));
+/* Facts that belong to one call and are read only when its detail opens. */
+@interface AscoltoCallDetail : NSObject
+@property (nonatomic, copy) NSArray<NSString*>* speakerLabels;
+/* Language of the committed turns, empty when nothing was transcribed. */
+@property (nonatomic, copy) NSString* language;
+@property (nonatomic, copy) NSString* transcriptionModelID;
+/* Every recorded artifact kind and path; callers show only existing files. */
+@property (nonatomic, copy) NSDictionary<NSString*, NSString*>* artifacts;
+@property (nonatomic, assign) NSInteger turnCount;
+/* Bounded previews read off the UI thread with the rest of the detail. */
+@property (nonatomic, copy) NSString* recapMarkdown;
+@property (nonatomic, copy) NSString* transcriptMarkdown;
+@end
+
+void AscoltoLoadCallDetail(NSString* configPath, int64_t sessionID, void (^completion)(AscoltoCallDetail* detail));
 /* Bounded preview for the call detail tabs. */
 NSString* AscoltoReadPreview(NSString* path, NSUInteger maxCharacters);

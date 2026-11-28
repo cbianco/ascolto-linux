@@ -63,7 +63,10 @@ Preview hooks: `ASCOLTO_UI_LANGUAGE=it|en` pins the copy,
 `make test-history` also writes PNG previews of the real live panel at 420×560
 to `build/panel-previews/` (active, scrolled back, waiting, missing language,
 stop confirmation, search in light/dark and the dark panel, Italian copy) for
-comparison with the design board.
+comparison with the design board. It writes the Call shell and the call detail's Riassunto, Attività
+and summary-regeneration states at 1080×720 to `build/history-previews/` (light,
+Italian fixtures, regeneration exercised against the real worker with no
+provider connected).
 See [LOCAL_STT.md](LOCAL_STT.md) for opt-in native runtime and production-pipeline
 verification with preinstalled weights and synthetic speech.
 

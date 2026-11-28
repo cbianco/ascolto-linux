@@ -200,6 +200,41 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"Recap": @"Riassunto",
             @"Participants": @"Partecipanti",
             @"Unknown call": @"Call senza titolo",
+            /* Call detail */
+            @"Transcript": @"Trascrizione",
+            @"Activity": @"Attività",
+            @"Summary": @"Sintesi",
+            @"Decisions": @"Decisioni",
+            @"Actions": @"Azioni",
+            @"Open questions": @"Punti aperti",
+            @"Risks and concerns": @"Rischi",
+            @"Numbers, dates and names to verify": @"Numeri, date e nomi da verificare",
+            @"Details": @"Dettagli",
+            @"Transcription model": @"Modello di trascrizione",
+            @"Files": @"File",
+            @"You": @"Tu",
+            @"Speaker %@": @"Parlante %@",
+            @"Show in Finder": @"Mostra nel Finder",
+            @"Regenerate summary": @"Rigenera riassunto",
+            @"Generating the summary…": @"Generazione del riassunto in corso…",
+            @"The summary was updated.": @"Riassunto aggiornato.",
+            @"No summary for this call yet.": @"Nessun riassunto per questa call.",
+            @"Select an AI provider and model in Settings to generate summaries.": @"Scegli un provider AI e un modello nelle impostazioni per generare i riassunti.",
+            @"AI summaries are unavailable in this build.": @"I riassunti AI non sono disponibili in questa build.",
+            @"What happened to this call": @"Cosa è successo a questa call",
+            @"Copy diagnostics": @"Copia diagnostica",
+            @"Diagnostics copied. No audio or call text.": @"Diagnostica copiata. Nessun audio né testo della call.",
+            @"Diagnostics contain no audio or call text.": @"La diagnostica non contiene audio né testo della call.",
+            @"Recording completed": @"Completata",
+            @"Recording failed": @"Non riuscita",
+            @"Transcription completed": @"Completata",
+            @"Live translation completed": @"Completata",
+            @"Summary completed": @"Completato",
+            @"No saved files": @"Nessun file salvato",
+            @"No transcript for this call yet.": @"Nessuna trascrizione per questa call.",
+            @"Not generated": @"Non generato",
+            @"Unavailable": @"Non disponibile",
+            @"during the call": @"durante la call",
             /* Onboarding */
             @"Welcome": @"Benvenuto",
             @"Ascolto listens to your calls.\nIt does not send them anywhere.": @"Ascolto ascolta le tue call.\nNon le manda a nessuno.",
@@ -383,4 +418,18 @@ NSString* AscoltoText(NSString* english) {
         if (translated) return translated;
     }
     return english;
+}
+
+NSString* AscoltoLanguageName(NSString* code) {
+    NSString* value = [code stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
+    if (value.length > 2) value = [value substringToIndex:2];
+    if ([value isEqual:@"en"]) return AscoltoText(@"English");
+    if ([value isEqual:@"it"]) return AscoltoText(@"Italian");
+    if ([value isEqual:@"de"]) return AscoltoText(@"German");
+    if ([value isEqual:@"fr"]) return AscoltoText(@"French");
+    if ([value isEqual:@"es"]) return AscoltoText(@"Spanish");
+    if ([value isEqual:@"nl"]) return AscoltoText(@"Dutch");
+    if ([value isEqual:@"pl"]) return AscoltoText(@"Polish");
+    if (!value.length || [value isEqual:@"au"] || [value isEqual:@"auto"]) return AscoltoText(@"Auto");
+    return value.uppercaseString;
 }

@@ -189,6 +189,20 @@ static NSColor* tone(NSInteger light, NSInteger dark) {
     }
 }
 
++ (NSColor*)speakerFill:(NSInteger)index {
+    static const NSInteger light[] = {0xE7F3EA, 0xE8EAF6, 0xFFF1D6, 0xFBE4EF};
+    static const NSInteger dark[] = {0x1B3327, 0x23253C, 0x3A2E14, 0x3A1F2A};
+    NSInteger slot = ((index % 4) + 4) % 4;
+    return tone(light[slot], dark[slot]);
+}
+
++ (NSColor*)speakerInk:(NSInteger)index {
+    static const NSInteger light[] = {0x2E7D4F, 0x4A55A2, 0x8A5200, 0xB35C86};
+    static const NSInteger dark[] = {0x7FD3A2, 0x9AA4E0, 0xE9AE58, 0xE39BBB};
+    NSInteger slot = ((index % 4) + 4) % 4;
+    return tone(light[slot], dark[slot]);
+}
+
 + (NSFont*)displayFont { return [NSFont systemFontOfSize:32 weight:NSFontWeightSemibold]; }
 + (NSFont*)titleFont { return [NSFont systemFontOfSize:22 weight:NSFontWeightSemibold]; }
 + (NSFont*)bodyFont { return [NSFont systemFontOfSize:14 weight:NSFontWeightRegular]; }

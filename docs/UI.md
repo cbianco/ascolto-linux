@@ -183,6 +183,22 @@ AppKit `make test-history` and GTK `make test-tray` regressions verify actual me
 actions after restart. GTK preview tests assert the official ChatGPT SVG exists
 and decodes successfully, and select built-in Adwaita light/dark variants.
 
+## Call detail (macOS v2)
+
+Opening a call replaces the list with its header, the **Riassunto**,
+**Trascrizione** and **Attività** tabs and the **Dettagli** column. The header
+carries the title, date, start time, duration, participant count and the
+language of the committed turns; the folder action shows the call in Finder.
+Dettagli lists participants, the transcription model and only the files that
+exist on disk, so a deleted artifact never appears. The summary tab renders the
+saved recap Markdown with Italian section names and keeps its timing citations
+in the file; **Rigenera riassunto** runs the AI worker for that session in the
+background, shows progress and cannot run twice at once. Activity summarises
+recording, transcription, live translation and summary, and copies an
+allowlisted diagnostic report that contains no audio, transcript or title text.
+`src/macos/history.m` loads these facts and the bounded file previews off the UI
+thread when the detail opens.
+
 ## Activity and diagnostics
 
 The **Activity & diagnostics** section opens inside the shared app window from

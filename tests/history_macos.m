@@ -405,6 +405,267 @@ static void append_live_turn(ascolto_live_app_t *app, int index) {
   pthread_mutex_unlock(&app->live_lock);
 }
 
+/* A committed turn in an explicit language: the call detail header names the
+ * language of the call, not the current transcription default. */
+static void insert_utterance_lang(sqlite3 *db, int64_t session, int64_t speaker,
+                                  int64_t start_ms, int64_t end_ms, const char *text,
+                                  const char *language) {
+  sqlite3_stmt *statement = NULL;
+  assert(sqlite3_prepare_v2(db,
+      "INSERT INTO utterances(session_id,speaker_id,channel,start_ms,end_ms,"
+      "text,language) VALUES(?1,?2,'SYS',?3,?4,?5,?6)",
+      -1, &statement, NULL) == SQLITE_OK);
+  sqlite3_bind_int64(statement, 1, session);
+  sqlite3_bind_int64(statement, 2, speaker);
+  sqlite3_bind_int64(statement, 3, start_ms);
+  sqlite3_bind_int64(statement, 4, end_ms);
+  sqlite3_bind_text(statement, 5, text, -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(statement, 6, language, -1, SQLITE_TRANSIENT);
+  assert(sqlite3_step(statement) == SQLITE_DONE);
+  sqlite3_finalize(statement);
+}
+
+/* The design's call detail sample: an English call today with four
+ * participants, a saved recording, transcript, summary and live translation. */
+static int64_t seed_detail_call(const char *directory, int64_t *files_session) {
+  NSString *root = @(directory);
+  NSString *folder = [root stringByAppendingPathComponent:@"detail-call"];
+  NSString *audio = [folder stringByAppendingPathComponent:@"Audio/recording.m4a"];
+  NSString *transcript = [folder stringByAppendingPathComponent:@"transcript.md"];
+  NSString *recap = [folder stringByAppendingPathComponent:@"recap.md"];
+  NSString *translation = [folder stringByAppendingPathComponent:@"Live-translation/live-translation.jsonl"];
+  NSFileManager *files = NSFileManager.defaultManager;
+  assert([files createDirectoryAtPath:[folder stringByAppendingPathComponent:@"Audio"]
+          withIntermediateDirectories:YES attributes:nil error:NULL]);
+  assert([files createDirectoryAtPath:[folder stringByAppendingPathComponent:@"Live-translation"]
+          withIntermediateDirectories:YES attributes:nil error:NULL]);
+  write_text(audio.fileSystemRepresentation, "stereo m4a fixture");
+  write_text(transcript.fileSystemRepresentation,
+      "# Trascrizione\n\n[00:12] Luca: We should ship the beta next week.\n"
+      "[00:41] Mario: I need to test the rollback first.\n");
+  write_text(recap.fileSystemRepresentation,
+      "# Meeting recap\n\nStatus: final. Verify notes against the local transcript.\n\n"
+      "## Summary\n\nLa migrazione e' quasi completa. Il team ha deciso "
+      "di testare il rollback prima del rilascio della beta. [00:12\xE2\x80\x93"
+      "00:40 SPEAKER_1; local]\n\n## Decisions\n\n"
+      "- Rilasciare la beta la prossima settimana. [00:12\xE2\x80\x93"
+      "00:40 SPEAKER_1; local]\n- Testare il rollback prima del deploy.\n\n"
+      "## Actions\n\n- Preparare il piano di rollback \xE2\x80\x94 Owner: Mario; due: 12 "
+      "[00:41\xE2\x80\x93" "01:02 SPEAKER_1; local]\n"
+      "- Inviare la demo al cliente \xE2\x80\x94 Owner: Sara; due: 16\n\n"
+      "## Open questions\n\n- Serve piu' tempo per i test di carico?\n");
+  write_text(translation.fileSystemRepresentation, "{\"event\":\"translation\"}\n");
+
+  NSString *other = [root stringByAppendingPathComponent:@"files-call"];
+  NSString *note = [other stringByAppendingPathComponent:@"note-cantiere.md"];
+  assert([files createDirectoryAtPath:other withIntermediateDirectories:YES attributes:nil error:NULL]);
+  write_text(note.fileSystemRepresentation, "# Cantiere\n\nSopralluogo confermato.\n");
+
+  sqlite3 *db = open_database(directory);
+  int64_t session = insert_session(db, "Design review", local_day_ms(0, 14, 30),
+                                   local_day_ms(0, 14, 54), "{\"local_model\":\"whistle\"}");
+  insert_speaker(db, session, "ME");
+  int64_t luca = insert_speaker(db, session, "SPEAKER_1");
+  insert_speaker(db, session, "SPEAKER_2");
+  insert_speaker(db, session, "SPEAKER_3");
+  insert_utterance_lang(db, session, luca, 12000, 16000,
+                        "We should ship the beta next week.", "en");
+  insert_artifact(db, session, "audio_m4a", audio.fileSystemRepresentation, "ready");
+  insert_artifact(db, session, "transcript_md", transcript.fileSystemRepresentation, "ready");
+  insert_artifact(db, session, "recap_md", recap.fileSystemRepresentation, "ready");
+
+  /* One recorded artifact points at a deleted file: the details column must
+   * list only files that exist. */
+  int64_t stale = insert_session(db, "Cantiere sito", local_day_ms(0, 12, 10),
+                                 local_day_ms(0, 12, 28), NULL);
+  insert_speaker(db, stale, "ME");
+  insert_speaker(db, stale, "SPEAKER_1");
+  insert_artifact(db, stale, "transcript_md", note.fileSystemRepresentation, "ready");
+  NSString *missing = [other stringByAppendingPathComponent:@"recap-cantiere.md"];
+  insert_artifact(db, stale, "recap_md", missing.fileSystemRepresentation, "ready");
+  sqlite3_close(db);
+  *files_session = stale;
+  return session;
+}
+
+static NSView *detail_card_for(AscoltoCallsViewController *calls, int64_t session) {
+  NSString *identifier = [NSString stringWithFormat:@"call:%lld", (long long)session];
+  for (NSView *card in call_cards(calls))
+    if ([card.identifier isEqual:identifier]) return card;
+  return nil;
+}
+
+static void open_detail_card(AscoltoCallsViewController *calls, int64_t session) {
+  NSView *card = detail_card_for(calls, session);
+  assert(card);
+  NSClickGestureRecognizer *click = (NSClickGestureRecognizer *)card.gestureRecognizers.firstObject;
+  assert(click && click.target && click.action);
+  [NSApp sendAction:click.action to:click.target from:card];
+}
+
+static void click_tab(NSView *detail, NSString *identifier) {
+  NSButton *button = (NSButton *)view_with_identifier(detail, identifier);
+  assert(button);
+  [button performClick:nil];
+}
+
+static void write_detail_preview(AscoltoSettingsWindow *mainWindow, NSWindow *window,
+                                 NSString *name, NSString *previews) {
+  [mainWindow layoutSharedWindow];
+  [window.contentView layoutSubtreeIfNeeded];
+  [[(NSViewController *)[mainWindow valueForKey:@"calls"] view] layoutSubtreeIfNeeded];
+  [window displayIfNeeded];
+  NSData *png = shared_window_png(mainWindow);
+  assert(png.length > 0);
+  NSBitmapImageRep *bitmap = [NSBitmapImageRep imageRepWithData:png];
+  assert(bitmap.pixelsWide == 1080 && bitmap.pixelsHigh == 720);
+  NSColor *background = [[bitmap colorAtX:700 y:710] colorUsingColorSpace:NSColorSpace.deviceRGBColorSpace];
+  assert(background.redComponent > 0.9 && background.greenComponent > 0.9 &&
+         background.blueComponent > 0.85);
+  assert([png writeToFile:[previews stringByAppendingPathComponent:name] atomically:YES]);
+}
+
+/* Ticket 04: header, Summary, Activity and the Dettagli column on the real
+ * window. Regeneration uses the real worker; no provider is connected, so it
+ * stops before any network request. */
+static void verify_call_detail(AscoltoSettingsWindow *mainWindow,
+                               AscoltoCallsViewController *calls, NSString *previews,
+                               int64_t session, int64_t files_session) {
+  NSWindow *window = mainWindow.window;
+  window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+  [window.appearance performAsCurrentDrawingAppearance:^{
+    [window setContentSize:NSMakeSize(1080, 720)];
+    [mainWindow layoutSharedWindow];
+    [window.contentView layoutSubtreeIfNeeded];
+
+    open_detail_card(calls, session);
+    pump_run_loop(0.6);
+    NSView *detail = [calls valueForKey:@"detailContainer"];
+    assert(!detail.hidden && [calls valueForKey:@"listPage"] != nil);
+    assert([(NSView *)[calls valueForKey:@"listPage"] isHidden]);
+
+    /* Header: date, time, duration, participants and language. */
+    assert(view_has_text(detail, @"Design review"));
+    assert(view_has_text(detail, @"Oggi"));
+    assert(view_has_text(detail, @"14:30"));
+    assert(view_has_text(detail, @"24 min"));
+    assert(view_has_text(detail, @"4 partecipanti"));
+    assert(view_has_text(detail, @"inglese"));
+    NSTextField *meta = (NSTextField *)view_with_identifier(detail, @"detailMeta");
+    assert(meta && [meta.stringValue containsString:@"Oggi"] &&
+           [meta.stringValue containsString:@"14:30"] &&
+           [meta.stringValue containsString:@"24 min"] &&
+           [meta.stringValue containsString:@"4 partecipanti"] &&
+           [meta.stringValue containsString:@"inglese"]);
+    NSButton *reveal = (NSButton *)view_with_identifier(detail, @"detailShowInFinder");
+    assert(reveal && reveal.toolTip.length && reveal.accessibilityLabel.length);
+
+    /* Dettagli: participants, model and only the files that exist. */
+    assert(view_has_text(detail, @"Dettagli"));
+    assert(view_has_text(detail, @"Partecipanti"));
+    assert(view_has_text(detail, @"Tu"));
+    assert(view_has_text(detail, @"Parlante 1"));
+    assert(view_has_text(detail, @"Modello di trascrizione"));
+    assert(view_has_text(detail, @"Whistle · sul Mac"));
+    assert(view_has_text(detail, @"File"));
+    assert(view_has_text(detail, @"recording.m4a"));
+    assert(view_has_text(detail, @"transcript.md"));
+    assert(view_has_text(detail, @"recap.md"));
+    assert(view_has_text(detail, @"live-translation.jsonl"));
+
+    /* Summary is the landing tab and holds its own regeneration action. */
+    NSButton *regenerate = (NSButton *)view_with_identifier(detail, @"regenerateSummary");
+    assert(regenerate && regenerate.enabled);
+    assert(view_has_text(detail, @"Sintesi"));
+    assert(view_has_text(detail, @"La migrazione e' quasi completa"));
+    assert(view_has_text(detail, @"Decisioni"));
+    assert(view_has_text(detail, @"Azioni"));
+    assert(view_has_text(detail, @"Preparare il piano di rollback"));
+    assert(view_has_text(detail, @"Mario"));
+    assert(view_has_text(detail, @"Punti aperti"));
+    /* Timing citations stay in the artifact, never in the reading view. */
+    assert(!view_has_text(detail, @"[00:"));
+    assert(!view_has_text(detail, @"SPEAKER_1; local"));
+    write_detail_preview(mainWindow, window, @"call-detail-summary.png", previews);
+
+    /* Transcript tab keeps the reading view (ticket 05 restyles the turns). */
+    click_tab(detail, @"detailTabTranscript");
+    assert(view_has_text(detail, @"We should ship the beta next week."));
+
+    /* Activity: what happened, with a diagnostics copy that has no audio and
+     * no call text. */
+    click_tab(detail, @"detailTabActivity");
+    assert(view_has_text(detail, @"Cosa è successo a questa call"));
+    assert(view_has_text(detail, @"Registrazione"));
+    assert(view_has_text(detail, @"Trascrizione"));
+    assert(view_has_text(detail, @"Traduzione live"));
+    assert(view_has_text(detail, @"Riassunto"));
+    assert(view_has_text(detail, @"Completata"));
+    assert(view_has_text(detail, @"Completato"));
+    assert(view_has_text(detail, @"La diagnostica non contiene audio né testo della call."));
+    NSButton *copy = (NSButton *)view_with_identifier(detail, @"copyDiagnostics");
+    assert(copy && copy.enabled);
+    write_detail_preview(mainWindow, window, @"call-detail-activity.png", previews);
+    [copy performClick:nil];
+    NSString *copied = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+    assert([copied containsString:@"Ascolto call diagnostics"]);
+    assert([copied containsString:@"Session: "]);
+    assert([copied containsString:@"Language: en"]);
+    assert([copied containsString:@"Turns: 1"]);
+    assert(![copied containsString:@"Design review"]);
+    assert(![copied containsString:@"We should ship the beta"]);
+    assert(![copied containsString:@".m4a"]);
+    assert(view_has_text(detail, @"Diagnostica copiata"));
+
+    /* Details list only files that exist: the stale recap artifact is hidden
+     * while the saved note stays visible. */
+    NSButton *back = (NSButton *)view_with_identifier(detail, @"detailBack");
+    assert(back);
+    [back performClick:nil];
+    open_detail_card(calls, files_session);
+    pump_run_loop(0.6);
+    assert(view_has_text(detail, @"Cantiere sito"));
+    assert(view_has_text(detail, @"note-cantiere.md"));
+    assert(!view_has_text(detail, @"recap-cantiere.md"));
+    assert(!view_has_text(detail, @"recording.m4a"));
+
+    /* Regenerate: progress while the worker runs, not repeatable meanwhile. */
+    back = (NSButton *)view_with_identifier(detail, @"detailBack");
+    assert(back);
+    [back performClick:nil];
+    open_detail_card(calls, session);
+    pump_run_loop(0.6);
+    click_tab(detail, @"detailTabSummary");
+    regenerate = (NSButton *)view_with_identifier(detail, @"regenerateSummary");
+    assert(regenerate && regenerate.enabled);
+    [regenerate performClick:nil];
+    assert([[calls valueForKey:@"summaryRunning"] boolValue]);
+    NSTask *pending = [calls valueForKey:@"summaryTask"];
+    assert(pending);
+    regenerate = (NSButton *)view_with_identifier(detail, @"regenerateSummary");
+    assert(regenerate && !regenerate.enabled);
+    assert(view_with_identifier(detail, @"recapProgress"));
+    assert(view_has_text(detail, @"Generazione del riassunto in corso"));
+    write_detail_preview(mainWindow, window, @"call-detail-regenerating.png", previews);
+    [regenerate performClick:nil];
+    assert([calls valueForKey:@"summaryTask"] == pending);
+    assert([[calls valueForKey:@"summaryRunning"] boolValue]);
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:20];
+    while ([[calls valueForKey:@"summaryRunning"] boolValue] && deadline.timeIntervalSinceNow > 0)
+      pump_run_loop(0.05);
+    assert(![[calls valueForKey:@"summaryRunning"] boolValue]);
+    assert([[calls valueForKey:@"summaryMessage"] length] > 0);
+    regenerate = (NSButton *)view_with_identifier(detail, @"regenerateSummary");
+    assert(regenerate && regenerate.enabled);
+    assert(!view_with_identifier(detail, @"recapProgress"));
+
+    /* Back returns to the grouped list. */
+    back = (NSButton *)view_with_identifier(detail, @"detailBack");
+    [back performClick:nil];
+    assert(detail.hidden && ![(NSView *)[calls valueForKey:@"listPage"] isHidden]);
+  }];
+}
+
 /* The panel is part of the agreed seam: the real app driven through its
  * floating window. Assertions cover what a user sees and the actions that
  * change the session or the settings window. */
@@ -1055,6 +1316,30 @@ int main(int argc, const char **argv) {
           assert([png writeToFile:path atomically:YES]);
         }];
       }
+      /* Ticket 04: the call detail opened from the real list on the second
+       * launch, with its own today fixture so header, files and language are
+       * deterministic. Its transcript is newer than the imported archive
+       * shortcut, so it is seeded only after that assertion ran. */
+      if (launch) {
+        NSString *previewDirectory = @"build/history-previews";
+        [[NSFileManager defaultManager] createDirectoryAtPath:previewDirectory
+                                  withIntermediateDirectories:YES attributes:nil error:NULL];
+        /* Permission substitute: this screen is the configured state. */
+        pthread_mutex_lock(&app.snapshot_lock);
+        app.snapshot.microphone_permission = ASCOLTO_PERMISSION_GRANTED;
+        app.snapshot.audio_capture_permission = ASCOLTO_PERMISSION_GRANTED;
+        pthread_mutex_unlock(&app.snapshot_lock);
+        [mainWindow refreshNativeValues];
+        int64_t files_session = 0;
+        int64_t detail_session = seed_detail_call(directory, &files_session);
+        [calls reload];
+        pump_run_loop(0.8);
+        original.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        [original setContentSize:NSMakeSize(1080, 720)];
+        [original.appearance performAsCurrentDrawingAppearance:^{
+          verify_call_detail(mainWindow, calls, previewDirectory, detail_session, files_session);
+        }];
+      }
       AscoltoSetUILanguagePreference(@"system");
       [mainWindow stopActivityRefresh];
       [mainWindow cancelWorker];
@@ -1080,6 +1365,9 @@ int main(int argc, const char **argv) {
          "Call list groups one card per call, search covers title/date/transcript "
          "and Italian copy says riassunto; "
          "build/history-previews/call-list.png written in light Italian appearance");
+    puts("Call detail: header date/time/duration/participants/language, "
+         "Riassunto, Attività diagnostics copy without audio or call text, "
+         "only saved files listed and guarded summary regeneration PASS");
     puts("Live panel: Altri, large translation, follow/return, missing "
          "language settings link and passive focus PASS");
     puts("Live panel search: magnifier focus hand-off, count/arrows over "

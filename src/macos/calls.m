@@ -3,6 +3,7 @@
 #import "strings.h"
 #import "history.h"
 #include "ascolto.h"
+#include "ascolto/ai_settings.h"
 
 /* Top-left origin so the list starts at the top of the scroll area. */
 @interface AscoltoCallsDocument : NSView
@@ -112,6 +113,101 @@ static NSString* ascolto_status_text(AscoltoCallRecord* record) {
 }
 @end
 
+/* Icon-only header action: quiet tile, tooltip and accessibility label. */
+@interface AscoltoIconButton : NSButton
++ (instancetype)symbol:(NSString*)symbol accessibilityLabel:(NSString*)label target:(id)target action:(SEL)action;
+@end
+
+@implementation AscoltoIconButton
++ (instancetype)symbol:(NSString*)symbol accessibilityLabel:(NSString*)label target:(id)target action:(SEL)action {
+    AscoltoIconButton* button = [AscoltoIconButton buttonWithTitle:@"" target:target action:action];
+    button.bordered = NO;
+    button.wantsLayer = YES;
+    button.layer.cornerRadius = 10;
+    button.focusRingType = NSFocusRingTypeNone;
+    button.image = [AscoltoTheme symbolNamed:symbol pointSize:14 weight:NSFontWeightMedium];
+    button.imageScaling = NSImageScaleProportionallyDown;
+    button.contentTintColor = AscoltoTheme.ink;
+    button.toolTip = label;
+    button.accessibilityLabel = label;
+    [button.widthAnchor constraintEqualToConstant:36].active = YES;
+    [button.heightAnchor constraintEqualToConstant:36].active = YES;
+    [button updateFill];
+    return button;
+}
+- (void)updateFill {
+    [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        self.layer.backgroundColor = AscoltoTheme.field.CGColor;
+    }];
+}
+- (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; [self updateFill]; }
+- (void)viewDidMoveToWindow { [super viewDidMoveToWindow]; [self updateFill]; }
+@end
+
+static NSString* ascolto_trimmed(NSString* text) {
+    return [(text ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+
+static BOOL ascolto_file_exists(NSString* path) {
+    return path.length > 0 && [NSFileManager.defaultManager fileExistsAtPath:path];
+}
+
+/* Day heading shared by the header meta and the activity rows. */
+static NSString* ascolto_day_text(NSDate* date, NSDateFormatter* medium) {
+    if (!date) return @"—";
+    NSCalendar* calendar = NSCalendar.currentCalendar;
+    if ([calendar isDateInToday:date]) return ASTR(@"Today");
+    if ([calendar isDateInYesterday:date]) return ASTR(@"Yesterday");
+    return [medium stringFromDate:date];
+}
+
+/* Stable archive labels ("ME", "SPEAKER_2") become readable participant names. */
+static NSString* ascolto_speaker_name(NSString* label) {
+    if (!label.length) return @"—";
+    if ([label isEqual:@"ME"]) return ASTR(@"You");
+    NSMutableString* digits = [NSMutableString string];
+    for (NSUInteger index = 0; index < label.length; index++) {
+        unichar character = [label characterAtIndex:index];
+        if (character >= '0' && character <= '9') [digits appendFormat:@"%C", character];
+    }
+    if (digits.length) return [NSString stringWithFormat:ASTR(@"Speaker %@"), digits];
+    return label;
+}
+
+static NSString* ascolto_initial(NSString* name) {
+    return name.length ? [[name substringToIndex:1] uppercaseString] : @"?";
+}
+
+/* Readings show the words; timing citations stay in the saved recap. */
+static NSString* ascolto_without_citations(NSString* text) {
+    NSRegularExpression* expression = [NSRegularExpression regularExpressionWithPattern:@"\\[[0-9][^\\]]*\\]" options:0 error:NULL];
+    NSString* stripped = expression ? [expression stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0, text.length) withTemplate:@""] : text;
+    return ascolto_trimmed(stripped);
+}
+
+/* Section identity stays English so the parser never depends on the copy. */
+static NSString* ascolto_summary_section(NSString* heading) {
+    NSString* key = heading.lowercaseString;
+    if ([key hasPrefix:@"tl;dr"] || [key hasPrefix:@"summary"] || [key hasPrefix:@"sintesi"]) return @"summary";
+    if ([key hasPrefix:@"decision"]) return @"decisions";
+    if ([key hasPrefix:@"action"] || [key hasPrefix:@"azion"]) return @"actions";
+    if ([key hasPrefix:@"open question"] || [key hasPrefix:@"punti aperti"]) return @"questions";
+    if ([key hasPrefix:@"risk"] || [key hasPrefix:@"rischi"]) return @"risks";
+    if ([key hasPrefix:@"number"] || [key hasPrefix:@"numer"]) return @"numbers";
+    return @"other";
+}
+
+static NSString* ascolto_summary_heading(NSString* heading) {
+    NSString* section = ascolto_summary_section(heading);
+    if ([section isEqual:@"summary"]) return ASTR(@"Summary");
+    if ([section isEqual:@"decisions"]) return ASTR(@"Decisions");
+    if ([section isEqual:@"actions"]) return ASTR(@"Actions");
+    if ([section isEqual:@"questions"]) return ASTR(@"Open questions");
+    if ([section isEqual:@"risks"]) return ASTR(@"Risks and concerns");
+    if ([section isEqual:@"numbers"]) return ASTR(@"Numbers, dates and names to verify");
+    return heading;
+}
+
 @interface AscoltoCallsViewController () <NSTextFieldDelegate>
 @property (nonatomic, strong) NSView* listPage;
 @property (nonatomic, strong) NSStackView* listStack;
@@ -133,7 +229,12 @@ static NSString* ascolto_status_text(AscoltoCallRecord* record) {
 @property (nonatomic, strong) NSDateFormatter* groupKeyFormatter;
 @property (nonatomic, assign) BOOL loading;
 @property (nonatomic, assign) NSInteger detailTab;
-@property (nonatomic, strong) NSNumber* detailCallID;
+@property (nonatomic, strong) AscoltoCallDetail* detail;
+@property (nonatomic, strong) NSArray<NSString*>* detailTabTitles;
+@property (nonatomic, strong) NSString* summaryMessage;
+@property (nonatomic, strong) NSString* activityMessage;
+@property (nonatomic, strong) NSTask* summaryTask;
+@property (nonatomic, assign) BOOL summaryRunning;
 @end
 
 @implementation AscoltoCallsViewController
@@ -175,6 +276,10 @@ static NSString* ascolto_status_text(AscoltoCallRecord* record) {
     self.loading = NO;
     [self.setupTimer invalidate];
     self.setupTimer = nil;
+    NSTask* task = self.summaryTask;
+    self.summaryTask = nil;
+    self.summaryRunning = NO;
+    if (task.running) [task terminate];
 }
 
 - (NSInteger)missingRequiredPermissions {
@@ -342,10 +447,10 @@ static NSString* ascolto_status_text(AscoltoCallRecord* record) {
     self.detailContainer.hidden = YES;
     [self.view addSubview:self.detailContainer];
     [NSLayoutConstraint activateConstraints:@[
-        [self.detailContainer.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:28],
+        [self.detailContainer.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:32],
         [self.detailContainer.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-28],
-        [self.detailContainer.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:24],
-        [self.detailContainer.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor constant:-20],
+        [self.detailContainer.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:22],
+        [self.detailContainer.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor constant:-22],
     ]];
     [self refreshSetup];
 }
@@ -398,6 +503,15 @@ static NSString* ascolto_status_text(AscoltoCallRecord* record) {
     for (AscoltoCallRecord* call in calls) [haystacks addObject:[self haystackForRecord:call]];
     self.haystacks = haystacks;
     [self renderList];
+    /* A reload after regeneration keeps the open detail on its fresh record. */
+    if (!self.selected) return;
+    for (AscoltoCallRecord* call in calls) {
+        if (call.sessionID != self.selected.sessionID) continue;
+        self.selected = call;
+        [self renderDetail];
+        [self loadDetailFor:call];
+        return;
+    }
 }
 
 - (NSArray<AscoltoCallRecord*>*)filtered {
@@ -493,9 +607,7 @@ static NSString* ascolto_status_text(AscoltoCallRecord* record) {
         card.selection = ^(AscoltoCallRecord* record) {
             AscoltoCallsViewController* strongSelf = weakSelf;
             if (!strongSelf) return;
-            strongSelf.selected = record;
-            [strongSelf renderList];
-            [strongSelf renderDetail];
+            [strongSelf selectCall:record];
         };
         [self.listStack addArrangedSubview:card];
         [card.widthAnchor constraintEqualToAnchor:self.listStack.widthAnchor].active = YES;
@@ -518,25 +630,696 @@ static NSString* ascolto_status_text(AscoltoCallRecord* record) {
     if (self.openSettings) self.openSettings();
 }
 
-- (NSString*)detailTextFor:(AscoltoCallRecord*)call tab:(NSInteger)tab {
-    if (tab == 0) return AscoltoReadPreview(call.recapPath, 12000) ?: @"";
-    if (tab == 1) return AscoltoReadPreview(call.transcriptPath, 12000) ?: @"";
-    if (tab == 2) {
-        NSString* markdown = call.translationPath.stringByDeletingPathExtension;
-        markdown = [markdown stringByAppendingPathExtension:@"md"];
-        return AscoltoReadPreview(markdown, 12000) ?: AscoltoReadPreview(call.translationPath, 12000) ?: @"";
+- (NSView*)cardWithScroll:(void (^)(NSStackView* stack))build {
+    NSView* card = [AscoltoTheme cardView];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    NSScrollView* scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+    scroll.hasVerticalScroller = YES;
+    scroll.autohidesScrollers = YES;
+    scroll.drawsBackground = NO;
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    AscoltoCallsDocument* document = [[AscoltoCallsDocument alloc] initWithFrame:NSMakeRect(0, 0, 400, 400)];
+    document.translatesAutoresizingMaskIntoConstraints = NO;
+    scroll.documentView = document;
+    NSStackView* stack = [[NSStackView alloc] initWithFrame:NSZeroRect];
+    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    stack.alignment = NSLayoutAttributeLeading;
+    stack.spacing = 0;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [document addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.leadingAnchor constraintEqualToAnchor:document.leadingAnchor],
+        [stack.trailingAnchor constraintEqualToAnchor:document.trailingAnchor],
+        [stack.topAnchor constraintEqualToAnchor:document.topAnchor],
+        [stack.bottomAnchor constraintEqualToAnchor:document.bottomAnchor],
+        [document.widthAnchor constraintEqualToAnchor:scroll.contentView.widthAnchor],
+    ]];
+    [card addSubview:scroll];
+    [NSLayoutConstraint activateConstraints:@[
+        [scroll.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:24],
+        [scroll.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-24],
+        [scroll.topAnchor constraintEqualToAnchor:card.topAnchor constant:22],
+        [scroll.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-22],
+    ]];
+    if (build) build(stack);
+    return card;
+}
+
+- (NSTextField*)detailLabel:(NSString*)text toStack:(NSStackView*)stack font:(NSFont*)font color:(NSColor*)color {
+    NSTextField* label = [AscoltoTheme label:text font:font color:color];
+    label.maximumNumberOfLines = 0;
+    [stack addArrangedSubview:label];
+    [stack.widthAnchor constraintEqualToAnchor:label.widthAnchor].active = YES;
+    return label;
+}
+
+/* Recap Markdown is written by the AI worker; the tab only translates the
+ * section names and keeps the words, dropping timing citations from the
+ * reading flow (the artifact keeps them). */
+- (void)appendSummary:(NSString*)markdown toStack:(NSStackView*)stack after:(NSView*)previous {
+    NSString* section = @"";
+    BOOL hasContent = NO;
+    NSArray<NSString*>* lines = [(markdown ?: @"") componentsSeparatedByString:@"\n"];
+    for (NSString* raw in lines) {
+        NSString* line = ascolto_trimmed(raw);
+        if (!line.length || [line hasPrefix:@"Status:"]) continue;
+        if ([line hasPrefix:@"##"]) {
+            NSString* heading = ascolto_trimmed([line substringFromIndex:2]);
+            section = ascolto_summary_section(heading);
+            /* The card heading already says "Sintesi". */
+            if ([section isEqual:@"summary"] && !hasContent) continue;
+            NSTextField* label = [AscoltoTheme label:ascolto_summary_heading(heading) font:[AscoltoTheme semiboldFontOfSize:15] color:AscoltoTheme.ink];
+            if (previous) [stack setCustomSpacing:hasContent ? 18 : 12 afterView:previous];
+            [stack addArrangedSubview:label];
+            [stack.widthAnchor constraintEqualToAnchor:label.widthAnchor].active = YES;
+            previous = label;
+            hasContent = YES;
+            continue;
+        }
+        if ([line hasPrefix:@"# "]) continue;
+        BOOL bullet = [line hasPrefix:@"- "] || [line hasPrefix:@"* "];
+        NSString* text = ascolto_without_citations(bullet ? ascolto_trimmed([line substringFromIndex:2]) : line);
+        if (!text.length) continue;
+        if (bullet && [section isEqual:@"actions"]) {
+            previous = [self appendAction:text toStack:stack after:previous];
+        } else {
+            NSString* copy = bullet ? [@"•  " stringByAppendingString:text] : text;
+            if (previous) [stack setCustomSpacing:bullet ? 9 : 12 afterView:previous];
+            NSTextField* label = [self detailLabel:copy toStack:stack font:[AscoltoTheme bodyFont] color:AscoltoTheme.ink];
+            previous = label;
+        }
+        hasContent = YES;
     }
-    return @"";
+}
+
+- (NSView*)appendAction:(NSString*)text toStack:(NSStackView*)stack after:(NSView*)previous {
+    NSString* body = text;
+    NSString* owner = nil;
+    NSString* due = nil;
+    NSRange ownerRange = [body rangeOfString:@" — Owner: "];
+    if (ownerRange.location == NSNotFound) ownerRange = [body rangeOfString:@"— Owner: "];
+    if (ownerRange.location != NSNotFound) {
+        NSString* tail = ascolto_trimmed([body substringFromIndex:NSMaxRange(ownerRange)]);
+        body = ascolto_trimmed([body substringToIndex:ownerRange.location]);
+        NSRange dueRange = [tail rangeOfString:@"; due: "];
+        if (dueRange.location != NSNotFound) {
+            owner = ascolto_trimmed([tail substringToIndex:dueRange.location]);
+            due = ascolto_trimmed([tail substringFromIndex:NSMaxRange(dueRange)]);
+        } else {
+            owner = tail;
+        }
+    }
+    AscoltoFillView* row = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
+    row.fillColor = AscoltoTheme.subtle;
+    row.cornerRadius = 10;
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    NSTextField* what = [AscoltoTheme label:body font:[AscoltoTheme bodyFont] color:AscoltoTheme.ink];
+    what.maximumNumberOfLines = 0;
+    what.translatesAutoresizingMaskIntoConstraints = NO;
+    [row addSubview:what];
+    NSMutableArray<NSLayoutConstraint*>* constraints = [NSMutableArray arrayWithArray:@[
+        [what.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:14],
+        [what.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [what.topAnchor constraintGreaterThanOrEqualToAnchor:row.topAnchor constant:8],
+        [what.bottomAnchor constraintLessThanOrEqualToAnchor:row.bottomAnchor constant:-8],
+        [row.heightAnchor constraintGreaterThanOrEqualToConstant:40],
+    ]];
+    NSDictionary* captionAttributes = @{NSFontAttributeName: [AscoltoTheme captionFont]};
+    CGFloat reserved = 28;
+    if (owner.length) reserved += ceil([owner sizeWithAttributes:captionAttributes].width) + 14;
+    if (due.length) reserved += ceil([due sizeWithAttributes:captionAttributes].width) + 14;
+    [what.widthAnchor constraintEqualToAnchor:row.widthAnchor constant:-reserved].active = YES;
+    NSTextField* when = nil;
+    if (due.length) {
+        when = [AscoltoTheme label:due font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
+        when.translatesAutoresizingMaskIntoConstraints = NO;
+        when.alignment = NSTextAlignmentRight;
+        [row addSubview:when];
+        [constraints addObjectsFromArray:@[
+            [when.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-14],
+            [when.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        ]];
+    }
+    NSTextField* who = nil;
+    if (owner.length) {
+        who = [AscoltoTheme label:owner font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
+        who.translatesAutoresizingMaskIntoConstraints = NO;
+        who.alignment = NSTextAlignmentRight;
+        [row addSubview:who];
+        [constraints addObjectsFromArray:@[
+            [who.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+            when ? [who.trailingAnchor constraintEqualToAnchor:when.leadingAnchor constant:-14]
+                 : [who.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-14],
+        ]];
+    }
+    NSView* rightmost = when ?: who;
+    [constraints addObject:rightmost ? [what.trailingAnchor constraintLessThanOrEqualToAnchor:rightmost.leadingAnchor constant:-12]
+                                     : [what.trailingAnchor constraintLessThanOrEqualToAnchor:row.trailingAnchor constant:-14]];
+    [NSLayoutConstraint activateConstraints:constraints];
+    if (previous) [stack setCustomSpacing:10 afterView:previous];
+    [stack addArrangedSubview:row];
+    [stack.widthAnchor constraintEqualToAnchor:row.widthAnchor].active = YES;
+    return row;
+}
+
+- (NSView*)summaryTabFor:(AscoltoCallRecord*)call {
+    __weak AscoltoCallsViewController* weakSelf = self;
+    return [self cardWithScroll:^(NSStackView* stack) {
+        AscoltoCallsViewController* owner = weakSelf;
+        if (!owner) return;
+        NSTextField* heading = [AscoltoTheme label:ASTR(@"Summary") font:[AscoltoTheme semiboldFontOfSize:16] color:AscoltoTheme.ink];
+        [heading setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [heading setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+        AscoltoButton* regenerate = [AscoltoButton title:ASTR(@"Regenerate summary") style:AscoltoButtonStylePlain target:owner action:@selector(regenerateSummary:)];
+        regenerate.identifier = @"regenerateSummary";
+        regenerate.layer.cornerRadius = 16;
+        regenerate.image = [AscoltoTheme symbolNamed:@"arrow.clockwise" pointSize:12 weight:NSFontWeightSemibold];
+        regenerate.imagePosition = NSImageLeading;
+        regenerate.imageHugsTitle = YES;
+        regenerate.imageScaling = NSImageScaleProportionallyDown;
+        regenerate.alignment = NSTextAlignmentCenter;
+        regenerate.enabled = !owner.summaryRunning;
+        [regenerate.heightAnchor constraintEqualToConstant:32].active = YES;
+        [regenerate.widthAnchor constraintGreaterThanOrEqualToConstant:190].active = YES;
+        NSView* spacer = [[NSView alloc] initWithFrame:NSZeroRect];
+        [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+        NSStackView* headingRow = [NSStackView stackViewWithViews:@[heading, spacer, regenerate]];
+        headingRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        headingRow.alignment = NSLayoutAttributeCenterY;
+        headingRow.spacing = 12;
+        [stack addArrangedSubview:headingRow];
+        [stack.widthAnchor constraintEqualToAnchor:headingRow.widthAnchor].active = YES;
+        NSView* previous = headingRow;
+        if (owner.summaryRunning) {
+            NSProgressIndicator* progress = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0, 0, 16, 16)];
+            progress.style = NSProgressIndicatorStyleSpinning;
+            progress.controlSize = NSControlSizeSmall;
+            progress.indeterminate = YES;
+            progress.identifier = @"recapProgress";
+            [progress startAnimation:nil];
+            NSTextField* label = [AscoltoTheme label:ASTR(@"Generating the summary…") font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
+            NSStackView* row = [NSStackView stackViewWithViews:@[progress, label]];
+            row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+            row.alignment = NSLayoutAttributeCenterY;
+            row.spacing = 8;
+            [progress.widthAnchor constraintEqualToConstant:16].active = YES;
+            [progress.heightAnchor constraintEqualToConstant:16].active = YES;
+            [stack setCustomSpacing:14 afterView:previous];
+            [stack addArrangedSubview:row];
+            previous = row;
+        }
+        if (owner.summaryMessage.length) {
+            [stack setCustomSpacing:14 afterView:previous];
+            NSTextField* message = [owner detailLabel:owner.summaryMessage toStack:stack font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
+            previous = message;
+        }
+        NSString* markdown = owner.detail.recapMarkdown ?: @"";
+        if (!markdown.length) {
+            [stack setCustomSpacing:14 afterView:previous];
+            [owner detailLabel:ASTR(@"No summary for this call yet.") toStack:stack font:[AscoltoTheme bodyFont] color:AscoltoTheme.muted];
+            return;
+        }
+        [owner appendSummary:markdown toStack:stack after:previous];
+    }];
+}
+
+- (NSView*)transcriptTabFor:(AscoltoCallRecord*)call {
+    (void)call;
+    return [self cardWithScroll:^(NSStackView* stack) {
+        NSString* text = self.detail.transcriptMarkdown ?: @"";
+        if (!text.length) text = ASTR(@"No transcript for this call yet.");
+        NSTextField* body = [AscoltoTheme label:text font:[AscoltoTheme bodyFont] color:AscoltoTheme.ink];
+        body.maximumNumberOfLines = 0;
+        body.selectable = YES;
+        [stack addArrangedSubview:body];
+        [stack.widthAnchor constraintEqualToAnchor:body.widthAnchor].active = YES;
+    }];
+}
+
+- (NSView*)statusView:(NSString*)text tone:(AscoltoTone)tone {
+    NSView* container = [[NSView alloc] initWithFrame:NSZeroRect];
+    container.translatesAutoresizingMaskIntoConstraints = NO;
+    NSImageView* icon = [[NSImageView alloc] initWithFrame:NSZeroRect];
+    NSString* symbol = tone == AscoltoToneSuccess ? @"checkmark.circle.fill"
+                       : tone == AscoltoToneRequired ? @"exclamationmark.circle.fill" : @"circle.dashed";
+    icon.image = [AscoltoTheme symbolNamed:symbol pointSize:14 weight:NSFontWeightSemibold];
+    icon.contentTintColor = [AscoltoTheme toneInk:tone];
+    icon.translatesAutoresizingMaskIntoConstraints = NO;
+    [container addSubview:icon];
+    NSTextField* label = [AscoltoTheme label:text font:[AscoltoTheme mediumFontOfSize:13] color:[AscoltoTheme toneInk:tone]];
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    [container addSubview:label];
+    [NSLayoutConstraint activateConstraints:@[
+        [icon.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
+        [icon.centerYAnchor constraintEqualToAnchor:container.centerYAnchor],
+        [icon.widthAnchor constraintEqualToConstant:15],
+        [icon.heightAnchor constraintEqualToConstant:15],
+        [label.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:6],
+        [label.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
+        [label.topAnchor constraintEqualToAnchor:container.topAnchor],
+        [label.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
+    ]];
+    return container;
+}
+
+- (NSView*)activityRow:(NSString*)title detail:(NSString*)detail status:(NSString*)status tone:(AscoltoTone)tone {
+    NSTextField* heading = [AscoltoTheme label:title font:[AscoltoTheme semiboldFontOfSize:15] color:AscoltoTheme.ink];
+    NSTextField* subtitle = [AscoltoTheme label:detail ?: @"" font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
+    NSStackView* text = [NSStackView stackViewWithViews:@[heading, subtitle]];
+    text.orientation = NSUserInterfaceLayoutOrientationVertical;
+    text.alignment = NSLayoutAttributeLeading;
+    text.spacing = 3;
+    text.translatesAutoresizingMaskIntoConstraints = NO;
+    NSView* spacer = [[NSView alloc] initWithFrame:NSZeroRect];
+    [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSView* badge = [self statusView:status tone:tone];
+    NSStackView* row = [NSStackView stackViewWithViews:@[text, spacer, badge]];
+    row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    row.alignment = NSLayoutAttributeCenterY;
+    row.spacing = 12;
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    NSView* container = [[NSView alloc] initWithFrame:NSZeroRect];
+    container.translatesAutoresizingMaskIntoConstraints = NO;
+    [container addSubview:row];
+    [NSLayoutConstraint activateConstraints:@[
+        [row.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
+        [row.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
+        [row.topAnchor constraintEqualToAnchor:container.topAnchor constant:12],
+        [row.bottomAnchor constraintEqualToAnchor:container.bottomAnchor constant:-12],
+    ]];
+    return container;
+}
+
+- (NSString*)dayAndTime:(NSDate*)date {
+    if (!date) return @"—";
+    NSString* day = ascolto_day_text(date, self.mediumDateFormatter);
+    return [NSString stringWithFormat:@"%@ %@", day, [self.shortTimeFormatter stringFromDate:date]];
+}
+
+- (NSString*)fileTime:(NSString*)path {
+    NSDictionary* attributes = path.length ? [NSFileManager.defaultManager attributesOfItemAtPath:path error:NULL] : nil;
+    NSDate* modified = attributes[NSFileModificationDate];
+    if (!modified) return nil;
+    return [self dayAndTime:modified];
+}
+
+- (NSView*)activityTabFor:(AscoltoCallRecord*)call {
+    AscoltoCallDetail* detail = self.detail;
+    NSString* model = [self transcriptionModelName:detail.transcriptionModelID];
+    return [self cardWithScroll:^(NSStackView* stack) {
+        NSTextField* heading = [AscoltoTheme label:ASTR(@"What happened to this call") font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
+        AscoltoButton* copy = [AscoltoButton title:ASTR(@"Copy diagnostics") style:AscoltoButtonStylePlain target:self action:@selector(copyCallDiagnostics:)];
+        copy.identifier = @"copyDiagnostics";
+        copy.layer.cornerRadius = 14;
+        copy.enabled = YES;
+        [copy.heightAnchor constraintEqualToConstant:30].active = YES;
+        [copy.widthAnchor constraintGreaterThanOrEqualToConstant:150].active = YES;
+        NSView* spacer = [[NSView alloc] initWithFrame:NSZeroRect];
+        [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+        NSStackView* header = [NSStackView stackViewWithViews:@[heading, spacer, copy]];
+        header.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        header.alignment = NSLayoutAttributeCenterY;
+        header.spacing = 12;
+        [stack addArrangedSubview:header];
+        [stack.widthAnchor constraintEqualToAnchor:header.widthAnchor].active = YES;
+
+        NSString* recordingDetail = call.started
+            ? [NSString stringWithFormat:@"%@ – %@", [self dayAndTime:call.started], [self.shortTimeFormatter stringFromDate:call.ended ?: call.started]]
+            : nil;
+        NSArray<NSDictionary*>* rows = @[
+            @{@"title": ASTR(@"Recording"),
+              @"detail": recordingDetail ?: @"",
+              @"status": call.failed ? ASTR(@"Recording failed") : ASTR(@"Recording completed"),
+              @"tone": @(call.failed ? AscoltoToneRequired : AscoltoToneSuccess)},
+            @{@"title": ASTR(@"Transcription"),
+              @"detail": [self transcriptionDetailFor:call model:model] ?: @"",
+              @"status": [self transcriptExistsFor:call] ? ASTR(@"Transcription completed") : ASTR(@"Unavailable"),
+              @"tone": @([self transcriptExistsFor:call] ? AscoltoToneSuccess : AscoltoToneNeutral)},
+        ];
+        NSMutableArray<NSDictionary*>* all = [rows mutableCopy];
+        if (ascolto_file_exists(call.translationPath)) {
+            [all addObject:@{@"title": ASTR(@"Live translation"),
+                             @"detail": [NSString stringWithFormat:@"Apple Translation · %@", ASTR(@"during the call")],
+                             @"status": ASTR(@"Live translation completed"),
+                             @"tone": @(AscoltoToneSuccess)}];
+        }
+        NSString* summaryDetail = [self fileTime:call.recapPath] ?: @"";
+        [all addObject:@{@"title": ASTR(@"Recap"),
+                         @"detail": summaryDetail,
+                         @"status": ascolto_file_exists(call.recapPath) ? ASTR(@"Summary completed") : ASTR(@"Not generated"),
+                         @"tone": @(ascolto_file_exists(call.recapPath) ? AscoltoToneSuccess : AscoltoToneNeutral)}];
+        NSView* previous = header;
+        for (NSDictionary* row in all) {
+            NSView* rule = [AscoltoTheme ruleView];
+            rule.translatesAutoresizingMaskIntoConstraints = NO;
+            [stack setCustomSpacing:14 afterView:previous];
+            [stack addArrangedSubview:rule];
+            [stack.widthAnchor constraintEqualToAnchor:rule.widthAnchor].active = YES;
+            [rule.heightAnchor constraintEqualToConstant:1].active = YES;
+            NSView* content = [self activityRow:row[@"title"] detail:row[@"detail"] status:row[@"status"] tone:[row[@"tone"] integerValue]];
+            [stack addArrangedSubview:content];
+            [stack.widthAnchor constraintEqualToAnchor:content.widthAnchor].active = YES;
+            previous = content;
+        }
+        [stack setCustomSpacing:18 afterView:previous];
+        NSTextField* note = [self detailLabel:ASTR(@"Diagnostics contain no audio or call text.") toStack:stack font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
+        if (self.activityMessage.length) {
+            [stack setCustomSpacing:8 afterView:note];
+            [self detailLabel:self.activityMessage toStack:stack font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
+        }
+    }];
+}
+
+- (BOOL)transcriptExistsFor:(AscoltoCallRecord*)call {
+    return ascolto_file_exists(call.transcriptPath);
+}
+
+- (NSString*)transcriptionDetailFor:(AscoltoCallRecord*)call model:(NSString*)model {
+    NSString* time = [self fileTime:call.transcriptPath];
+    NSMutableArray<NSString*>* parts = [NSMutableArray array];
+    if (model.length) [parts addObject:[NSString stringWithFormat:@"%@ · %@", model, ASTR(@"on this Mac")]];
+    if (time.length) [parts addObject:time];
+    return [parts componentsJoinedByString:@" · "];
+}
+
+- (NSString*)transcriptionModelName:(NSString*)identifier {
+    if (!identifier.length) return nil;
+    if (self.localModels) {
+        ascolto_local_models_snapshot_t snapshot;
+        ascolto_local_models_snapshot(self.localModels, &snapshot);
+        for (int index = 0; index < ASCOLTO_LOCAL_MODEL_COUNT; index++) {
+            if (snapshot.models[index].id[0] && [identifier isEqual:@(snapshot.models[index].id)]) return @(snapshot.models[index].name);
+        }
+    }
+    if ([identifier isEqual:@"whistle"]) return @"Whistle";
+    return identifier;
+}
+
+- (NSArray<NSString*>*)existingFilesFor:(AscoltoCallRecord*)call {
+    NSMutableArray<NSString*>* names = [NSMutableArray array];
+    NSDictionary<NSString*, NSString*>* artifacts = self.detail.artifacts ?: @{};
+    for (NSString* kind in @[@"audio_m4a", @"audio_mic_flac", @"audio_sys_flac", @"transcript_md", @"recap_md"]) {
+        NSString* path = artifacts[kind];
+        if (!ascolto_file_exists(path)) continue;
+        NSString* name = path.lastPathComponent;
+        if (name.length && ![names containsObject:name]) [names addObject:name];
+    }
+    if (ascolto_file_exists(call.translationPath) && ![names containsObject:call.translationPath.lastPathComponent])
+        [names addObject:call.translationPath.lastPathComponent];
+    return names;
+}
+
+- (NSView*)avatarForName:(NSString*)name index:(NSInteger)index {
+    AscoltoFillView* avatar = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
+    avatar.fillColor = [AscoltoTheme speakerFill:index];
+    avatar.cornerRadius = 11;
+    avatar.translatesAutoresizingMaskIntoConstraints = NO;
+    NSTextField* initial = [AscoltoTheme label:ascolto_initial(name) font:[AscoltoTheme semiboldFontOfSize:11] color:[AscoltoTheme speakerInk:index]];
+    initial.alignment = NSTextAlignmentCenter;
+    initial.translatesAutoresizingMaskIntoConstraints = NO;
+    [avatar addSubview:initial];
+    [NSLayoutConstraint activateConstraints:@[
+        [avatar.widthAnchor constraintEqualToConstant:22],
+        [avatar.heightAnchor constraintEqualToConstant:22],
+        [initial.centerXAnchor constraintEqualToAnchor:avatar.centerXAnchor],
+        [initial.centerYAnchor constraintEqualToAnchor:avatar.centerYAnchor],
+    ]];
+    return avatar;
+}
+
+- (NSView*)detailColumnFor:(AscoltoCallRecord*)call {
+    NSView* card = [AscoltoTheme cardView];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    [card.widthAnchor constraintEqualToConstant:236].active = YES;
+    NSScrollView* scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+    scroll.hasVerticalScroller = YES;
+    scroll.autohidesScrollers = YES;
+    scroll.drawsBackground = NO;
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    AscoltoCallsDocument* document = [[AscoltoCallsDocument alloc] initWithFrame:NSMakeRect(0, 0, 200, 300)];
+    document.translatesAutoresizingMaskIntoConstraints = NO;
+    scroll.documentView = document;
+    NSStackView* stack = [[NSStackView alloc] initWithFrame:NSZeroRect];
+    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    stack.alignment = NSLayoutAttributeLeading;
+    stack.spacing = 0;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [document addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.leadingAnchor constraintEqualToAnchor:document.leadingAnchor],
+        [stack.trailingAnchor constraintEqualToAnchor:document.trailingAnchor],
+        [stack.topAnchor constraintEqualToAnchor:document.topAnchor],
+        [stack.bottomAnchor constraintEqualToAnchor:document.bottomAnchor],
+        [document.widthAnchor constraintEqualToAnchor:scroll.contentView.widthAnchor],
+    ]];
+    [card addSubview:scroll];
+    [NSLayoutConstraint activateConstraints:@[
+        [scroll.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:20],
+        [scroll.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-20],
+        [scroll.topAnchor constraintEqualToAnchor:card.topAnchor constant:20],
+        [scroll.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-20],
+    ]];
+
+    NSTextField* heading = [AscoltoTheme label:ASTR(@"Details") font:[AscoltoTheme semiboldFontOfSize:17] color:AscoltoTheme.ink];
+    [stack addArrangedSubview:heading];
+    [stack.widthAnchor constraintEqualToAnchor:heading.widthAnchor].active = YES;
+    NSView* previous = heading;
+
+    NSTextField* people = [AscoltoTheme label:ASTR(@"Participants") font:[NSFont systemFontOfSize:11 weight:NSFontWeightRegular] color:AscoltoTheme.muted];
+    [stack setCustomSpacing:20 afterView:previous];
+    [stack addArrangedSubview:people];
+    previous = people;
+    NSArray<NSString*>* labels = self.detail.speakerLabels;
+    if (labels.count) {
+        for (NSUInteger index = 0; index < labels.count; index++) {
+            NSString* name = ascolto_speaker_name(labels[index]);
+            NSView* avatar = [self avatarForName:name index:(NSInteger)index];
+            NSTextField* nameLabel = [AscoltoTheme label:name font:[AscoltoTheme mediumFontOfSize:13] color:AscoltoTheme.ink];
+            NSStackView* row = [NSStackView stackViewWithViews:@[avatar, nameLabel]];
+            row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+            row.alignment = NSLayoutAttributeCenterY;
+            row.spacing = 9;
+            [stack setCustomSpacing:index ? 8 : 10 afterView:previous];
+            [stack addArrangedSubview:row];
+            previous = row;
+        }
+    } else {
+        NSString* count = call.participants == 1 ? ASTR(@"1 participant")
+            : [NSString stringWithFormat:@"%@ %@", [call participantsText], ASTR(@"participants")];
+        NSTextField* fallback = [AscoltoTheme label:count font:[AscoltoTheme bodyFont] color:AscoltoTheme.muted];
+        [stack setCustomSpacing:10 afterView:previous];
+        [stack addArrangedSubview:fallback];
+        previous = fallback;
+    }
+
+    NSView* rule = [AscoltoTheme ruleView];
+    rule.translatesAutoresizingMaskIntoConstraints = NO;
+    [stack setCustomSpacing:18 afterView:previous];
+    [stack addArrangedSubview:rule];
+    [stack.widthAnchor constraintEqualToAnchor:rule.widthAnchor].active = YES;
+    [rule.heightAnchor constraintEqualToConstant:1].active = YES;
+    previous = rule;
+
+    NSTextField* modelLabel = [AscoltoTheme label:ASTR(@"Transcription model") font:[NSFont systemFontOfSize:11 weight:NSFontWeightRegular] color:AscoltoTheme.muted];
+    [stack setCustomSpacing:16 afterView:previous];
+    [stack addArrangedSubview:modelLabel];
+    previous = modelLabel;
+    NSString* model = [self transcriptionModelName:self.detail.transcriptionModelID];
+    NSString* modelValue = model.length ? [NSString stringWithFormat:@"%@ · %@", model, ASTR(@"on this Mac")] : @"—";
+    [stack setCustomSpacing:5 afterView:previous];
+    NSTextField* modelName = [self detailLabel:modelValue toStack:stack font:[AscoltoTheme mediumFontOfSize:13] color:AscoltoTheme.ink];
+    previous = modelName;
+
+    rule = [AscoltoTheme ruleView];
+    rule.translatesAutoresizingMaskIntoConstraints = NO;
+    [stack setCustomSpacing:18 afterView:previous];
+    [stack addArrangedSubview:rule];
+    [stack.widthAnchor constraintEqualToAnchor:rule.widthAnchor].active = YES;
+    [rule.heightAnchor constraintEqualToConstant:1].active = YES;
+    previous = rule;
+
+    NSTextField* filesLabel = [AscoltoTheme label:ASTR(@"Files") font:[NSFont systemFontOfSize:11 weight:NSFontWeightRegular] color:AscoltoTheme.muted];
+    [stack setCustomSpacing:16 afterView:previous];
+    [stack addArrangedSubview:filesLabel];
+    previous = filesLabel;
+    NSArray<NSString*>* files = [self existingFilesFor:call];
+    if (!files.count) {
+        NSTextField* none = [AscoltoTheme label:ASTR(@"No saved files") font:[AscoltoTheme bodyFont] color:AscoltoTheme.muted];
+        [stack setCustomSpacing:6 afterView:previous];
+        [stack addArrangedSubview:none];
+        return card;
+    }
+    for (NSUInteger index = 0; index < files.count; index++) {
+        [stack setCustomSpacing:index ? 5 : 6 afterView:previous];
+        previous = [self detailLabel:files[index] toStack:stack font:[AscoltoTheme bodyFont] color:AscoltoTheme.ink];
+    }
+    return card;
+}
+
+- (NSButton*)detailTabButton:(NSInteger)tab title:(NSString*)title {
+    NSButton* button = [NSButton buttonWithTitle:title target:self action:@selector(changeDetailTab:)];
+    button.tag = tab;
+    button.bordered = NO;
+    button.focusRingType = NSFocusRingTypeNone;
+    button.identifier = @[@"detailTabSummary", @"detailTabTranscript", @"detailTabActivity"][tab];
+    [button setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [self applyDetailTabStyle:button];
+    return button;
+}
+
+- (void)applyDetailTabStyle:(NSButton*)button {
+    BOOL selected = button.tag == self.detailTab;
+    NSString* title = button.tag < (NSInteger)self.detailTabTitles.count ? self.detailTabTitles[button.tag] : button.title;
+    NSDictionary* attributes = @{
+        NSFontAttributeName: selected ? [AscoltoTheme semiboldFontOfSize:14] : [AscoltoTheme mediumFontOfSize:14],
+        NSForegroundColorAttributeName: selected ? AscoltoTheme.ink : AscoltoTheme.muted,
+    };
+    button.attributedTitle = [[NSAttributedString alloc] initWithString:title ?: @"" attributes:attributes];
+}
+
+- (NSView*)detailUnderlineFor:(NSButton*)button {
+    AscoltoFillView* underline = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
+    underline.fillColor = AscoltoTheme.ink;
+    underline.cornerRadius = 1;
+    underline.translatesAutoresizingMaskIntoConstraints = NO;
+    return underline;
+}
+
+- (NSView*)detailTabsView {
+    NSView* strip = [[NSView alloc] initWithFrame:NSZeroRect];
+    strip.translatesAutoresizingMaskIntoConstraints = NO;
+    NSMutableArray<NSButton*>* buttons = [NSMutableArray array];
+    for (NSInteger tab = 0; tab < (NSInteger)self.detailTabTitles.count; tab++)
+        [buttons addObject:[self detailTabButton:tab title:self.detailTabTitles[tab]]];
+    NSStackView* row = [NSStackView stackViewWithViews:buttons];
+    row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    row.alignment = NSLayoutAttributeCenterY;
+    row.spacing = 26;
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    [strip addSubview:row];
+    NSView* rule = [AscoltoTheme ruleView];
+    rule.translatesAutoresizingMaskIntoConstraints = NO;
+    [strip addSubview:rule];
+    NSView* underline = [self detailUnderlineFor:buttons[self.detailTab]];
+    [strip addSubview:underline];
+    NSButton* selected = buttons[self.detailTab];
+    [NSLayoutConstraint activateConstraints:@[
+        [underline.leadingAnchor constraintEqualToAnchor:selected.leadingAnchor],
+        [underline.trailingAnchor constraintEqualToAnchor:selected.trailingAnchor],
+        [underline.heightAnchor constraintEqualToConstant:2],
+        [strip.heightAnchor constraintEqualToConstant:36],
+        [row.leadingAnchor constraintEqualToAnchor:strip.leadingAnchor constant:2],
+        [row.topAnchor constraintEqualToAnchor:strip.topAnchor],
+        [row.bottomAnchor constraintEqualToAnchor:strip.bottomAnchor constant:-6],
+        [rule.leadingAnchor constraintEqualToAnchor:strip.leadingAnchor],
+        [rule.trailingAnchor constraintEqualToAnchor:strip.trailingAnchor],
+        [rule.bottomAnchor constraintEqualToAnchor:strip.bottomAnchor],
+        [rule.heightAnchor constraintEqualToConstant:1],
+        [underline.centerYAnchor constraintEqualToAnchor:rule.centerYAnchor],
+    ]];
+    return strip;
+}
+
+- (NSView*)detailHeaderViewFor:(AscoltoCallRecord*)call {
+    NSStackView* header = [[NSStackView alloc] initWithFrame:NSZeroRect];
+    header.orientation = NSUserInterfaceLayoutOrientationVertical;
+    header.alignment = NSLayoutAttributeLeading;
+    header.spacing = 0;
+    header.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSButton* back = [NSButton buttonWithTitle:ASTR(@"‹ Calls") target:self action:@selector(back:)];
+    back.bordered = NO;
+    back.focusRingType = NSFocusRingTypeNone;
+    back.identifier = @"detailBack";
+    back.attributedTitle = [[NSAttributedString alloc] initWithString:ASTR(@"‹ Calls") attributes:@{
+        NSFontAttributeName: [AscoltoTheme mediumFontOfSize:13],
+        NSForegroundColorAttributeName: AscoltoTheme.accent,
+    }];
+    [header addArrangedSubview:back];
+    [header setCustomSpacing:12 afterView:back];
+
+    NSTextField* title = [AscoltoTheme label:call.title font:[AscoltoTheme displayFont] color:AscoltoTheme.ink];
+    title.lineBreakMode = NSLineBreakByTruncatingTail;
+    title.maximumNumberOfLines = 1;
+    [title setContentCompressionResistancePriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [title setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSView* spacer = [[NSView alloc] initWithFrame:NSZeroRect];
+    [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSMutableArray<NSView*>* titleViews = [NSMutableArray arrayWithObjects:title, spacer, nil];
+    if (call.folderPath.length) {
+        NSButton* reveal = [AscoltoIconButton symbol:@"folder" accessibilityLabel:ASTR(@"Show in Finder") target:self action:@selector(openFolder:)];
+        reveal.identifier = @"detailShowInFinder";
+        [titleViews addObject:reveal];
+    }
+    NSStackView* titleRow = [NSStackView stackViewWithViews:titleViews];
+    titleRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    titleRow.alignment = NSLayoutAttributeCenterY;
+    titleRow.spacing = 16;
+    [header addArrangedSubview:titleRow];
+    [header.widthAnchor constraintEqualToAnchor:titleRow.widthAnchor].active = YES;
+    [header setCustomSpacing:6 afterView:titleRow];
+
+    NSTextField* meta = [AscoltoTheme label:[self detailMetaFor:call] font:[NSFont systemFontOfSize:13 weight:NSFontWeightRegular] color:AscoltoTheme.muted];
+    meta.identifier = @"detailMeta";
+    [header addArrangedSubview:meta];
+    [header setCustomSpacing:20 afterView:meta];
+
+    NSView* tabs = [self detailTabsView];
+    [header addArrangedSubview:tabs];
+    [header.widthAnchor constraintEqualToAnchor:tabs.widthAnchor].active = YES;
+    return header;
+}
+
+- (NSString*)detailMetaFor:(AscoltoCallRecord*)call {
+    NSMutableArray<NSString*>* parts = [NSMutableArray array];
+    if (call.started) {
+        [parts addObject:ascolto_day_text(call.started, self.mediumDateFormatter)];
+        [parts addObject:[self.shortTimeFormatter stringFromDate:call.started]];
+    }
+    [parts addObject:[call durationText]];
+    if (call.participants > 0) {
+        NSString* participants = call.participants == 1 ? ASTR(@"1 participant")
+            : [NSString stringWithFormat:@"%@ %@", [call participantsText], ASTR(@"participants")];
+        [parts addObject:participants];
+    }
+    NSString* language = self.detail.language.length ? AscoltoLanguageName(self.detail.language).lowercaseString : nil;
+    if (language.length) [parts addObject:language];
+    return [parts componentsJoinedByString:@" · "];
+}
+
+- (void)loadDetailFor:(AscoltoCallRecord*)call {
+    NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
+    int64_t sessionID = call.sessionID;
+    __weak AscoltoCallsViewController* weakSelf = self;
+    AscoltoLoadCallDetail(config, sessionID, ^(AscoltoCallDetail* detail) {
+        AscoltoCallsViewController* strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.selected || strongSelf.selected.sessionID != sessionID) return;
+        strongSelf.detail = detail;
+        [strongSelf renderDetail];
+    });
+}
+
+- (void)selectCall:(AscoltoCallRecord*)record {
+    self.selected = record;
+    self.detail = nil;
+    self.detailTab = 0;
+    self.summaryMessage = nil;
+    self.activityMessage = nil;
+    [self renderList];
+    [self renderDetail];
+    [self loadDetailFor:record];
 }
 
 - (void)renderDetail {
     for (NSView* view in self.detailContainer.subviews.copy) [view removeFromSuperview];
     AscoltoCallRecord* call = self.selected;
     if (!call) return;
+    self.detailTabTitles = @[ASTR(@"Recap"), ASTR(@"Transcript"), ASTR(@"Activity")];
+    if (self.detailTab < 0 || self.detailTab >= (NSInteger)self.detailTabTitles.count) self.detailTab = 0;
     NSStackView* layout = [[NSStackView alloc] initWithFrame:NSZeroRect];
     layout.orientation = NSUserInterfaceLayoutOrientationVertical;
     layout.alignment = NSLayoutAttributeLeading;
-    layout.spacing = 10;
+    layout.spacing = 0;
     layout.translatesAutoresizingMaskIntoConstraints = NO;
     [self.detailContainer addSubview:layout];
     [NSLayoutConstraint activateConstraints:@[
@@ -544,89 +1327,145 @@ static NSString* ascolto_status_text(AscoltoCallRecord* record) {
         [layout.trailingAnchor constraintEqualToAnchor:self.detailContainer.trailingAnchor],
         [layout.topAnchor constraintEqualToAnchor:self.detailContainer.topAnchor],
         [layout.bottomAnchor constraintEqualToAnchor:self.detailContainer.bottomAnchor],
+        [layout.widthAnchor constraintEqualToAnchor:self.detailContainer.widthAnchor],
     ]];
-    NSButton* back = [NSButton buttonWithTitle:ASTR(@"‹ Calls") target:self action:@selector(back:)];
-    back.bezelStyle = NSBezelStyleInline;
-    back.contentTintColor = AscoltoTheme.accent;
-    [layout addArrangedSubview:back];
-    NSTextField* title = [AscoltoTheme label:call.title font:[AscoltoTheme semiboldFontOfSize:22] color:AscoltoTheme.ink];
-    [layout addArrangedSubview:title];
-    NSDateFormatter* formatter = [NSDateFormatter new];
-    formatter.dateStyle = NSDateFormatterMediumStyle;
-    formatter.timeStyle = NSDateFormatterShortStyle;
-    NSTextField* meta = [AscoltoTheme label:[NSString stringWithFormat:@"%@ · %@ · %@", call.started ? [formatter stringFromDate:call.started] : @"—", [call durationText], call.transcriptPath.lastPathComponent ?: @""] font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
-    [layout addArrangedSubview:meta];
 
-    NSSegmentedControl* tabs = [NSSegmentedControl segmentedControlWithLabels:@[ASTR(@"Recap"), @"Transcript", ASTR(@"Live translation"), ASTR(@"Activity & diagnostics")] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changeTab:)];
-    if (![self.detailCallID isEqualToNumber:@(call.sessionID)]) {
-        self.detailCallID = @(call.sessionID);
-        self.detailTab = call.recapPath.length ? 0 : 1;
-    }
-    tabs.selectedSegment = self.detailTab;
-    [layout addArrangedSubview:tabs];
+    NSView* header = [self detailHeaderViewFor:call];
+    [layout addArrangedSubview:header];
+    [layout.widthAnchor constraintEqualToAnchor:header.widthAnchor].active = YES;
 
-    NSTextView* preview = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 600, 320)];
-    preview.editable = NO;
-    preview.drawsBackground = NO;
-    preview.font = [AscoltoTheme bodyFont];
-    preview.textColor = AscoltoTheme.ink;
-    preview.string = [self detailTextFor:call tab:self.detailTab] ?: @"";
-    NSScrollView* scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
-    scroll.hasVerticalScroller = YES;
-    scroll.drawsBackground = NO;
-    scroll.documentView = preview;
-    scroll.translatesAutoresizingMaskIntoConstraints = NO;
-    [layout addArrangedSubview:scroll];
-    [scroll.widthAnchor constraintEqualToAnchor:layout.widthAnchor].active = YES;
-    [scroll.heightAnchor constraintGreaterThanOrEqualToConstant:300].active = YES;
-
-    NSString* path = self.detailTab == 0 ? call.recapPath : self.detailTab == 1 ? call.transcriptPath : call.translationPath;
-    NSView* spacer = [[NSView alloc] initWithFrame:NSZeroRect];
-    [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-    NSButton* open = [NSButton buttonWithTitle:ASTR(@"Open transcript") target:self action:@selector(openSelected:)];
-    open.bezelStyle = NSBezelStyleRounded;
-    open.enabled = path.length > 0;
-    NSButton* activity = [NSButton buttonWithTitle:ASTR(@"Activity & diagnostics") target:self action:@selector(activity:)];
-    activity.bezelStyle = NSBezelStyleRounded;
-    NSButton* folder = [NSButton buttonWithTitle:@"Show folder" target:self action:@selector(openFolder:)];
-    folder.bezelStyle = NSBezelStyleRounded;
-    NSStackView* actions = [NSStackView stackViewWithViews:@[open, folder, activity, spacer]];
-    actions.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-    actions.spacing = 8;
-    [layout addArrangedSubview:actions];
-    [actions.widthAnchor constraintEqualToAnchor:layout.widthAnchor].active = YES;
-    [layout.widthAnchor constraintEqualToAnchor:self.detailContainer.widthAnchor].active = YES;
+    NSView* main = self.detailTab == 0 ? [self summaryTabFor:call]
+                  : self.detailTab == 1 ? [self transcriptTabFor:call]
+                  : [self activityTabFor:call];
+    NSView* column = [self detailColumnFor:call];
+    NSStackView* content = [[NSStackView alloc] initWithFrame:NSZeroRect];
+    content.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    content.alignment = NSLayoutAttributeTop;
+    content.distribution = NSStackViewDistributionFill;
+    content.spacing = 12;
+    content.translatesAutoresizingMaskIntoConstraints = NO;
+    [content addArrangedSubview:main];
+    [content addArrangedSubview:column];
+    [main setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [main setContentCompressionResistancePriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [content setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationVertical];
+    [content setContentCompressionResistancePriority:1 forOrientation:NSLayoutConstraintOrientationVertical];
+    [layout setCustomSpacing:18 afterView:header];
+    [layout addArrangedSubview:content];
+    [layout.widthAnchor constraintEqualToAnchor:content.widthAnchor].active = YES;
+    [main.widthAnchor constraintEqualToAnchor:content.widthAnchor constant:-248].active = YES;
+    [main.heightAnchor constraintEqualToAnchor:content.heightAnchor].active = YES;
+    [column.heightAnchor constraintEqualToAnchor:content.heightAnchor].active = YES;
 }
 
-- (void)changeTab:(NSSegmentedControl*)sender {
+- (void)changeDetailTab:(NSButton*)sender {
     if (!self.selected) return;
-    self.detailTab = sender.selectedSegment;
+    self.detailTab = sender.tag;
+    [self renderDetail];
+}
+
+- (void)regenerateSummary:(id)sender {
+    (void)sender;
+    AscoltoCallRecord* call = self.selected;
+    if (!call || self.summaryRunning) return;
+    NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
+    if (!config.length) { self.summaryMessage = ASTR(@"Select an AI provider and model in Settings to generate summaries."); [self renderDetail]; return; }
+    char script[2300], python[2300];
+    if (ascolto_ai_worker_paths("ai_providers.py", script, sizeof(script), python, sizeof(python))) {
+        self.summaryMessage = ASTR(@"AI summaries are unavailable in this build.");
+        [self renderDetail];
+        return;
+    }
+    NSData* input = [NSJSONSerialization dataWithJSONObject:@{@"action": @"recap", @"session_id": @(call.sessionID)} options:0 error:NULL];
+    NSTask* task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/env"];
+    task.arguments = @[@"PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", @"PYTHONDONTWRITEBYTECODE=1", @(python), @"-B", @(script), @"--config", config];
+    NSPipe* inPipe = [NSPipe pipe];
+    NSPipe* outPipe = [NSPipe pipe];
+    task.standardInput = inPipe;
+    task.standardOutput = outPipe;
+    task.standardError = [NSFileHandle fileHandleWithNullDevice];
+    self.summaryTask = task;
+    self.summaryRunning = YES;
+    self.summaryMessage = nil;
+    [self renderDetail];
+    __weak AscoltoCallsViewController* weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSData* output = nil;
+        @try {
+            if ([task launchAndReturnError:NULL]) {
+                [inPipe.fileHandleForWriting writeData:input];
+                [inPipe.fileHandleForWriting closeFile];
+                output = [outPipe.fileHandleForReading readDataToEndOfFile];
+                [task waitUntilExit];
+            }
+        } @catch (NSException* exception) {
+            (void)exception;
+        }
+        NSDictionary* result = output ? [NSJSONSerialization JSONObjectWithData:output options:0 error:NULL] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            AscoltoCallsViewController* strongSelf = weakSelf;
+            if (!strongSelf || strongSelf.summaryTask != task) return;
+            strongSelf.summaryTask = nil;
+            strongSelf.summaryRunning = NO;
+            if ([result[@"ok"] boolValue]) {
+                strongSelf.summaryMessage = ASTR(@"The summary was updated.");
+                [strongSelf reload];
+            } else {
+                strongSelf.summaryMessage = result[@"message"] ?: ASTR(@"AI summaries are unavailable in this build.");
+            }
+            [strongSelf renderDetail];
+        });
+    });
+}
+
+- (NSString*)callDiagnosticsFor:(AscoltoCallRecord*)call {
+    NSDateFormatter* iso = [NSDateFormatter new];
+    iso.dateFormat = @"yyyy-MM-dd'T'HH:mm:ssZZZZZ";
+    NSMutableArray<NSString*>* lines = [NSMutableArray array];
+    [lines addObject:@"Ascolto call diagnostics"];
+    [lines addObject:[NSString stringWithFormat:@"Session: %lld", (long long)call.sessionID]];
+    [lines addObject:[NSString stringWithFormat:@"Started: %@", call.started ? [iso stringFromDate:call.started] : @"unavailable"]];
+    [lines addObject:[NSString stringWithFormat:@"Ended: %@", call.ended ? [iso stringFromDate:call.ended] : @"unavailable"]];
+    NSInteger seconds = call.started && call.ended ? MAX(0, (NSInteger)llround([call.ended timeIntervalSinceDate:call.started])) : 0;
+    [lines addObject:[NSString stringWithFormat:@"Duration: %ld s", (long)seconds]];
+    [lines addObject:[NSString stringWithFormat:@"State: %@", call.machineState ?: @"unknown"]];
+    [lines addObject:[NSString stringWithFormat:@"Language: %@", self.detail.language.length ? self.detail.language : @"unknown"]];
+    [lines addObject:[NSString stringWithFormat:@"Transcription model: %@", self.detail.transcriptionModelID.length ? self.detail.transcriptionModelID : @"unknown"]];
+    [lines addObject:[NSString stringWithFormat:@"Participants: %ld", (long)call.participants]];
+    [lines addObject:[NSString stringWithFormat:@"Turns: %ld", (long)(self.detail ? self.detail.turnCount : 0)]];
+    [lines addObject:[NSString stringWithFormat:@"Transcript: %@", ascolto_file_exists(call.transcriptPath) ? @"present" : @"absent"]];
+    [lines addObject:[NSString stringWithFormat:@"Summary: %@", ascolto_file_exists(call.recapPath) ? @"present" : @"absent"]];
+    [lines addObject:[NSString stringWithFormat:@"Live translation: %@", ascolto_file_exists(call.translationPath) ? @"present" : @"absent"]];
+    NSDictionary<NSString*, NSString*>* artifacts = self.detail.artifacts ?: @{};
+    BOOL audio = ascolto_file_exists(artifacts[@"audio_m4a"]) || ascolto_file_exists(artifacts[@"audio_mic_flac"]) || ascolto_file_exists(artifacts[@"audio_sys_flac"]);
+    [lines addObject:[NSString stringWithFormat:@"Audio kept: %@", audio ? @"yes" : @"no"]];
+    [lines addObject:[NSString stringWithFormat:@"Generated: %@", [iso stringFromDate:NSDate.date]]];
+    return [lines componentsJoinedByString:@"\n"];
+}
+
+- (void)copyCallDiagnostics:(id)sender {
+    (void)sender;
+    AscoltoCallRecord* call = self.selected;
+    if (!call) return;
+    [NSPasteboard.generalPasteboard clearContents];
+    [NSPasteboard.generalPasteboard setString:[self callDiagnosticsFor:call] forType:NSPasteboardTypeString];
+    self.activityMessage = ASTR(@"Diagnostics copied. No audio or call text.");
     [self renderDetail];
 }
 
 - (void)back:(id)sender {
     (void)sender;
     self.selected = nil;
-    self.detailCallID = nil;
+    self.detail = nil;
+    self.summaryMessage = nil;
+    self.activityMessage = nil;
     [self renderList];
-}
-
-- (void)openSelected:(id)sender {
-    (void)sender;
-    if (!self.selected) return;
-    NSInteger tab = self.detailTab;
-    NSString* path = tab == 0 ? self.selected.recapPath : tab == 1 ? self.selected.transcriptPath : self.selected.translationPath;
-    if (path.length && self.openPath) self.openPath(path);
 }
 
 - (void)openFolder:(id)sender {
     (void)sender;
     if (self.selected.folderPath.length && self.openPath) self.openPath(self.selected.folderPath);
-}
-
-- (void)activity:(id)sender {
-    (void)sender;
-    if (self.openActivity) self.openActivity();
 }
 
 @end

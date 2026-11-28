@@ -54,6 +54,10 @@ typedef NS_ENUM(NSInteger, AscoltoButtonStyle) {
 + (NSColor*)accent;       /* live / listening #2F6B4F */
 + (NSColor*)toneFill:(AscoltoTone)tone;
 + (NSColor*)toneInk:(AscoltoTone)tone;
+/* Pastel avatar per speaker: one fill and one ink, shared by turns, the audio
+ * timeline and the call detail's Dettagli column. */
++ (NSColor*)speakerFill:(NSInteger)index;
++ (NSColor*)speakerInk:(NSInteger)index;
 + (NSFont*)displayFont;
 + (NSFont*)titleFont;
 + (NSFont*)bodyFont;

@@ -516,6 +516,7 @@ static NSString* permission_button_title(NSInteger state) {
 - (AscoltoCallsViewController*)callsController {
     if (_calls) return _calls;
     _calls = [[AscoltoCallsViewController alloc] init];
+    _calls.localModels = self.localModels;
     __weak AscoltoSettingsWindow* weakSelf = self;
     _calls.snapshot = ^NSDictionary* {
         AscoltoSettingsWindow* strongSelf = weakSelf;

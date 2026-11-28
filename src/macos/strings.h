@@ -7,6 +7,8 @@ NSString* AscoltoText(NSString* english);
 
 /* "it" or "en". nil follows the system language. */
 void AscoltoSetUILanguage(NSString* code);
+/* Display name for a transcription language code, in the interface language. */
+NSString* AscoltoLanguageName(NSString* code);
 NSString* AscoltoUILanguage(void);
 NSString* AscoltoSystemLanguage(void);
 void AscoltoSetFollowSystemLanguage(BOOL follow);
