@@ -39,6 +39,7 @@ REGRESSION := $(BIN_DIR)/ascolto-regression
 CONTROL  := $(BIN_DIR)/ascoltoctl
 APP_BIN  := $(BIN_DIR)/ascolto
 APP_BUNDLE := $(BIN_DIR)/Ascolto.app
+TRANSLATE_HELPER := $(BIN_DIR)/ascolto-translate
 BUNDLE_STAMP := $(APP_BUNDLE)/Contents/.packaged
 SIGN_STAMP := build/macos/codesign-identity
 LOCAL_STT_LIBS := $(wildcard bin/local-stt/*.dylib)
@@ -46,7 +47,7 @@ RUNTIME_FILES := scripts/recap.py scripts/ai_providers.py scripts/ai_workflows.p
                  scripts/ascolto_runtime.py scripts/ascolto_diagnostics.py scripts/ascolto_database.py scripts/ascolto_files.py scripts/organize_archive.py \
                  scripts/database_schema.sql scripts/requirements-recap.txt
 
-.PHONY: all deps fixtures build bundle test test-capture test-permissions room-bench simulate probe run clean FORCE
+.PHONY: all deps fixtures build bundle test test-capture test-permissions test-translation room-bench simulate probe run clean FORCE
 
 FORCE:
 
@@ -98,7 +99,11 @@ $(BIN_DIR)/ascolto-control-test: $(call objects,$(CONTROL_TEST_SRCS)) vendor/nee
 vendor/needle/libneedle.a models/whistle.cact: | deps
 	@test -f $@
 
-build: $(CONTROL) $(HARNESS) $(APP_BIN) $(REGRESSION) $(BIN_DIR)/ascolto-control-test
+build: $(CONTROL) $(HARNESS) $(APP_BIN) $(REGRESSION) $(BIN_DIR)/ascolto-control-test $(TRANSLATE_HELPER)
+
+$(TRANSLATE_HELPER): src/macos/translate_helper.swift
+	@mkdir -p $(BIN_DIR)
+	xcrun swiftc -O -parse-as-library -target $(shell uname -m)-apple-macosx26.0 $< -framework Translation -o $@
 
 bundle: $(BUNDLE_STAMP)
 
@@ -110,10 +115,12 @@ $(SIGN_STAMP): FORCE
 	@printf '%s\n' "$(CODESIGN_IDENTITY)" > $@.tmp
 	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
 
-$(BUNDLE_STAMP): $(APP_BIN) models/whistle.cact $(RUNTIME_FILES) assets/chatgpt-logo.svg assets/Ascolto.icns $(LOCAL_STT_LIBS) $(wildcard .venv/.ascolto-runtime-ready) Makefile.macos build/echo/SPEEXDSP-LICENSE.txt $(SIGN_STAMP)
+$(BUNDLE_STAMP): $(APP_BIN) models/whistle.cact $(RUNTIME_FILES) assets/chatgpt-logo.svg assets/Ascolto.icns $(LOCAL_STT_LIBS) $(wildcard .venv/.ascolto-runtime-ready) Makefile.macos build/echo/SPEEXDSP-LICENSE.txt $(SIGN_STAMP) $(TRANSLATE_HELPER)
 	@mkdir -p $(APP_BUNDLE)/Contents/MacOS $(APP_BUNDLE)/Contents/Resources
 	@cp $(APP_BIN) $(APP_BUNDLE)/Contents/MacOS/Ascolto
 	@cp assets/chatgpt-logo.svg $(APP_BUNDLE)/Contents/Resources/
+	@cp $(TRANSLATE_HELPER) $(APP_BUNDLE)/Contents/Resources/ascolto-translate
+	@chmod +x $(APP_BUNDLE)/Contents/Resources/ascolto-translate
 	@cp assets/Ascolto.icns $(APP_BUNDLE)/Contents/Resources/Ascolto.icns
 	@cp build/echo/SPEEXDSP-LICENSE.txt $(APP_BUNDLE)/Contents/Resources/
 	@if test -d bin/local-stt; then rm -rf $(APP_BUNDLE)/Contents/Resources/local-stt; mkdir -p $(APP_BUNDLE)/Contents/Resources/local-stt; cp -R bin/local-stt/. $(APP_BUNDLE)/Contents/Resources/local-stt/; fi
@@ -165,6 +172,14 @@ test-capture: bundle
 .PHONY: test-permissions
 test-permissions: bundle
 	@sh scripts/test_permissions.sh
+
+.PHONY: test-translation
+bin/ascolto-translation-test: src/macos/translation.c tests/translation.c include/ascolto/translation.h
+	@mkdir -p bin
+	$(CC) -std=c11 -Wall -Wextra -O2 -Iinclude src/macos/translation.c tests/translation.c -o $@
+
+test-translation: $(TRANSLATE_HELPER) bin/ascolto-translation-test
+	./bin/ascolto-translation-test $(TRANSLATE_HELPER)
 
 simulate: build
 	@test -f tests/fixtures/call_mic.wav || $(MAKE) fixtures
