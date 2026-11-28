@@ -47,7 +47,7 @@ RUNTIME_FILES := scripts/recap.py scripts/ai_providers.py scripts/ai_workflows.p
                  scripts/ascolto_runtime.py scripts/ascolto_diagnostics.py scripts/ascolto_database.py scripts/ascolto_files.py scripts/organize_archive.py \
                  scripts/database_schema.sql scripts/requirements-recap.txt
 
-.PHONY: all deps fixtures build bundle test test-capture test-permissions test-translation room-bench simulate probe run clean FORCE
+.PHONY: all deps fixtures build bundle test test-capture test-permissions test-translation test-live-translation room-bench simulate probe run clean FORCE
 
 FORCE:
 
@@ -181,6 +181,14 @@ bin/ascolto-translation-test: src/macos/translation.c tests/translation.c includ
 test-translation: $(TRANSLATE_HELPER) bin/ascolto-translation-test
 	./bin/ascolto-translation-test $(TRANSLATE_HELPER)
 
+.PHONY: test-live-translation
+bin/ascolto-live-translation-test: src/live_translation.c src/audio_processing.c tests/live_translation.c include/ascolto/live_translation.h
+	@mkdir -p bin
+	$(CC) -std=c11 -Wall -Wextra -O2 -Iinclude src/live_translation.c src/audio_processing.c tests/live_translation.c -lm -lpthread -o $@
+
+test-live-translation: bin/ascolto-live-translation-test
+	./bin/ascolto-live-translation-test
+
 simulate: build
 	@test -f tests/fixtures/call_mic.wav || $(MAKE) fixtures
 	./$(HARNESS) simulate \
@@ -273,4 +281,4 @@ $(BIN_DIR)/ascolto-retranscribe-test: $(DEFERRED_STORE_TEST_SRCS) src/macos/retr
 	@mkdir -p $(BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -O2 -Iinclude $(DEFERRED_STORE_TEST_SRCS) src/macos/retranscribe.c tests/retranscribe.c -lsqlite3 -lpthread -framework AudioToolbox -framework CoreFoundation -o $@
 
-test: test-retranscribe
+test: test-retranscribe test-live-translation

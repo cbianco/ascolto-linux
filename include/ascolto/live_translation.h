@@ -1,0 +1,126 @@
+#ifndef ASCOLTO_LIVE_TRANSLATION_H
+#define ASCOLTO_LIVE_TRANSLATION_H
+
+#include "ascolto/audio_types.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* --------------------------------------------------------------------------
+ * Streaming turn detector for the live translation path.
+ * -------------------------------------------------------------------------- */
+
+typedef struct {
+    float energy_threshold_db;
+    double min_speech_s;
+    double min_silence_s;
+    double max_turn_s;
+    double pad_s;
+} ascolto_live_vad_config_t;
+
+ascolto_live_vad_config_t ascolto_live_vad_default_config(void);
+
+/* The PCM pointer is valid only for the duration of the callback. */
+typedef void (*ascolto_live_turn_cb_t)(const float *pcm, int count,
+                                       double start_s, double end_s, void *ctx);
+
+typedef struct ascolto_live_vad ascolto_live_vad_t;
+
+ascolto_live_vad_t *ascolto_live_vad_create(const ascolto_live_vad_config_t *config);
+void ascolto_live_vad_destroy(ascolto_live_vad_t *vad);
+void ascolto_live_vad_reset(ascolto_live_vad_t *vad);
+void ascolto_live_vad_feed(ascolto_live_vad_t *vad, const float *pcm, int count,
+                           ascolto_live_turn_cb_t callback, void *ctx);
+void ascolto_live_vad_flush(ascolto_live_vad_t *vad, ascolto_live_turn_cb_t callback,
+                            void *ctx);
+
+/* --------------------------------------------------------------------------
+ * Bounded PCM queue. A full queue drops the newest samples and counts them;
+ * the canonical capture path is never affected.
+ * -------------------------------------------------------------------------- */
+
+typedef struct ascolto_live_queue ascolto_live_queue_t;
+
+ascolto_live_queue_t *ascolto_live_queue_create(int capacity);
+void ascolto_live_queue_destroy(ascolto_live_queue_t *queue);
+void ascolto_live_queue_reset(ascolto_live_queue_t *queue);
+int ascolto_live_queue_push(ascolto_live_queue_t *queue, const float *samples, int count);
+int ascolto_live_queue_pop(ascolto_live_queue_t *queue, float *samples, int count);
+int ascolto_live_queue_available(const ascolto_live_queue_t *queue);
+uint64_t ascolto_live_queue_dropped(const ascolto_live_queue_t *queue);
+
+/* --------------------------------------------------------------------------
+ * Sentence splitting for the translation backend. No boundary is invented:
+ * a segment without punctuation stays one segment.
+ * -------------------------------------------------------------------------- */
+
+#define ASCOLTO_TRANSLATION_SEGMENT_MAX 512
+#define ASCOLTO_TRANSLATION_SEGMENTS_MAX 32
+
+int ascolto_translation_split_sentences(
+    const char *text,
+    char segments[][ASCOLTO_TRANSLATION_SEGMENT_MAX],
+    int max_segments);
+
+/* --------------------------------------------------------------------------
+ * Turn -> ASR -> sentence split -> translation. The caller supplies the
+ * backends; the pipeline owns no model, process or file.
+ * -------------------------------------------------------------------------- */
+
+typedef int (*ascolto_live_transcribe_cb_t)(
+    void *ctx, const float *pcm, int count,
+    char *text, size_t text_cap, char *language, size_t language_cap);
+
+typedef int (*ascolto_live_translate_cb_t)(
+    void *ctx, const char *text, const char *source_language,
+    char *translated, size_t translated_cap, char *error, size_t error_cap);
+
+typedef void (*ascolto_live_caption_cb_t)(
+    void *ctx, double start_s, double end_s,
+    const char *source_text, const char *translated_text,
+    const char *language, bool translated);
+
+typedef struct ascolto_live_pipeline ascolto_live_pipeline_t;
+
+ascolto_live_pipeline_t *ascolto_live_pipeline_create(
+    const ascolto_live_vad_config_t *config,
+    ascolto_live_transcribe_cb_t transcribe,
+    ascolto_live_translate_cb_t translate,
+    ascolto_live_caption_cb_t caption,
+    void *ctx);
+void ascolto_live_pipeline_destroy(ascolto_live_pipeline_t *pipeline);
+void ascolto_live_pipeline_feed(ascolto_live_pipeline_t *pipeline,
+                                const float *pcm, int count);
+void ascolto_live_pipeline_flush(ascolto_live_pipeline_t *pipeline);
+
+/* --------------------------------------------------------------------------
+ * Bounded worker. The producer never blocks: overflow is counted and the
+ * canonical capture path is untouched. stop() drains queued PCM and flushes
+ * the final turn before joining.
+ * -------------------------------------------------------------------------- */
+
+typedef struct ascolto_live_worker ascolto_live_worker_t;
+
+ascolto_live_worker_t *ascolto_live_worker_create(
+    const ascolto_live_vad_config_t *config,
+    int queue_capacity,
+    ascolto_live_transcribe_cb_t transcribe,
+    ascolto_live_translate_cb_t translate,
+    ascolto_live_caption_cb_t caption,
+    void *ctx);
+int ascolto_live_worker_start(ascolto_live_worker_t *worker);
+int ascolto_live_worker_feed(ascolto_live_worker_t *worker, const float *pcm, int count);
+void ascolto_live_worker_stop(ascolto_live_worker_t *worker);
+uint64_t ascolto_live_worker_dropped(ascolto_live_worker_t *worker);
+void ascolto_live_worker_destroy(ascolto_live_worker_t *worker);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
