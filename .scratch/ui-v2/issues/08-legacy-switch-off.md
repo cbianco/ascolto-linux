@@ -1,6 +1,6 @@
 # 08: Switch the legacy cloud flow off on upgrade
 
-Status: ready-for-agent
+Status: done
 Blocked by: None (can start immediately)
 Spec: ../spec.md
 
