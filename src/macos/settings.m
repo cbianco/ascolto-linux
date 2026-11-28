@@ -8,12 +8,7 @@
 #include "ascolto/ai_settings.h"
 #include "ascolto/local_stt.h"
 
-static NSString* permission_button_title(NSInteger state) {
-    if (state == ASCOLTO_PERMISSION_GRANTED) return ASTR(@"Granted");
-    if (state == ASCOLTO_PERMISSION_DENIED || state == ASCOLTO_PERMISSION_RESTRICTED)
-        return ASTR(@"Open Settings…");
-    return ASTR(@"Allow…");
-}
+static NSString* display_path(NSString* path);
 
 /* Explicit foreground drawing keeps the branded button readable in key and
  * inactive windows, independently of AppKit's bezel/tint rendering. */
@@ -83,16 +78,15 @@ static NSString* permission_button_title(NSInteger state) {
 @property NSTextField* keywords;
 @property NSPopUpButton* account;
 @property NSButton* automatic;
-@property NSButton* monitoring;
+@property NSSwitch* monitoring;
 @property NSButton* saveAudio;
-@property NSButton* legacy;
-@property NSButton* legacyTTS;
 @property NSButton* connect;
 @property NSButton* useProvider;
 @property NSButton* microphonePermissionButton;
 @property NSButton* audioPermissionButton;
 @property NSButton* accessibilityPermissionButton;
 @property NSButton* calendarPermissionButton;
+@property NSMutableArray<NSDictionary*>* permissionRows;
 @property NSTask* worker;
 @property BOOL busy;
 @property BOOL closing;
@@ -111,6 +105,7 @@ static NSString* permission_button_title(NSInteger state) {
 @property NSStackView* pageNavigation;
 @property NSView* settingsBadge;
 @property NSTextField* settingsBadgeCount;
+@property NSLayoutConstraint* settingsBadgeCenter;
 @property BOOL userNavigated;
 @property CGFloat contentHeight;
 @property NSString* builtCategory;
@@ -128,6 +123,7 @@ static NSString* permission_button_title(NSInteger state) {
 - (void)buildProviders;
 - (void)buildLiveTranslation;
 - (void)buildGeneral;
+- (void)buildPermissions;
 - (void)buildTranscription;
 - (void)buildRecording;
 - (void)buildStorage;
@@ -226,7 +222,7 @@ static NSString* permission_button_title(NSInteger state) {
         /* Two destinations only: Call and Settings. Settings pages are indented
            under the Settings row while one is open. */
         NSArray* topLevel = @[@"Call", @"Settings"];
-        NSArray* pages = @[@"General", @"AI providers", @"Transcription", @"Live translation", @"Recording", @"Storage"];
+        NSArray* pages = @[@"General", @"Permissions", @"AI providers", @"Transcription", @"Live translation", @"Recording", @"Storage"];
         NSMutableArray* navigation = [NSMutableArray array];
         NSMutableArray* pageButtons = [NSMutableArray array];
         NSStackView* nav = [[NSStackView alloc] initWithFrame:NSZeroRect];
@@ -293,6 +289,7 @@ static NSString* permission_button_title(NSInteger state) {
         [sidebar addSubview:badge];
         _settingsBadge = badge;
         _settingsBadgeCount = badgeCount;
+        _settingsBadgeCenter = [badge.centerYAnchor constraintEqualToAnchor:((NSButton*)navigation[1]).centerYAnchor];
 
         [NSLayoutConstraint activateConstraints:@[
             [earMark.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:16],
@@ -318,7 +315,7 @@ static NSString* permission_button_title(NSInteger state) {
             [badgeRow.topAnchor constraintEqualToAnchor:badge.topAnchor],
             [badgeRow.bottomAnchor constraintEqualToAnchor:badge.bottomAnchor],
             [badge.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-14],
-            [badge.centerYAnchor constraintEqualToAnchor:((NSButton*)navigation[1]).centerYAnchor],
+            _settingsBadgeCenter,
         ]];
         for (NSButton* button in navigation)
             [button.widthAnchor constraintEqualToAnchor:button.superview.widthAnchor].active = YES;
@@ -393,9 +390,10 @@ static NSString* permission_button_title(NSInteger state) {
     [self.page setNeedsDisplay:YES];
     [self updateSidebar];
     _localRows = nil;
-    _notice = nil; _archiveLocation = nil; _monitoring = nil; _saveAudio = nil; _legacy = nil; _legacyTTS = nil;
+    _notice = nil; _archiveLocation = nil; _monitoring = nil; _saveAudio = nil;
     _microphonePermissionButton = nil; _audioPermissionButton = nil;
     _accessibilityPermissionButton = nil; _calendarPermissionButton = nil;
+    _permissionRows = [NSMutableArray array];
     _contentHeight = 0;
     [self layoutSharedWindow];
     if (![_builtCategory isEqual:_category]) {
@@ -420,6 +418,7 @@ static NSString* permission_button_title(NSInteger state) {
     if ([_category isEqual:@"AI providers"]) [self buildProviders];
     else if ([_category isEqual:@"Live translation"]) [self buildLiveTranslation];
     else if ([_category isEqual:@"General"]) [self buildGeneral];
+    else if ([_category isEqual:@"Permissions"]) [self buildPermissions];
     else if ([_category isEqual:@"Transcription"]) [self buildTranscription];
     else if ([_category isEqual:@"Recording"]) [self buildRecording];
     else if ([_category isEqual:@"Storage"]) [self buildStorage];
@@ -438,6 +437,7 @@ static NSString* permission_button_title(NSInteger state) {
     _subtitleLabel.stringValue = ASTR(@"on this Mac");
     _pageNavigation.hidden = !settings;
     for (NSButton* button in _navigationButtons) {
+        button.title = [button.identifier isEqual:@"Call"] ? ASTR(@"Call") : ASTR(button.identifier);
         button.state = [button.identifier isEqual:_category] ? NSControlStateValueOn : NSControlStateValueOff;
         if ([button.identifier isEqual:@"Settings"]) {
             /* Open settings read as the section heading, not as a selected row. */
@@ -454,6 +454,17 @@ static NSString* permission_button_title(NSInteger state) {
         }
     }
     for (NSButton* button in _pageButtons) [(AscoltoNavigationButton*)button updateStyle];
+    /* The permission badge sits on the Settings row while Call is open and on
+       the Permissions row while a settings page is open. */
+    NSButton* badgeAnchor = (NSButton*)_navigationButtons[1];
+    if (settings) {
+        for (NSButton* button in _pageButtons)
+            if ([button.identifier isEqual:@"Permissions"]) badgeAnchor = button;
+    }
+    NSLayoutConstraint* center = [_settingsBadge.centerYAnchor constraintEqualToAnchor:badgeAnchor.centerYAnchor];
+    _settingsBadgeCenter.active = NO;
+    center.active = YES;
+    _settingsBadgeCenter = center;
     [_pageNavigation setNeedsLayout:YES];
     [self refreshShellBadge];
 }
@@ -726,7 +737,7 @@ static NSString* permission_button_title(NSInteger state) {
             strongSelf.worker = nil; strongSelf.busy = NO;
             if ([result[@"ok"] boolValue]) {
                 NSString* openPath=result[@"result"][@"open_path"];if([openPath isKindOfClass:NSString.class])[[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:openPath]];
-                if(!strongSelf.settings && !strongSelf.userNavigated){NSString* saved=result[@"settings"][@"settings_section"];if([@[@"Activity & diagnostics",@"General",@"AI providers",@"Transcription",@"Recording",@"Storage"] containsObject:saved])strongSelf.category=saved;}
+                if(!strongSelf.settings && !strongSelf.userNavigated){NSString* saved=result[@"settings"][@"settings_section"];if([@[@"Activity & diagnostics",@"General",@"Permissions",@"AI providers",@"Transcription",@"Live translation",@"Recording",@"Storage"] containsObject:saved])strongSelf.category=saved;}
                 strongSelf.settings = result[@"settings"];
                 if([result[@"result"][@"session_dir"] isKindOfClass:NSString.class])strongSelf.latestAIOutput=result[@"result"][@"session_dir"];
                 if ([request[@"action"] isEqual:@"use"] || ([request[@"action"] isEqual:@"preferences"] && [request[@"automatic_recaps"] boolValue]))
@@ -795,16 +806,10 @@ static NSString* permission_button_title(NSInteger state) {
     [self presentMainWindow];
 }
 
-- (void)selectInterfaceLanguage:(NSSegmentedControl*)sender {
-    BOOL italian = sender.selectedSegment == 0;
-    AscoltoSetUILanguagePreference(italian ? @"it" : @"en");
-    [NSUserDefaults.standardUserDefaults setObject:AscoltoUILanguagePreference() forKey:@"uiLanguage"];
-    [self rebuildNavigationTitles];
-    [self buildPage];
-}
-
-- (void)toggleFollowSystemLanguage:(NSButton*)sender {
-    AscoltoSetFollowSystemLanguage(sender.state == NSControlStateValueOn);
+- (void)selectInterfaceLanguagePreference:(NSPopUpButton*)sender {
+    NSString* preference = sender.selectedItem.representedObject ?: @"system";
+    if ([preference isEqual:@"system"]) AscoltoSetFollowSystemLanguage(YES);
+    else AscoltoSetUILanguagePreference(preference);
     [NSUserDefaults.standardUserDefaults setObject:AscoltoUILanguagePreference() forKey:@"uiLanguage"];
     [self rebuildNavigationTitles];
     [self buildPage];
@@ -856,13 +861,12 @@ static NSString* permission_button_title(NSInteger state) {
         ascolto_local_models_snapshot_t snapshot; ascolto_local_models_snapshot([self localModels], &snapshot);
         if (snapshot.revision != _localRevision || _lastLocalBusy != [values[@"busy"] boolValue]) [self renderLocalModels];
     }
-    _archiveLocation.stringValue = values[@"output"] ?: @"";
+    _archiveLocation.stringValue = display_path(values[@"output"]);
     [self.sidebar setNeedsDisplay:YES];
     [self.page setNeedsDisplay:YES];
     [self refreshShellBadge];
     if (_calls && [self callsCategory]) [_calls refreshSetup];
     _monitoring.state = [values[@"automatic"] boolValue]; _saveAudio.state = [values[@"saveAudio"] boolValue];
-    _legacy.state = [values[@"cloudRecap"] boolValue]; _legacyTTS.state = [values[@"tts"] boolValue];
     if (!_nativeMenuTracking) {
         for (NSPopUpButton* popup in _nativePopups) {
             NSMenu* menu = values[popup.identifier];
@@ -872,18 +876,35 @@ static NSString* permission_button_title(NSInteger state) {
         }
     }
     BOOL enabled = ![values[@"busy"] boolValue];
-    _monitoring.enabled = enabled; _saveAudio.enabled = enabled; _legacy.enabled = enabled; _legacyTTS.enabled = enabled;
-    NSButton* buttons[] = { _microphonePermissionButton, _audioPermissionButton, _accessibilityPermissionButton, _calendarPermissionButton };
-    NSInteger states[] = { [values[@"microphonePermission"] integerValue], [values[@"audioCapturePermission"] integerValue],
-                           [values[@"accessibilityPermission"] integerValue], [values[@"calendarPermission"] integerValue] };
-    for (NSUInteger index = 0; index < 4; index++) {
-        if (!buttons[index]) continue;
-        buttons[index].title = permission_button_title(states[index]);
-        ((AscoltoButton*)buttons[index]).style = states[index] == ASCOLTO_PERMISSION_GRANTED ? AscoltoButtonStyleText : AscoltoButtonStylePlain;
-        [(AscoltoButton*)buttons[index] setTitle:buttons[index].title];
-        buttons[index].enabled = enabled && states[index] != ASCOLTO_PERMISSION_GRANTED;
+    _monitoring.enabled = enabled; _saveAudio.enabled = enabled;
+    for (NSDictionary* row in _permissionRows) {
+        NSString* key = row[@"key"];
+        BOOL required = [row[@"required"] boolValue];
+        NSInteger state = [values[key] integerValue];
+        BOOL granted = state == ASCOLTO_PERMISSION_GRANTED;
+        NSString* status = granted ? ASTR(@"Granted") : required ? ASTR(@"Missing") : ASTR(@"Inactive");
+        AscoltoTone tone = granted ? AscoltoToneSuccess : required ? AscoltoToneRequired : AscoltoToneOptional;
+        NSString* symbol = granted ? @"checkmark.circle.fill" : required ? @"xmark.circle.fill" : @"minus.circle.fill";
+        NSTextField* label = row[@"status"];
+        NSImageView* icon = row[@"icon"];
+        AscoltoButton* button = row[@"button"];
+        label.stringValue = status;
+        label.textColor = [AscoltoTheme toneInk:tone];
+        icon.image = [AscoltoTheme symbolNamed:symbol pointSize:13 weight:NSFontWeightSemibold];
+        icon.contentTintColor = [AscoltoTheme toneInk:tone];
+        icon.accessibilityLabel = status;
+        button.hidden = granted;
+        button.enabled = enabled;
+        ((AscoltoButton*)button).style = required ? AscoltoButtonStylePrimary : AscoltoButtonStylePlain;
+        [(AscoltoButton*)button setTitle:ASTR(@"Allow")];
     }
 }
 @end
+
+/* Path shown in General: the home folder is implied instead of repeated. */
+static NSString* display_path(NSString* path) {
+    NSString* display = [path ?: @"" stringByAbbreviatingWithTildeInPath];
+    return [display hasPrefix:@"~/"] ? [display substringFromIndex:2] : display;
+}
 
 #include "settings_pages.inc"

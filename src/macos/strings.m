@@ -13,14 +13,18 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"Call folder": @"Cartella delle call",
             @"Audio, transcripts, recaps and live translations.": @"Audio, trascrizioni, riassunti e traduzioni live.",
             @"Change…": @"Cambia",
+            @"Change": @"Cambia",
             @"Change folder…": @"Cambia cartella",
             @"Open folder…": @"Apri cartella",
             @"Open Settings…": @"Impostazioni…",
             @"Allow…": @"Consenti…",
             @"Automatic monitoring": @"Monitoraggio automatico",
             @"Microphone activity from call apps starts recording. The menu bar stays the main shortcut.": @"Ascolto rileva le call dalle app di comunicazione e avvia la registrazione. La menu bar resta la scorciatoia principale.",
+            @"Starts recording when it detects a call": @"Avvia la registrazione quando rileva una call",
             @"Start automatically": @"Avvia automaticamente",
             @"Show introduction again": @"Rivedi introduzione",
+            @"Introduction": @"Introduzione",
+            @"Review the initial steps": @"Rivedi i passaggi iniziali",
             @"Auto-detect picks the language of each turn. Language packs are managed by macOS.": @"L’auto-detect sceglie la lingua di ogni turno. I pacchetti lingua sono gestiti da macOS.",
             @"Live panel": @"Pannello live",
             @"Call audio": @"Audio delle call",
@@ -130,6 +134,7 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"In use": @"In uso",
             @"Not active": @"Non attiva",
             @"Not active (masculine)": @"Non attivo",
+            @"Inactive": @"Non attivo",
             @"Not configured": @"Non configurati",
             @"Granted": @"Concesso",
             @"Not granted": @"Non concesso",
@@ -334,10 +339,20 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             /* Settings additions */
             @"Language of the interface": @"Lingua dell’interfaccia",
             @"Italian and English. Follows the system language.": @"Italiano e inglese. Segue la lingua di sistema.",
+            @"Italian and English": @"Italiano e inglese",
             @"Italian": @"Italiano",
             @"English": @"Inglese",
             @"Follow the system language": @"Segui la lingua di sistema",
+            @"Follow system": @"Come il sistema",
             @"Changes apply immediately": @"Le modifiche sono immediate",
+            /* Permission page */
+            @"Necessary": @"Necessario",
+            @"Optional": @"Facoltativo",
+            @"Missing": @"Manca",
+            @"Transcribes your voice during the call.": @"Serve per trascrivere la tua voce durante la call.",
+            @"Hears the other participants and tells them apart from you.": @"Serve per sentire gli altri partecipanti e distinguerli da te.",
+            @"Reads the call window title to name it.": @"Legge il titolo della finestra della call per darle un nome.",
+            @"Adds title and participants from your calendar to the transcript.": @"Aggiunge titolo e partecipanti dal tuo calendario alla trascrizione.",
             /* Permissions and states */
             @"Not determined": @"Non richiesto",
             @"Denied": @"Negato",
@@ -394,7 +409,7 @@ void AscoltoSetUILanguage(NSString* code) {
 BOOL AscoltoFollowsSystemLanguage(void) { return [gPreference isEqual:@"system"]; }
 
 void AscoltoSetFollowSystemLanguage(BOOL follow) {
-    if (follow) gPreference = @"system";
+    if (follow) { gPreference = @"system"; gLanguage = nil; }
     else gPreference = AscoltoUILanguage();
 }
 

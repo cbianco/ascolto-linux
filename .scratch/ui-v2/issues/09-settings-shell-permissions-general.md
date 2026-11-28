@@ -1,6 +1,6 @@
 # 09: Settings shell with Permissions and General
 
-Status: ready-for-agent
+Status: done
 Blocked by: 02, 08
 Spec: ../spec.md
 

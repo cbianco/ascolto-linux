@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #import "../src/macos/settings.h"
+#import "../src/macos/theme.h"
 #include <math.h>
 #include "ascolto.h"
 #include "ascolto/local_stt.h"
@@ -70,6 +71,223 @@ static BOOL containsLabel(NSView *view, NSString *text) {
     return NO;
 }
 
+static NSArray<NSView *> *allViews(NSView *root) {
+    NSMutableArray *views = [NSMutableArray array];
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
+    while (stack.count) {
+        NSView *view = stack.lastObject;
+        [stack removeLastObject];
+        [views addObject:view];
+        for (NSView *child in view.subviews) [stack addObject:child];
+    }
+    return views;
+}
+
+static NSView *viewWithIdentifier(NSView *root, NSString *identifier) {
+    for (NSView *view in allViews(root)) if ([view.identifier isEqual:identifier]) return view;
+    return nil;
+}
+
+static BOOL viewHasBackLink(NSView *root) {
+    for (NSView *view in allViews(root)) {
+        if (![view isKindOfClass:NSButton.class]) continue;
+        NSString *title = [(NSButton *)view title];
+        if ([title isEqual:@"Back"] || [title isEqual:@"Indietro"] || [title hasPrefix:@"‹"]) return YES;
+    }
+    return NO;
+}
+
+static BOOL viewHasLegacyControls(NSView *root) {
+    NSSet *legacyActions = [NSSet setWithArray:@[@"onToggleCloudRecap:", @"onToggleRecapTTS:", @"onRunLegacyRecap:"]];
+    for (NSView *view in allViews(root)) {
+        if ([view isKindOfClass:NSButton.class]) {
+            NSButton *button = (NSButton *)view;
+            if ([button.title.lowercaseString containsString:@"legacy"]) return YES;
+            if ([legacyActions containsObject:NSStringFromSelector(button.action)]) return YES;
+        }
+        if ([view isKindOfClass:NSTextField.class] &&
+            [[(NSTextField *)view stringValue].lowercaseString containsString:@"legacy"]) return YES;
+    }
+    return NO;
+}
+
+/* Required permissions are the two capture grants; the page status text and
+ * the sidebar badge must agree on how many are still missing. */
+static NSInteger missingRequiredPermissions(AscoltoSettingsWindow *controller) {
+    NSView *page = [controller valueForKey:@"page"];
+    NSInteger missing = 0;
+    for (NSString *key in @[@"microphonePermission", @"audioCapturePermission"]) {
+        NSTextField *status = (NSTextField *)viewWithIdentifier(page, [@"permissionStatus:" stringByAppendingString:key]);
+        if (![status.stringValue isEqual:@"Concesso"]) missing++;
+    }
+    return missing;
+}
+
+static NSInteger badgePermissionCount(AscoltoSettingsWindow *controller) {
+    NSView *badge = [controller valueForKey:@"settingsBadge"];
+    NSTextField *count = [controller valueForKey:@"settingsBadgeCount"];
+    return badge.hidden ? 0 : count.integerValue;
+}
+
+static void verifySettingsShell(AscoltoSettingsWindow *controller, NSString *directory,
+                                void (^setPermissions)(NSInteger, NSInteger, NSInteger, NSInteger)) {
+    NSArray *navigation = [controller valueForKey:@"navigationButtons"];
+    NSArray *identifiers = [navigation valueForKey:@"identifier"];
+    NSUInteger general = [identifiers indexOfObject:@"General"];
+    NSUInteger permissions = [identifiers indexOfObject:@"Permissions"];
+    NSCAssert(general != NSNotFound && permissions == general + 1,
+              @"Permissions is a settings page indented below Settings, right after General");
+    NSStackView *pageNavigation = [controller valueForKey:@"pageNavigation"];
+    NSView *sidebar = [controller valueForKey:@"sidebar"];
+    NSView *page = [controller valueForKey:@"page"];
+    NSTextField *subtitle = nil;
+    for (NSView *view in sidebar.subviews)
+        if ([view isKindOfClass:NSTextField.class] && [[(NSTextField *)view stringValue] isEqual:@"on this Mac"])
+            subtitle = (NSTextField *)view;
+
+    /* Italian previews of the two real pages built in this ticket. */
+    controller.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    setenv("ASCOLTO_UI_LANGUAGE", "it", 1);
+    AscoltoSetUILanguagePreference(@"system");
+    [controller setValue:@"General" forKey:@"category"];
+    [controller buildPage];
+    [controller.window makeKeyAndOrderFront:nil];
+    [controller.window.contentView layoutSubtreeIfNeeded];
+    [controller.window displayIfNeeded];
+    NSCAssert(!pageNavigation.hidden, @"Settings opens with its pages indented under Settings");
+    NSCAssert(!viewHasBackLink(page), @"Settings pages have no back link");
+    NSCAssert([subtitle.stringValue isEqual:@"sul Mac"], @"The sidebar stays identical in Settings");
+    NSString *generalPNG = [directory stringByAppendingPathComponent:@"settings-it-general.png"];
+    NSCAssert([windowPNG(controller) writeToFile:generalPNG atomically:YES], @"Italian General preview must render");
+    NSCAssert(containsLabel(page, @"Lingua dell’interfaccia") && containsLabel(page, @"Cartella delle call") &&
+              containsLabel(page, @"Monitoraggio automatico") && containsLabel(page, @"Introduzione"),
+              @"General holds language, call folder, monitoring and introduction");
+    NSPopUpButton *language = (NSPopUpButton *)viewWithIdentifier(page, @"interfaceLanguage");
+    NSCAssert(language.numberOfItems == 3 && [language.titleOfSelectedItem isEqual:@"Come il sistema"],
+              @"General offers system, Italian and English, defaulting to the system language");
+    NSSwitch *monitoring = (NSSwitch *)viewWithIdentifier(page, @"automaticMonitoring");
+    NSCAssert(monitoring.state == NSControlStateValueOn, @"General reflects the saved automatic monitoring preference");
+    NSCAssert(!viewHasLegacyControls(page), @"General has no legacy controls");
+
+    /* Choosing a language persists it and rebuilds the sidebar copy. */
+    unsetenv("ASCOLTO_UI_LANGUAGE");
+    NSMenuItem *italian = nil;
+    for (NSMenuItem *item in language.itemArray) if ([item.representedObject isEqual:@"it"]) italian = item;
+    NSCAssert(italian != nil, @"General exposes an Italian choice");
+    [language selectItem:italian];
+    [NSApp sendAction:language.action to:language.target from:language];
+    NSCAssert([AscoltoUILanguagePreference() isEqual:@"it"], @"The interface language choice is persisted");
+    NSPopUpButton *chosen = (NSPopUpButton *)viewWithIdentifier(page, @"interfaceLanguage");
+    NSCAssert([chosen.titleOfSelectedItem isEqual:@"Italiano"], @"The saved language is shown after rebuilding the page");
+    NSMenuItem *system = nil;
+    for (NSMenuItem *item in chosen.itemArray) if ([item.representedObject isEqual:@"system"]) system = item;
+    [chosen selectItem:system];
+    [NSApp sendAction:chosen.action to:chosen.target from:chosen];
+    NSCAssert(AscoltoFollowsSystemLanguage() && [AscoltoUILanguagePreference() isEqual:@"system"], @"Following the system language stays a saved choice");
+    setenv("ASCOLTO_UI_LANGUAGE", "it", 1);
+
+    setPermissions(ASCOLTO_PERMISSION_GRANTED, ASCOLTO_PERMISSION_NOT_DETERMINED,
+                   ASCOLTO_PERMISSION_NOT_DETERMINED, ASCOLTO_PERMISSION_NOT_DETERMINED);
+    [controller setValue:@"Permissions" forKey:@"category"];
+    [controller buildPage];
+    [controller.window.contentView layoutSubtreeIfNeeded];
+    [controller.window displayIfNeeded];
+    NSCAssert(!pageNavigation.hidden, @"Permissions stays indented under Settings");
+    NSCAssert(!viewHasBackLink(page), @"Permissions has no back link");
+    NSCAssert(containsLabel(page, @"Permessi") && containsLabel(page, @"Necessario") && containsLabel(page, @"Facoltativo"),
+              @"Permissions lists necessary and optional grants");
+    NSCAssert(!containsLabel(page, @"Completa la configurazione"), @"Permissions has no summary banner");
+    NSString *permissionsPNG = [directory stringByAppendingPathComponent:@"settings-it-permissions.png"];
+    NSCAssert([windowPNG(controller) writeToFile:permissionsPNG atomically:YES], @"Italian Permissions preview must render");
+
+    /* Status is carried by shape and text, not colour alone. */
+    NSTextField *micStatus = (NSTextField *)viewWithIdentifier(page, @"permissionStatus:microphonePermission");
+    NSTextField *audioStatus = (NSTextField *)viewWithIdentifier(page, @"permissionStatus:audioCapturePermission");
+    NSTextField *axStatus = (NSTextField *)viewWithIdentifier(page, @"permissionStatus:accessibilityPermission");
+    NSTextField *calendarStatus = (NSTextField *)viewWithIdentifier(page, @"permissionStatus:calendarPermission");
+    NSImageView *micIcon = (NSImageView *)viewWithIdentifier(page, @"permissionStatusIcon:microphonePermission");
+    NSImageView *audioIcon = (NSImageView *)viewWithIdentifier(page, @"permissionStatusIcon:audioCapturePermission");
+    NSImageView *axIcon = (NSImageView *)viewWithIdentifier(page, @"permissionStatusIcon:accessibilityPermission");
+    NSCAssert([micStatus.stringValue isEqual:@"Concesso"] && micIcon.image, @"Granted microphone reads as granted");
+    NSCAssert([audioStatus.stringValue isEqual:@"Manca"] && audioIcon.image, @"Missing system audio reads as missing");
+    NSCAssert([axStatus.stringValue isEqual:@"Non attivo"] && axIcon.image, @"An optional grant reads as not active");
+    NSCAssert([calendarStatus.stringValue isEqual:@"Non attivo"], @"Calendar reads as not active");
+    NSCAssert(![micIcon.image isEqual:audioIcon.image] && ![audioIcon.image isEqual:axIcon.image],
+              @"Each status has a distinct icon shape");
+    NSCAssert([micIcon.accessibilityLabel isEqual:@"Concesso"], @"The status icon repeats its text for VoiceOver");
+    NSCAssert([micStatus.stringValue isEqual:@"Concesso"] && badgePermissionCount(controller) == 1,
+              @"One required permission missing matches the badge");
+    NSCAssert(missingRequiredPermissions(controller) == badgePermissionCount(controller),
+              @"Required-permission count matches the badge");
+
+    AscoltoButton *micButton = (AscoltoButton *)viewWithIdentifier(page, @"permissionAction:microphonePermission");
+    AscoltoButton *audioButton = (AscoltoButton *)viewWithIdentifier(page, @"permissionAction:audioCapturePermission");
+    AscoltoButton *axButton = (AscoltoButton *)viewWithIdentifier(page, @"permissionAction:accessibilityPermission");
+    NSCAssert(micButton.hidden, @"A granted permission has no action");
+    NSCAssert(!audioButton.hidden && [audioButton.title isEqual:@"Consenti"] && audioButton.enabled,
+              @"A missing required permission offers consent");
+    NSCAssert(!axButton.hidden && [axButton.title isEqual:@"Consenti"] && axButton.style == AscoltoButtonStylePlain,
+              @"An optional permission offers a quiet action");
+    NSCAssert(audioButton.style == AscoltoButtonStylePrimary, @"The missing required action is the primary one");
+    NSCAssert(audioButton.action == NSSelectorFromString(@"onRequestSysAudioPermission:") &&
+              micButton.action == NSSelectorFromString(@"onMicrophonePrivacy:") &&
+              axButton.action == NSSelectorFromString(@"onRequestAccessibility:"),
+              @"Permission rows keep their native request actions");
+
+    /* The count follows live state, and the badge follows it too. */
+    setPermissions(ASCOLTO_PERMISSION_GRANTED, ASCOLTO_PERMISSION_GRANTED,
+                   ASCOLTO_PERMISSION_GRANTED, ASCOLTO_PERMISSION_GRANTED);
+    [controller buildPage];
+    NSCAssert(badgePermissionCount(controller) == 0 && missingRequiredPermissions(controller) == 0,
+              @"With every grant allowed the badge disappears");
+    for (NSString *key in @[@"microphonePermission", @"audioCapturePermission", @"accessibilityPermission", @"calendarPermission"])
+        NSCAssert([((NSTextField *)viewWithIdentifier(page, [@"permissionStatus:" stringByAppendingString:key])).stringValue isEqual:@"Concesso"],
+                  @"Every granted permission reads as granted");
+
+    setPermissions(ASCOLTO_PERMISSION_NOT_DETERMINED, ASCOLTO_PERMISSION_DENIED,
+                   ASCOLTO_PERMISSION_NOT_DETERMINED, ASCOLTO_PERMISSION_DENIED);
+    [controller buildPage];
+    NSCAssert(badgePermissionCount(controller) == 2 && missingRequiredPermissions(controller) == 2,
+              @"Both missing required permissions are counted");
+    NSTextField *micMissing = (NSTextField *)viewWithIdentifier(page, @"permissionStatus:microphonePermission");
+    NSTextField *audioDenied = (NSTextField *)viewWithIdentifier(page, @"permissionStatus:audioCapturePermission");
+    NSCAssert([micMissing.stringValue isEqual:@"Manca"] && [audioDenied.stringValue isEqual:@"Manca"],
+              @"Undetermined and denied required grants are both shown as missing");
+
+    /* The badge moves from Settings to Permissions while Settings is open. */
+    NSView *badge = [controller valueForKey:@"settingsBadge"];
+    [sidebar layoutSubtreeIfNeeded];
+    NSRect settingsRect = [(NSButton *)navigation[1] convertRect:((NSButton *)navigation[1]).bounds toView:sidebar];
+    NSButton *permissionsButton = nil;
+    for (NSButton *button in navigation) if ([button.identifier isEqual:@"Permissions"]) permissionsButton = button;
+    NSRect permissionsRect = [permissionsButton convertRect:permissionsButton.bounds toView:sidebar];
+    NSRect badgeRect = [badge convertRect:badge.bounds toView:sidebar];
+    NSCAssert(permissionsButton && fabs(NSMidY(badgeRect) - NSMidY(permissionsRect)) < 2,
+              @"In Settings the permission badge sits on the Permissions row");
+    [controller setValue:@"Call" forKey:@"category"];
+    [controller buildPage];
+    [controller.window.contentView layoutSubtreeIfNeeded];
+    [sidebar layoutSubtreeIfNeeded];
+    badgeRect = [badge convertRect:badge.bounds toView:sidebar];
+    NSCAssert(fabs(NSMidY(badgeRect) - NSMidY(settingsRect)) < 4,
+              @"On Call the permission badge sits on the Settings row");
+
+    /* No settings page still exposes the legacy cloud flow. */
+    setenv("ASCOLTO_UI_LANGUAGE", "en", 1);
+    for (NSString *category in @[@"General", @"Permissions", @"AI providers", @"Transcription", @"Live translation", @"Recording", @"Storage"]) {
+        [controller setValue:category forKey:@"category"];
+        [controller buildPage];
+        NSCAssert(!viewHasLegacyControls([controller valueForKey:@"page"]),
+                  @"Settings keeps no legacy cloud controls");
+    }
+    AscoltoSetUILanguagePreference(@"system");
+    [NSUserDefaults.standardUserDefaults setObject:@"system" forKey:@"uiLanguage"];
+    setPermissions(ASCOLTO_PERMISSION_GRANTED, ASCOLTO_PERMISSION_NOT_DETERMINED,
+                   ASCOLTO_PERMISSION_GRANTED, ASCOLTO_PERMISSION_DENIED);
+    [controller setValue:@"General" forKey:@"category"];
+    [controller buildPage];
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc != 2) return 2;
@@ -98,10 +316,12 @@ int main(int argc, const char **argv) {
         for(int i=0;i<ASCOLTO_LOCAL_MODEL_COUNT;i++){snprintf(localModels.models[i].id,40,"%s",ids[i]);snprintf(localModels.models[i].name,80,"%s",names[i]);snprintf(localModels.models[i].description,160,"%s",descriptions[i]);snprintf(localModels.models[i].hint,64,"%s",hints[i]);localModels.models[i].state=i?ASCOLTO_MODEL_MISSING:ASCOLTO_MODEL_INCLUDED;localModels.models[i].selected=i==0;localModels.models[i].bytes=i==1?574041195ULL:i==2?940663680ULL:i==3?4703112789ULL:i==4?36675056006ULL:i==5?67496016428ULL:0;}
         __block NSInteger microphonePermission = ASCOLTO_PERMISSION_GRANTED;
         __block NSInteger audioPermission = ASCOLTO_PERMISSION_NOT_DETERMINED;
+        __block NSInteger accessibilityPermission = ASCOLTO_PERMISSION_GRANTED;
+        __block NSInteger calendarPermission = ASCOLTO_PERMISSION_DENIED;
         AscoltoSettingsWindow *controller = [[AscoltoSettingsWindow alloc] initWithOptions:^NSDictionary* {
             return @{@"localModelsFixture":[NSData dataWithBytes:&localModels length:sizeof(localModels)], @"config": @"/tmp/ascolto-settings-preview/config.json", @"output": @"~/Documents/Ascolto", @"automatic": @YES, @"saveAudio": @YES, @"cloudRecap": @NO, @"tts": @NO, @"busy": @NO,
                      @"microphonePermission": @(microphonePermission), @"audioCapturePermission": @(audioPermission),
-                     @"accessibilityPermission": @(ASCOLTO_PERMISSION_GRANTED), @"calendarPermission": @(ASCOLTO_PERMISSION_DENIED),
+                     @"accessibilityPermission": @(accessibilityPermission), @"calendarPermission": @(calendarPermission),
                      @"languageMenu": menu(@"Language"), @"speakersMenu": menu(@"Speakers"), @"micMenu": menu(@"Microphone"), @"sysMenu": menu(@"Call audio")};
         } target:target];
         NSCAssert([[controller valueForKey:@"category"] isEqual:@"Call"], @"The shared window opens on Call, not on Home");
@@ -116,7 +336,7 @@ int main(int argc, const char **argv) {
         for (NSString *appearanceName in @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) {
             controller.window.appearance = [NSAppearance appearanceNamed:appearanceName];
             NSString *theme = [appearanceName isEqual:NSAppearanceNameAqua] ? @"light" : @"dark";
-            for (NSString *category in @[@"General", @"AI providers", @"Transcription", @"Live translation", @"Recording", @"Storage"]) {
+            for (NSString *category in @[@"General", @"Permissions", @"AI providers", @"Transcription", @"Live translation", @"Recording", @"Storage"]) {
                 NSArray *providers = [category isEqual:@"AI providers"] ? @[@"opencode-zen", @"opencode-go", @"openrouter", @"openai"] : @[@"opencode-zen"];
                 for (NSString *provider in providers) {
                     [controller setValue:category forKey:@"category"]; [controller setValue:provider forKey:@"provider"];
@@ -138,19 +358,15 @@ int main(int argc, const char **argv) {
                             [controller setValue:fixture forKey:@"settings"];
                         }
                         if ([category isEqual:@"General"]) {
-                            NSButton *mic = [controller valueForKey:@"microphonePermissionButton"];
-                            NSButton *audio = [controller valueForKey:@"audioPermissionButton"];
-                            NSButton *ax = [controller valueForKey:@"accessibilityPermissionButton"];
-                            NSButton *calendar = [controller valueForKey:@"calendarPermissionButton"];
-                            NSCAssert([mic.title isEqual:@"Granted"] && !mic.enabled, @"Granted microphone must be shown as allowed");
-                            NSCAssert([audio.title isEqual:@"Allow…"] && audio.enabled, @"Undetermined call audio must stay actionable");
-                            NSCAssert([ax.title isEqual:@"Granted"] && !ax.enabled, @"Granted accessibility must be shown as allowed");
-                            NSCAssert([calendar.title isEqual:@"Open Settings…"] && calendar.enabled, @"Denied calendar must link to settings");
-                            NSCAssert(mic.action == NSSelectorFromString(@"onMicrophonePrivacy:") &&
-                                      audio.action == NSSelectorFromString(@"onRequestSysAudioPermission:") &&
-                                      ax.action == NSSelectorFromString(@"onRequestAccessibility:") &&
-                                      calendar.action == NSSelectorFromString(@"onRequestCalendar:"),
-                                      @"Permission buttons must keep their native request actions");
+                            NSPopUpButton *language = (NSPopUpButton *)viewWithIdentifier([controller valueForKey:@"page"], @"interfaceLanguage");
+                            NSSwitch *monitoring = (NSSwitch *)viewWithIdentifier([controller valueForKey:@"page"], @"automaticMonitoring");
+                            NSButton *change = (NSButton *)viewWithIdentifier([controller valueForKey:@"page"], @"changeCallFolder");
+                            NSButton *introduction = (NSButton *)viewWithIdentifier([controller valueForKey:@"page"], @"showIntroduction");
+                            NSCAssert(language && language.numberOfItems == 3, @"General holds the interface language choice");
+                            NSCAssert(monitoring && monitoring.state == NSControlStateValueOn, @"General holds automatic monitoring");
+                            NSCAssert(change.action == NSSelectorFromString(@"onChangeOutputFolder:"), @"General changes the call folder");
+                            NSCAssert(introduction.action == NSSelectorFromString(@"onShowOnboarding:"), @"General replays the introduction");
+                            NSCAssert(!viewHasLegacyControls([controller valueForKey:@"page"]), @"General has no legacy controls");
                         }
                     }];
                 }
@@ -233,7 +449,7 @@ int main(int argc, const char **argv) {
         }
         NSArray *navigation = [controller valueForKey:@"navigationButtons"];
         NSArray *identifiers = [navigation valueForKey:@"identifier"];
-        NSCAssert(navigation.count == 8, @"Sidebar holds Call, Settings and the six settings pages");
+        NSCAssert(navigation.count == 9, @"Sidebar holds Call, Settings and the seven settings pages");
         NSCAssert(![identifiers containsObject:@"Home"], @"There is no Home destination");
         NSCAssert([identifiers containsObject:@"Call"] && [identifiers containsObject:@"Settings"], @"Call and Settings are the top level");
         NSCAssert([[controller valueForKey:@"category"] isEqual:@"Call"], @"The window opens on Call");
@@ -276,6 +492,11 @@ int main(int argc, const char **argv) {
         [controller refreshNativeValues];
         [calls performSelector:@selector(refreshSetup)];
 
+        verifySettingsShell(controller, directory, ^(NSInteger mic, NSInteger audio, NSInteger ax, NSInteger calendar) {
+            microphonePermission = mic; audioPermission = audio;
+            accessibilityPermission = ax; calendarPermission = calendar;
+        });
+
         [controller setValue:@"General" forKey:@"category"];
         [controller buildPage];
         NSCAssert(!pageNavigation.hidden, @"Settings pages are indented under Settings while one is open");
@@ -294,7 +515,7 @@ int main(int argc, const char **argv) {
         placeholder = search.placeholderAttributedString.string ?: search.placeholderString;
         NSCAssert([placeholder isEqual:@"Search calls"], @"English copy follows the selected interface language");
         [controller.window orderOut:nil];
-        puts("Native AppKit Settings preview: PASS (all categories, provider profiles, Call shell, banner/badge, IT/EN, light/dark; no credentials or network)");
+        puts("Native AppKit Settings preview: PASS (all categories, provider profiles, Call shell, banner/badge, Permissions statuses and badge count, General language/folder/monitoring/introduction, IT/EN, light/dark; no legacy controls, credentials or network)");
     }
     return 0;
 }

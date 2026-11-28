@@ -58,15 +58,19 @@ native GTK adapter, not a complete live GNOME Shell session.
 The menu bar stays short: state header, start/stop, `Traduzione live`, `Apri
 Ascolto`, the latest phrase, the local queue, Activity, Settings and Quit.
 Archive and permission recovery actions live in one submenu. One native app
-window contains Call, Activity & diagnostics, General, AI providers,
+window contains Call, Activity & diagnostics, General, Permissions, AI providers,
 Transcription, Live translation, Recording, and Storage. Menu shortcuts select a
 section of that same window. Call is the landing section and there is no Home
 destination; macOS remembers the last section while the window stays open.
 `ASCOLTO_OPEN_SECTION` and `ASCOLTO_ONBOARDING_STEP`
 open a section or wizard step for previews. The interface follows the system
-language (Italian or English) and can be pinned from General. Existing language,
-speaker, keywords, source-device, audio archive, and legacy cloud controls remain
-available; their labels are still English pending the copy migration.
+language (Italian or English) and can be pinned from General. Permissions is its
+own page: necessary and optional grants carry a status by icon shape and text,
+and its missing required count matches the sidebar badge. General holds the
+interface language, the call folder, automatic monitoring and the introduction.
+Existing language, speaker, keywords, source-device and audio archive controls
+remain available; the retired legacy cloud flow has no UI. Their labels are
+still English pending the copy migration.
 
 AI provider setup is shared by both native adapters through
 `scripts/ai_providers.py`, with one JSON request on stdin and a sanitized JSON

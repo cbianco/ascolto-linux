@@ -109,62 +109,160 @@ static const CGFloat MainWidth = 468, SideWidth = 256, CardPad = 20;
     return popup;
 }
 
-- (NSButton*)permissionRow:(NSString*)name symbolState:(NSInteger)state selector:(SEL)selector in:(NSView*)card y:(CGFloat*)y {
-    BOOL granted = state == ASCOLTO_PERMISSION_GRANTED;
-    NSView* badge = [AscoltoTheme statusBadge:granted ? AscoltoToneSuccess : AscoltoToneOptional symbol:granted ? @"checkmark" : @"exclamationmark"];
-    badge.translatesAutoresizingMaskIntoConstraints = YES;
-    badge.frame = NSMakeRect(CardPad, *y + 1, 26, 26);
-    [card addSubview:badge];
-    [self text:ASTR(name) in:card x:CardPad + 36 y:*y + 6 width:card.frame.size.width - 2 * CardPad - 36 - 108 size:12.5 weight:NSFontWeightRegular color:AscoltoTheme.ink];
-    AscoltoButton* button = [self pageButton:@"" style:AscoltoButtonStylePlain target:_actionTarget action:selector in:card
-        frame:NSMakeRect(card.frame.size.width - CardPad - 108, *y, 108, 28)];
-    button.accessibilityLabel = ASTR(name);
-    *y += 36;
-    return button;
+- (CGFloat)generalRow:(NSString*)title note:(NSString*)note detail:(NSTextField**)detail control:(NSView*)control in:(NSView*)card y:(CGFloat)y {
+    CGFloat width = card.frame.size.width - 2 * CardPad;
+    CGFloat controlWidth = NSWidth(control.frame);
+    NSTextField* heading = [self text:title in:card x:CardPad y:y + 18 width:width - controlWidth - 28 size:15 weight:NSFontWeightSemibold color:AscoltoTheme.ink];
+    NSTextField* sub = [self text:note in:card x:CardPad y:NSMaxY(heading.frame) + 3 width:width - controlWidth - 28 size:12 weight:NSFontWeightRegular color:AscoltoTheme.muted];
+    if (detail) *detail = sub;
+    control.frame = NSMakeRect(card.frame.size.width - CardPad - controlWidth, y + (78 - NSHeight(control.frame)) / 2, controlWidth, NSHeight(control.frame));
+    [card addSubview:control];
+    return y + 78;
+}
+
+- (void)rowRuleIn:(NSView*)card y:(CGFloat)y {
+    NSView* rule = [AscoltoTheme ruleView];
+    rule.frame = NSMakeRect(CardPad, y, card.frame.size.width - 2 * CardPad, 1);
+    [card addSubview:rule];
 }
 
 - (void)buildGeneral {
     NSDictionary* values = _options();
     NSView* root = [self beginPage:@"General"];
-    CGFloat main = 440, sideWidth = PageWidth - main - ColumnGap, side = PageMargin + main + ColumnGap, top = 100;
+    NSView* card = [self card:root x:PageMargin y:100 width:PageWidth];
+    CGFloat y = 8;
 
-    NSView* language = [self card:root x:PageMargin y:top width:main];
-    CGFloat y = [self title:ASTR(@"Language of the interface") in:language y:CardPad];
-    y = [self note:ASTR(@"Italian and English. Follows the system language.") in:language y:y];
-    NSSegmentedControl* choice = [NSSegmentedControl segmentedControlWithLabels:@[ASTR(@"Italian"), ASTR(@"English")] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(selectInterfaceLanguage:)];
-    choice.frame = NSMakeRect(CardPad, y, 220, 28);
-    choice.selectedSegment = [AscoltoUILanguage() isEqual:@"it"] ? 0 : 1;
-    choice.identifier = @"interfaceLanguage";
-    [language addSubview:choice];
-    y += 42;
-    NSButton* follow = [self switchRow:ASTR(@"Follow the system language") in:language y:&y target:self action:@selector(toggleFollowSystemLanguage:) on:AscoltoFollowsSystemLanguage()];
-    follow.identifier = @"followSystemLanguage";
-    CGFloat left = [self closeCard:language at:y] + ColumnGap;
+    NSPopUpButton* language = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 178, 28) pullsDown:NO];
+    NSArray* languages = @[@[@"system", @"Follow system"], @[@"it", @"Italian"], @[@"en", @"English"]];
+    NSString* preference = AscoltoUILanguagePreference();
+    for (NSArray* entry in languages) {
+        [language addItemWithTitle:ASTR(entry[1])];
+        language.lastItem.representedObject = entry[0];
+        if ([entry[0] isEqual:preference]) [language selectItem:language.lastItem];
+    }
+    language.identifier = @"interfaceLanguage";
+    language.target = self;
+    language.action = @selector(selectInterfaceLanguagePreference:);
+    language.accessibilityLabel = ASTR(@"Language of the interface");
+    y = [self generalRow:ASTR(@"Language of the interface") note:ASTR(@"Italian and English") detail:NULL control:language in:card y:y];
+    [self rowRuleIn:card y:y];
 
-    NSView* folder = [self card:root x:PageMargin y:left width:main];
-    y = [self title:ASTR(@"Call folder") in:folder y:CardPad];
-    _archiveLocation = [self text:values[@"output"] in:folder x:CardPad y:y width:main - 2 * CardPad size:12.5 weight:NSFontWeightRegular color:AscoltoTheme.ink];
-    _archiveLocation.selectable = YES;
-    y = NSMaxY(_archiveLocation.frame) + 8;
-    y = [self note:ASTR(@"Audio, transcripts, recaps and live translations.") in:folder y:y];
-    [self pageButton:ASTR(@"Change…") style:AscoltoButtonStylePlain target:_actionTarget action:@selector(onChangeOutputFolder:) in:folder frame:NSMakeRect(CardPad, y, 110, 30)];
-    left = [self closeCard:folder at:y + 38] + ColumnGap;
+    NSString* display = display_path(values[@"output"]);
+    AscoltoButton* change = [AscoltoButton title:ASTR(@"Change") style:AscoltoButtonStylePlain target:_actionTarget action:@selector(onChangeOutputFolder:)];
+    change.frame = NSMakeRect(0, 0, 98, 32);
+    change.identifier = @"changeCallFolder";
+    change.accessibilityLabel = ASTR(@"Change");
+    NSTextField* folderPath = nil;
+    y = [self generalRow:ASTR(@"Call folder") note:display detail:&folderPath control:change in:card y:y];
+    _archiveLocation = folderPath;
+    [self rowRuleIn:card y:y];
 
-    NSView* permissions = [self card:root x:side y:top width:sideWidth];
-    y = [self title:ASTR(@"Permissions") in:permissions y:CardPad] + 4;
-    _microphonePermissionButton = [self permissionRow:@"Microphone" symbolState:[values[@"microphonePermission"] integerValue] selector:@selector(onMicrophonePrivacy:) in:permissions y:&y];
-    _audioPermissionButton = [self permissionRow:@"System audio" symbolState:[values[@"audioCapturePermission"] integerValue] selector:@selector(onRequestSysAudioPermission:) in:permissions y:&y];
-    _accessibilityPermissionButton = [self permissionRow:@"Accessibility" symbolState:[values[@"accessibilityPermission"] integerValue] selector:@selector(onRequestAccessibility:) in:permissions y:&y];
-    _calendarPermissionButton = [self permissionRow:@"Calendar" symbolState:[values[@"calendarPermission"] integerValue] selector:@selector(onRequestCalendar:) in:permissions y:&y];
-    CGFloat right = [self closeCard:permissions at:y] + ColumnGap;
+    NSSwitch* monitoring = [[NSSwitch alloc] initWithFrame:NSZeroRect];
+    monitoring.state = [values[@"automatic"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+    monitoring.target = _actionTarget;
+    monitoring.action = @selector(onToggleAutoTrigger:);
+    monitoring.identifier = @"automaticMonitoring";
+    monitoring.accessibilityLabel = ASTR(@"Automatic monitoring");
+    [monitoring sizeToFit];
+    _monitoring = monitoring;
+    y = [self generalRow:ASTR(@"Automatic monitoring") note:ASTR(@"Starts recording when it detects a call") detail:NULL control:monitoring in:card y:y];
+    [self rowRuleIn:card y:y];
 
-    CGFloat bottom = MAX(left, right);
-    NSView* monitoring = [self card:root x:PageMargin y:bottom width:PageWidth];
-    y = [self title:ASTR(@"Automatic monitoring") in:monitoring y:CardPad];
-    y = [self note:ASTR(@"Microphone activity from call apps starts recording. The menu bar stays the main shortcut.") in:monitoring y:y];
-    _monitoring = [self switchRow:ASTR(@"Start automatically") in:monitoring y:&y target:_actionTarget action:@selector(onToggleAutoTrigger:) on:[values[@"automatic"] boolValue]];
-    [self pageButton:ASTR(@"Show introduction again") style:AscoltoButtonStylePlain target:_actionTarget action:@selector(onShowOnboarding:) in:monitoring frame:NSMakeRect(CardPad, y, 220, 30)];
-    [self endPage:root bottom:[self closeCard:monitoring at:y + 38]];
+    AscoltoButton* introduction = [AscoltoButton title:ASTR(@"Show") style:AscoltoButtonStylePlain target:_actionTarget action:@selector(onShowOnboarding:)];
+    introduction.frame = NSMakeRect(0, 0, 98, 32);
+    introduction.identifier = @"showIntroduction";
+    introduction.accessibilityLabel = ASTR(@"Review the initial steps");
+    y = [self generalRow:ASTR(@"Introduction") note:ASTR(@"Review the initial steps") detail:NULL control:introduction in:card y:y];
+    [self endPage:root bottom:[self closeCard:card at:y + 12]];
+}
+
+- (void)permissionRow:(NSString*)name key:(NSString*)key body:(NSString*)body required:(BOOL)required selector:(SEL)selector symbol:(NSString*)symbol in:(NSView*)card y:(CGFloat*)y separator:(BOOL)separator {
+    CGFloat cardWidth = card.frame.size.width;
+    AscoltoFillView* tile = [[AscoltoFillView alloc] initWithFrame:NSMakeRect(CardPad, *y + 20, 40, 40)];
+    tile.fillColor = AscoltoTheme.subtle;
+    tile.cornerRadius = 10;
+    tile.topLeftOrigin = YES;
+    NSImageView* glyph = [[NSImageView alloc] initWithFrame:NSMakeRect(11, 11, 18, 18)];
+    glyph.image = [AscoltoTheme symbolNamed:symbol pointSize:16 weight:NSFontWeightMedium];
+    glyph.contentTintColor = AscoltoTheme.muted;
+    [tile addSubview:glyph];
+    [card addSubview:tile];
+
+    CGFloat statusX = cardWidth - CardPad - 98 - 24 - 90;
+    NSFont* nameFont = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
+    NSTextField* title = [self text:name in:card x:76 y:*y + 18 width:statusX - 96 size:15 weight:NSFontWeightSemibold color:AscoltoTheme.ink];
+    title.maximumNumberOfLines = 1;
+    NSSize nameSize = [name sizeWithAttributes:@{NSFontAttributeName: nameFont}];
+
+    NSString* need = required ? ASTR(@"Necessary") : ASTR(@"Optional");
+    NSTextField* needLabel = [NSTextField labelWithString:need];
+    needLabel.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold];
+    needLabel.textColor = AscoltoTheme.muted;
+    [needLabel sizeToFit];
+    AscoltoFillView* pill = [[AscoltoFillView alloc] initWithFrame:NSMakeRect(76 + ceil(nameSize.width) + 8, *y + 19, NSWidth(needLabel.frame) + 16, 20)];
+    pill.fillColor = AscoltoTheme.subtle;
+    pill.cornerRadius = 7;
+    pill.topLeftOrigin = YES;
+    pill.accessibilityRole = NSAccessibilityStaticTextRole;
+    pill.accessibilityLabel = need;
+    needLabel.frame = NSMakeRect(8, 4, NSWidth(needLabel.frame), NSHeight(needLabel.frame));
+    needLabel.backgroundColor = NSColor.clearColor;
+    needLabel.drawsBackground = NO;
+    [pill addSubview:needLabel];
+    [card addSubview:pill];
+
+    [self text:body in:card x:76 y:NSMaxY(title.frame) + 3 width:statusX - 96 size:12 weight:NSFontWeightRegular color:AscoltoTheme.muted];
+
+    NSTextField* statusLabel = [NSTextField labelWithString:@""];
+    statusLabel.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
+    statusLabel.identifier = [@"permissionStatus:" stringByAppendingString:key];
+    NSImageView* statusIcon = [[NSImageView alloc] initWithFrame:NSZeroRect];
+    statusIcon.identifier = [@"permissionStatusIcon:" stringByAppendingString:key];
+    [statusIcon.widthAnchor constraintEqualToConstant:16].active = YES;
+    [statusIcon.heightAnchor constraintEqualToConstant:16].active = YES;
+    NSStackView* status = [NSStackView stackViewWithViews:@[statusIcon, statusLabel]];
+    status.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    status.alignment = NSLayoutAttributeCenterY;
+    status.spacing = 6;
+    status.translatesAutoresizingMaskIntoConstraints = YES;
+    status.frame = NSMakeRect(statusX, *y + 29, 90, 20);
+    status.accessibilityRole = NSAccessibilityStaticTextRole;
+    [card addSubview:status];
+
+    AscoltoButton* button = [self pageButton:ASTR(@"Allow") style:required ? AscoltoButtonStylePrimary : AscoltoButtonStylePlain target:_actionTarget action:selector in:card
+        frame:NSMakeRect(cardWidth - CardPad - 98, *y + 24, 98, 32)];
+    button.identifier = [@"permissionAction:" stringByAppendingString:key];
+    button.accessibilityLabel = [NSString stringWithFormat:@"%@: %@", ASTR(@"Allow"), name];
+
+    [_permissionRows addObject:@{@"key": key, @"required": @(required), @"status": statusLabel, @"icon": statusIcon, @"button": button}];
+    if ([key isEqual:@"microphonePermission"]) _microphonePermissionButton = button;
+    else if ([key isEqual:@"audioCapturePermission"]) _audioPermissionButton = button;
+    else if ([key isEqual:@"accessibilityPermission"]) _accessibilityPermissionButton = button;
+    else if ([key isEqual:@"calendarPermission"]) _calendarPermissionButton = button;
+    if (separator) [self rowRuleIn:card y:*y + 80];
+    *y += 80;
+}
+
+- (void)buildPermissions {
+    NSView* root = [self beginPage:@"Permissions"];
+    NSView* card = [self card:root x:PageMargin y:100 width:PageWidth];
+    NSArray* definitions = @[
+        @[@{@"key": @"microphonePermission", @"name": @"Microphone", @"body": @"Transcribes your voice during the call.", @"required": @YES, @"action": @"onMicrophonePrivacy:", @"symbol": @"mic.fill"},
+          @{@"key": @"audioCapturePermission", @"name": @"System audio", @"body": @"Hears the other participants and tells them apart from you.", @"required": @YES, @"action": @"onRequestSysAudioPermission:", @"symbol": @"speaker.wave.2.fill"}],
+        @[@{@"key": @"accessibilityPermission", @"name": @"Accessibility", @"body": @"Reads the call window title to name it.", @"required": @NO, @"action": @"onRequestAccessibility:", @"symbol": @"figure.stand"},
+          @{@"key": @"calendarPermission", @"name": @"Calendar", @"body": @"Adds title and participants from your calendar to the transcript.", @"required": @NO, @"action": @"onRequestCalendar:", @"symbol": @"calendar"}]
+    ];
+    CGFloat y = 8;
+    NSUInteger index = 0;
+    for (NSArray* group in definitions) {
+        for (NSDictionary* definition in group) {
+            [self permissionRow:ASTR(definition[@"name"]) key:definition[@"key"] body:ASTR(definition[@"body"])
+                required:[definition[@"required"] boolValue] selector:NSSelectorFromString(definition[@"action"]) symbol:definition[@"symbol"]
+                in:card y:&y separator:index < 3];
+            index++;
+        }
+    }
+    [self endPage:root bottom:[self closeCard:card at:y + 12]];
 }
 
 - (void)buildLiveTranslation {
@@ -235,14 +333,7 @@ static const CGFloat MainWidth = 468, SideWidth = 256, CardPad = 20;
     [self pageButton:ASTR(@"Open Activity") style:AscoltoButtonStylePlain target:_actionTarget action:@selector(onActivity:) in:diagnostics frame:NSMakeRect(CardPad, y, 150, 30)];
     CGFloat right = [self closeCard:diagnostics at:y + 38];
 
-    CGFloat bottom = MAX(left, right + ColumnGap);
-    NSView* legacy = [self card:root x:PageMargin y:bottom width:PageWidth];
-    y = [self title:ASTR(@"Legacy cloud tools") in:legacy y:CardPad];
-    y = [self note:ASTR(@"Separate opt-in workflow: uploads audio to OpenAI for transcription, then uses Claude CLI. Requires its existing API key and CLI setup.") in:legacy y:y];
-    _legacy = [self switchRow:ASTR(@"Legacy automatic cloud transcription and recap") in:legacy y:&y target:_actionTarget action:@selector(onToggleCloudRecap:) on:[values[@"cloudRecap"] boolValue]];
-    _legacyTTS = [self switchRow:ASTR(@"Legacy spoken recap (OpenAI TTS)") in:legacy y:&y target:_actionTarget action:@selector(onToggleRecapTTS:) on:[values[@"tts"] boolValue]];
-    [self pageButton:ASTR(@"Generate latest legacy cloud recap") style:AscoltoButtonStylePlain target:_actionTarget action:@selector(onRunLegacyRecap:) in:legacy frame:NSMakeRect(CardPad, y, 300, 30)];
-    [self endPage:root bottom:[self closeCard:legacy at:y + 38]];
+    [self endPage:root bottom:MAX(left, right)];
 }
 
 - (void)buildStorage {
