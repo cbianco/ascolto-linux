@@ -79,6 +79,7 @@ void ascolto_config_init_defaults(ascolto_config_t *cfg) {
   memset(cfg, 0, sizeof(*cfg));
   cfg->auto_mic_trigger = true;
   cfg->save_audio = false;
+  cfg->live_translation = false;
   cfg->cloud_recap = false;
   cfg->recap_tts = false;
   snprintf(cfg->language, sizeof(cfg->language), "auto");
@@ -136,6 +137,9 @@ int ascolto_config_load(ascolto_config_t *cfg, const char *override) {
   if (!ascolto_storage_get(db, "save_audio", value, sizeof(value))) {
     cfg->save_audio = atoi(value) != 0;
   }
+  if (!ascolto_storage_get(db, "live_translation", value, sizeof(value))) {
+    cfg->live_translation = atoi(value) != 0;
+  }
   if (!ascolto_storage_get(db, "cloud_recap", value, sizeof(value))) {
     cfg->cloud_recap = atoi(value) != 0;
   }
@@ -181,6 +185,7 @@ int ascolto_config_save(const ascolto_config_t *cfg, const char *override) {
       {"platform", "linux"}, {"capture_backend", "pipewire"},
       {"auto_monitoring", cfg->auto_mic_trigger ? "1" : "0"},
       {"save_audio", cfg->save_audio ? "1" : "0"},
+      {"live_translation", cfg->live_translation ? "1" : "0"},
       {"cloud_recap", cfg->cloud_recap ? "1" : "0"},
       {"recap_tts", cfg->recap_tts ? "1" : "0"},
       {"recap_lang", cfg->recap_lang}, {"tts_language", cfg->tts_lang},

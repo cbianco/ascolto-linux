@@ -208,6 +208,7 @@ static void on_audio_chunk(ascolto_channel_t channel, const float *pcm,
     ascolto_transcript_result_t *tr = &checkpoint.transcript;
     if (!cached) {
         int tok;
+        pthread_mutex_lock(&app->asr_lock);
         if (app->local_stt.context) {
             ascolto_stt_text_t result = {0};
             tok = ascolto_local_stt_transcribe(app->local_models, &app->local_stt, pcm, num_samples,
@@ -220,6 +221,7 @@ static void on_audio_chunk(ascolto_channel_t channel, const float *pcm,
             tok = ascolto_whistle_transcribe(app->whistle, pcm, num_samples, app->config.language,
                 keywords && keywords[0] ? keywords : NULL, true, tr);
         }
+        pthread_mutex_unlock(&app->asr_lock);
         if (tok < 0 || (app->local_stt.context && tok != 0)) { app->transcription_error = true; return; }
     }
     if (!tr->text[0]) {
@@ -229,7 +231,9 @@ static void on_audio_chunk(ascolto_channel_t channel, const float *pcm,
     if (!checkpoint.voiceprint_ready) {
         float *emb = NULL;
         int n_frames = 0;
+        pthread_mutex_lock(&app->asr_lock);
         ascolto_whistle_embed_frames(app->whistle, pcm, num_samples, &emb, &n_frames);
+        pthread_mutex_unlock(&app->asr_lock);
         ascolto_extract_voiceprint(pcm, num_samples, emb, n_frames, &checkpoint.voiceprint);
         free(emb);
         checkpoint.voiceprint_ready = true;
@@ -250,6 +254,8 @@ int ascolto_live_app_init(ascolto_live_app_t* app, ascolto_whistle_t* whistle, c
     pthread_mutex_init(&app->lock, NULL);
     pthread_cond_init(&app->session_cond, NULL);
     pthread_mutex_init(&app->snapshot_lock, NULL);
+    pthread_mutex_init(&app->asr_lock, NULL);
+    pthread_mutex_init(&app->live_lock, NULL);
 
     ascolto_config_init_defaults(&app->config);
     if (ascolto_config_load(&app->config, config_path) == -1 || ascolto_config_save(&app->config, config_path)) return -1;
@@ -311,6 +317,8 @@ static int start_session_unlocked(ascolto_live_app_t* app, bool is_manual) {
         return -1;
     }
 
+    if (app->config.live_translation && !app->live_runtime)
+        app->live_runtime = ascolto_live_runtime_start(app);
     ascolto_diarizer_init(&app->diarizer, app->config.diarizer_threshold);
     ascolto_audio_chunker_reset(&app->mic_chunks);
     ascolto_audio_chunker_reset(&app->sys_chunks);
@@ -336,6 +344,8 @@ static int stop_session_unlocked(ascolto_live_app_t* app) {
 
     for (int ch = ASCOLTO_CHANNEL_SYS; ch >= ASCOLTO_CHANNEL_MIC; ch--) {
         if (app->pending_audio_count[ch] > 0) {
+            if (ch == ASCOLTO_CHANNEL_SYS && app->live_runtime)
+                ascolto_live_runtime_feed(app->live_runtime, app->pending_audio[ch], app->pending_audio_count[ch]);
             process_audio_unlocked(app, (ascolto_channel_t)ch, app->pending_audio[ch], app->pending_audio_count[ch]);
             app->pending_audio_count[ch] = 0;
         }
@@ -345,6 +355,10 @@ static int stop_session_unlocked(ascolto_live_app_t* app) {
         ascolto_audio_chunker_flush(&app->mic_chunks, on_audio_chunk, app);
     }
 
+    if (app->live_runtime) {
+        ascolto_live_runtime_stop(app->live_runtime);
+        app->live_runtime = NULL;
+    }
     double elapsed = (double)(app->mic_chunks.total_samples_processed > app->sys_chunks.total_samples_processed ? app->mic_chunks.total_samples_processed : app->sys_chunks.total_samples_processed) / ASCOLTO_SAMPLE_RATE;
 
     ascolto_transcript_close(app, elapsed);
@@ -512,6 +526,34 @@ void ascolto_live_app_set_diarizer_threshold(ascolto_live_app_t* app, float thre
     pthread_mutex_unlock(&app->lock);
 }
 
+void ascolto_live_app_set_live_translation(ascolto_live_app_t* app, bool enabled) {
+    if (!app) return;
+    pthread_mutex_lock(&app->lock);
+    ascolto_config_t previous = app->config;
+    app->config.live_translation = enabled;
+    if (!save_preferences_unlocked(app, &previous)) {
+        pthread_mutex_unlock(&app->lock);
+        return;
+    }
+    if (enabled && app->state == ASCOLTO_STATE_RECORDING && !app->live_runtime) {
+        app->live_runtime = ascolto_live_runtime_start(app);
+    } else if (!enabled && app->live_runtime) {
+        ascolto_live_runtime_stop(app->live_runtime);
+        app->live_runtime = NULL;
+    }
+    pthread_mutex_unlock(&app->lock);
+}
+
+void ascolto_live_app_copy_live_state(ascolto_live_app_t* app, char* text, size_t text_cap,
+                                      char* status, size_t status_cap, bool* active) {
+    if (!app) return;
+    pthread_mutex_lock(&app->live_lock);
+    if (text && text_cap) snprintf(text, text_cap, "%s", app->live_text);
+    if (status && status_cap) snprintf(status, status_cap, "%s", app->live_status);
+    if (active) *active = app->live_active;
+    pthread_mutex_unlock(&app->live_lock);
+}
+
 void ascolto_live_app_set_save_audio(ascolto_live_app_t* app, bool enabled) {
     if (!app) return;
     pthread_mutex_lock(&app->lock);
@@ -581,6 +623,8 @@ void ascolto_live_app_feed_audio(ascolto_live_app_t* app, ascolto_channel_t chan
     if (!app || !samples || num_samples <= 0 || channel < 0 || channel > ASCOLTO_CHANNEL_SYS) return;
     pthread_mutex_lock(&app->lock);
     if (app->state == ASCOLTO_STATE_RECORDING || app->state == ASCOLTO_STATE_STOPPING) {
+        if (channel == ASCOLTO_CHANNEL_SYS && app->live_runtime)
+            ascolto_live_runtime_feed(app->live_runtime, samples, num_samples);
         int ch = (int)channel;
         while (num_samples > 0) {
             int n = 320 - app->pending_audio_count[ch];
@@ -626,6 +670,12 @@ void ascolto_live_app_free(ascolto_live_app_t* app) {
     ascolto_audio_chunker_free(&app->mic_chunks);
     ascolto_audio_chunker_free(&app->sys_chunks);
     pthread_mutex_unlock(&app->lock);
+    if (app->live_runtime) {
+        ascolto_live_runtime_stop(app->live_runtime);
+        app->live_runtime = NULL;
+    }
+    pthread_mutex_destroy(&app->asr_lock);
+    pthread_mutex_destroy(&app->live_lock);
     pthread_mutex_destroy(&app->lock);
     pthread_cond_destroy(&app->session_cond);
     pthread_mutex_destroy(&app->snapshot_lock);
