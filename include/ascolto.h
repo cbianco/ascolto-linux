@@ -27,7 +27,7 @@ extern "C" {
  * -------------------------------------------------------------------------- */
 typedef struct {
     bool auto_trigger_mic;          /* Automatically start/stop when mic is active */
-    bool paused;                    /* User manually paused auto-trigger */
+    bool paused;                    /* Legacy monitoring pause preference (macOS pauses the session instead) */
     bool cloud_recap;              /* Opt-in cloud audio transcription and recap */
     bool recap_tts;                /* Optional cloud MP3 rendering */
     char control_socket[512];      /* Private local CLI socket */
@@ -269,6 +269,9 @@ typedef struct {
     int utterances;
     int remote_speakers;
     double session_start_s;
+    /* The open session discards incoming audio. It remains RECORDING so stop,
+     * draining and the automatic call end keep working; it is not persisted. */
+    bool session_paused;
     int64_t mic_samples;
     int64_t sys_samples;
     int64_t capture_dropped_samples;
@@ -327,6 +330,7 @@ typedef struct ascolto_live_app_s {
     ascolto_audio_chunker_t sys_chunks;
 
     ascolto_app_state_t state;
+    bool session_paused;
     bool manual_override_active;
     bool manual_stop_for_current_call;
     bool mic_hardware_active;

@@ -18,10 +18,29 @@ static const char *mutate_path;
 static bool authority_fixture;
 static bool complete_fixture;
 static bool echo_fixture;
+static bool pause_fixture;
 static int fixture_samples = 170 * ASCOLTO_FRAME_SAMPLES;
 static float *expected_pcm[2];
 static int expected_count;
 #define CHECK(x) do { if(!(x)) { fprintf(stderr,"Failed at %d: %s\n",__LINE__,#x); abort(); } checks++; } while(0)
+static void check_paused_chunk(const float *pcm,int n) {
+    CHECK(n==4*ASCOLTO_SAMPLE_RATE);
+    if(asr_calls%2) {
+        for(int i=ASCOLTO_SAMPLE_RATE;i<3*ASCOLTO_SAMPLE_RATE;i++)CHECK(pcm[i]==0);
+        CHECK(pcm[4000]!=0&&pcm[3*ASCOLTO_SAMPLE_RATE+4000]!=0);
+    } else {
+        float peak=0;
+        for(int i=ASCOLTO_SAMPLE_RATE+800;i<3*ASCOLTO_SAMPLE_RATE-800;i++){
+            float value=fabsf(pcm[i]);if(value>peak)peak=value;
+        }
+        float tail=0;
+        for(int i=2*ASCOLTO_SAMPLE_RATE+800;i<3*ASCOLTO_SAMPLE_RATE-800;i++){
+            float value=fabsf(pcm[i]);if(value>tail)tail=value;
+        }
+        /* The filter's boundary transient decays; no paused tone survives. */
+        CHECK(peak<.06f&&tail<.001f);
+    }
+}
 
 /* All PCM transport, native diarization, capture lifecycle, chunk
  * checkpointing and exports are production code. Only model/hardware/cloud calls
@@ -36,6 +55,7 @@ void ascolto_local_stt_end(ascolto_local_models_t *models,ascolto_local_stt_t *s
 int ascolto_local_stt_transcribe(ascolto_local_models_t *models,ascolto_local_stt_t *session,const float *pcm,int count,const char *language,const char *keywords,ascolto_stt_text_t *out) {
     (void)models;(void)session;(void)language;(void)keywords;
     asr_calls++; if(asr_calls==fail_call)return -1;
+    if(pause_fixture) { check_paused_chunk(pcm,count); memset(out,0,sizeof(*out)); return 0; }
     if(echo_fixture) {
         int offset=((asr_calls-1)/2)*ASCOLTO_TRANSCRIPTION_CHUNK_SECONDS*ASCOLTO_SAMPLE_RATE;
         int remaining=expected_count-offset;
@@ -78,7 +98,9 @@ int ascolto_local_stt_transcribe(ascolto_local_models_t *models,ascolto_local_st
     snprintf(out->text,sizeof(out->text),"Synthetic remote statement %d.",asr_calls==1?1:2); snprintf(out->language,sizeof(out->language),"en");return 0;
 }
 int ascolto_whistle_transcribe(ascolto_whistle_t *w,const float *pcm,int n,const char *lang,const char *kw,bool words,ascolto_transcript_result_t *out) {
-    (void)w;(void)pcm;(void)n;(void)lang;(void)kw;(void)words;(void)out;abort();
+    (void)w;(void)lang;(void)kw;(void)words;
+    if(pause_fixture) { check_paused_chunk(pcm,n); memset(out,0,sizeof(*out)); return 0; }
+    abort();
 }
 int ascolto_whistle_embed_frames(ascolto_whistle_t *w,const float *pcm,int n,float **out,int *frames) {
     (void)w;(void)pcm;(void)n;*out=NULL;*frames=0;return 0;
@@ -103,10 +125,30 @@ static bool stop_replay(void *context) {
 static int scalar(ascolto_deferred_store_t *store,const char *query) {
     sqlite3_stmt *s=NULL;CHECK(!sqlite3_prepare_v2(ascolto_db_sqlite(ascolto_deferred_store_database(store)),query,-1,&s,NULL));CHECK(sqlite3_step(s)==SQLITE_ROW);int value=sqlite3_column_int(s,0);sqlite3_finalize(s);return value;
 }
+static int scalar_id(ascolto_deferred_store_t *store,const char *query,int64_t id) {
+    sqlite3_stmt *s=NULL;CHECK(!sqlite3_prepare_v2(ascolto_db_sqlite(ascolto_deferred_store_database(store)),query,-1,&s,NULL));CHECK(!sqlite3_bind_int64(s,1,id));CHECK(sqlite3_step(s)==SQLITE_ROW);int value=sqlite3_column_int(s,0);sqlite3_finalize(s);return value;
+}
 static void reset_engine(ascolto_live_app_t *app) { app->local_stt.context=(void*)1;snprintf(app->local_stt.id,sizeof(app->local_stt.id),"fixture-model"); }
 static void capture_fixture(ascolto_live_app_t *app) {
     CHECK(!ascolto_live_app_start_session(app,true));
     float sys[ASCOLTO_FRAME_SAMPLES],mic[ASCOLTO_FRAME_SAMPLES]={0};
+    if(pause_fixture) {
+        /* A loud paused tone between two audible segments: the consumer must
+         * receive equal-duration silence, not the captured interval. */
+        for(int position=0;position<fixture_samples;position+=ASCOLTO_FRAME_SAMPLES) {
+            int count=fixture_samples-position>ASCOLTO_FRAME_SAMPLES?ASCOLTO_FRAME_SAMPLES:fixture_samples-position;
+            if(position==ASCOLTO_SAMPLE_RATE)ascolto_live_app_set_paused(app,true);
+            if(position==3*ASCOLTO_SAMPLE_RATE)ascolto_live_app_set_paused(app,false);
+            float hz=position<ASCOLTO_SAMPLE_RATE?220.f:position<3*ASCOLTO_SAMPLE_RATE?880.f:330.f;
+            for(int i=0;i<count;i++)
+                sys[i]=mic[i]=.5f*sinf(2.f*3.14159265358979323846f*hz*(position+i)/ASCOLTO_SAMPLE_RATE);
+            ascolto_live_app_feed_audio(app,ASCOLTO_CHANNEL_SYS,sys,count);
+            ascolto_live_app_feed_audio(app,ASCOLTO_CHANNEL_MIC,mic,count);
+        }
+        CHECK(!app->session_paused);
+        CHECK(!ascolto_live_app_stop_session(app));CHECK(!app->files.storage_error);
+        return;
+    }
     for(int position=0;position<fixture_samples;position+=ASCOLTO_FRAME_SAMPLES) {
         int frame=position/ASCOLTO_FRAME_SAMPLES;
         int count=fixture_samples-position>ASCOLTO_FRAME_SAMPLES?ASCOLTO_FRAME_SAMPLES:fixture_samples-position;
@@ -137,6 +179,8 @@ static void capture_fixture(ascolto_live_app_t *app) {
 static void claim(ascolto_deferred_store_t *store,ascolto_deferred_job_t *job) { CHECK(!ascolto_deferred_claim_next(store,job)); }
 static int64_t bytes(const char *path) { struct stat info;CHECK(!stat(path,&info));return info.st_size; }
 static char *read_text(const char *path) { FILE *f=fopen(path,"rb");CHECK(f);CHECK(!fseek(f,0,SEEK_END));long size=ftell(f);CHECK(size>=0);rewind(f);char *text=calloc((size_t)size+1,1);CHECK(text);CHECK(fread(text,1,(size_t)size,f)==(size_t)size);fclose(f);return text; }
+static bool pcm_zero(const float *pcm,int from,int to) { for(int i=from;i<to;i++)if(pcm[i]!=0)return false;return true; }
+static bool pcm_signal(const float *pcm,int from,int to) { for(int i=from;i<to;i++)if(fabsf(pcm[i])>.1f)return true;return false; }
 static void *run_pipeline(void *context) {
     (void)context;
     char directory[]="/tmp/ascolto-deferred-pipeline-XXXXXX";CHECK(mkdtemp(directory));
@@ -257,6 +301,26 @@ static void *run_pipeline(void *context) {
     CHECK(ascolto_deferred_process_job(replay,store,&job,stop_replay,NULL)==-1);CHECK(asr_calls==6);
     CHECK(!ascolto_deferred_finish(store,job.id,"failed","fixture_source_changed"));ascolto_deferred_job_clear(&job);
     free(expected_pcm[0]);free(expected_pcm[1]);echo_fixture=false;
+
+    /* Ticket 23: a paused capture keeps the timeline as silence. The raw files
+     * (future replay input), the chunker and native AEC all see zeros, so no
+     * model text can come from the paused interval. */
+    asr_calls=0;pause_fixture=true;fixture_samples=4*ASCOLTO_SAMPLE_RATE;
+    capture_fixture(capture);claim(store,&job);
+    CHECK(job.sample_count==fixture_samples);
+    CHECK(bytes(job.mic_path)==(int64_t)fixture_samples*(int64_t)sizeof(float));
+    float *paused_mic=(float*)read_text(job.mic_path),*paused_sys=(float*)read_text(job.sys_path);
+    CHECK(pcm_signal(paused_sys,0,ASCOLTO_SAMPLE_RATE));
+    CHECK(pcm_zero(paused_sys,ASCOLTO_SAMPLE_RATE,3*ASCOLTO_SAMPLE_RATE));
+    CHECK(pcm_signal(paused_sys,3*ASCOLTO_SAMPLE_RATE,4*ASCOLTO_SAMPLE_RATE));
+    CHECK(pcm_zero(paused_mic,ASCOLTO_SAMPLE_RATE,3*ASCOLTO_SAMPLE_RATE));
+    free(paused_mic);free(paused_sys);
+    CHECK(!ascolto_deferred_process_job(replay,store,&job,stop_replay,NULL));
+    CHECK(asr_calls==2);
+    CHECK(scalar_id(store,"SELECT count(*) FROM utterances WHERE session_id=?1",job.session_id)==0);
+    CHECK(scalar_id(store,"SELECT count(*) FROM native_transcription_segments WHERE job_id=?1",job.id)==2);
+    CHECK(!ascolto_deferred_finish(store,job.id,"completed",NULL));
+    ascolto_deferred_job_clear(&job);pause_fixture=false;
     ascolto_deferred_store_close(store);ascolto_audio_chunker_free(&capture->mic_chunks);ascolto_audio_chunker_free(&capture->sys_chunks);ascolto_audio_chunker_free(&replay->mic_chunks);ascolto_audio_chunker_free(&replay->sys_chunks);pthread_mutex_destroy(&capture->snapshot_lock);pthread_cond_destroy(&capture->session_cond);pthread_mutex_destroy(&capture->lock);free(capture);free(replay);
     printf("Deferred pipeline: %d checks passed\n",checks);return NULL;
 }

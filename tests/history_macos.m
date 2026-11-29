@@ -675,7 +675,7 @@ static void verify_recording_card(AscoltoSettingsWindow *mainWindow,
   pause = (NSButton *)view_with_identifier(card, @"recordingPause");
   [pause performClick:nil];
   assert(pauses == 1);
-  app->config.paused = true;
+  app->session_paused = true;
   ascolto_live_app_publish_snapshot(app);
   pump_run_loop(1.2);
   card = [calls valueForKey:@"recordingCard"];
@@ -683,9 +683,10 @@ static void verify_recording_card(AscoltoSettingsWindow *mainWindow,
   pause = (NSButton *)view_with_identifier(card, @"recordingPause");
   assert([pause.accessibilityLabel isEqual:@"Continua"] && [pause.toolTip isEqual:@"Continua"]);
   assert(view_contains_text(card, @"In pausa ·"));
+  write_detail_preview(mainWindow, window, @"recording-card-paused.png", previews);
   [pause performClick:nil];
   assert(pauses == 2);
-  app->config.paused = false;
+  app->session_paused = false;
   ascolto_live_app_publish_snapshot(app);
   pump_run_loop(1.2);
   card = [calls valueForKey:@"recordingCard"];
@@ -710,6 +711,7 @@ static void verify_recording_card(AscoltoSettingsWindow *mainWindow,
 
   /* Ending the session replaces the card with the call's archive row. */
   app->state = ASCOLTO_STATE_IDLE;
+  app->session_paused = false;
   app->files.database_session = 0;
   app->session_start_epoch_s = 0;
   app->call_meta.calendar_title[0] = '\0';
@@ -3498,6 +3500,336 @@ static void render_menu_to_png(NSMenu *menu, NSString *directory, NSString *name
   [host close];
 }
 
+/* Ticket 23: pause is a state of the open session. Synthetic PCM goes through
+ * the real feed seam; paused samples become equal-duration silence before the
+ * pending buffer, the transcript chunker, the live runtime and the raw files
+ * that the post-call worker transcribes. No microphone or model is used. */
+static float *read_f32_file(const char *path, size_t *count) {
+  FILE *file = fopen(path, "rb");
+  assert(file);
+  assert(!fseek(file, 0, SEEK_END));
+  long bytes = ftell(file);
+  assert(bytes >= 0 && bytes % (long)sizeof(float) == 0);
+  rewind(file);
+  size_t samples = (size_t)bytes / sizeof(float);
+  float *pcm = calloc(samples + 1, sizeof(float));
+  assert(pcm);
+  assert(fread(pcm, sizeof(float), samples, file) == samples);
+  fclose(file);
+  *count = samples;
+  return pcm;
+}
+
+static BOOL pcm_region_is_zero(const float *pcm, size_t count, size_t from, size_t to) {
+  assert(to <= count && from <= to);
+  for (size_t index = from; index < to; index++)
+    if (pcm[index] != 0.0f) return NO;
+  return YES;
+}
+
+static BOOL pcm_region_has_signal(const float *pcm, size_t count, size_t from, size_t to) {
+  assert(to <= count && from <= to);
+  for (size_t index = from; index < to; index++)
+    if (fabsf(pcm[index]) > 0.1f) return YES;
+  return NO;
+}
+
+static void feed_pause_tone(ascolto_live_app_t *app, double hz, int samples) {
+  float frame[ASCOLTO_FRAME_SAMPLES];
+  for (int position = 0; position < samples; position += ASCOLTO_FRAME_SAMPLES) {
+    int count = MIN(ASCOLTO_FRAME_SAMPLES, samples - position);
+    for (int index = 0; index < count; index++)
+      frame[index] = 0.5f * sinf(2.0f * (float)M_PI * (float)hz *
+                                 (float)(position + index) / ASCOLTO_SAMPLE_RATE);
+    ascolto_live_app_feed_audio(app, ASCOLTO_CHANNEL_SYS, frame, count);
+    ascolto_live_app_feed_audio(app, ASCOLTO_CHANNEL_MIC, frame, count);
+  }
+}
+
+static void attach_pause_capture(ascolto_live_app_t *app, const char *directory,
+                                 const char *tag, char *mic_path, size_t mic_cap,
+                                 char *sys_path, size_t sys_cap) {
+  snprintf(mic_path, mic_cap, "%s/%s-mic.f32", directory, tag);
+  snprintf(sys_path, sys_cap, "%s/%s-sys.f32", directory, tag);
+  pthread_mutex_lock(&app->lock);
+  app->files.mic_raw = fopen(mic_path, "wb");
+  app->files.sys_raw = fopen(sys_path, "wb");
+  pthread_mutex_unlock(&app->lock);
+  assert(app->files.mic_raw && app->files.sys_raw);
+}
+
+static int64_t pause_session_duration_ms(const char *directory, int64_t session, char *state,
+                                        size_t state_cap) {
+  sqlite3 *db = open_database(directory);
+  sqlite3_stmt *statement = NULL;
+  assert(sqlite3_prepare_v2(db,
+      "SELECT state,json_extract(metadata_json,'$.duration_s') FROM sessions WHERE id=?1",
+      -1, &statement, NULL) == SQLITE_OK);
+  sqlite3_bind_int64(statement, 1, session);
+  assert(sqlite3_step(statement) == SQLITE_ROW);
+  snprintf(state, state_cap, "%s", (const char *)sqlite3_column_text(statement, 0));
+  int64_t duration = (int64_t)llround(sqlite3_column_double(statement, 1) * 1000.0);
+  sqlite3_finalize(statement);
+  sqlite3_close(db);
+  return duration;
+}
+
+static void verify_recording_pause(NSString *panelPreviews, NSString *menuPreviews) {
+  char directory[] = "/tmp/ascolto-pause-macos-XXXXXX";
+  assert(mkdtemp(directory));
+  char config[600];
+  snprintf(config, sizeof(config), "%s/config.json", directory);
+  FILE *file = fopen(config, "w");
+  assert(file);
+  fprintf(file, "{\"auto_trigger_mic\":false,\"save_audio\":false,\"language\":\"it\",\"output_dir\":");
+  ascolto_write_json_string(file, directory);
+  fprintf(file, "}");
+  fclose(file);
+
+  ascolto_live_app_t app;
+  assert(!ascolto_live_app_init(&app, NULL, config));
+  ascolto_live_snapshot_t snapshot;
+  ascolto_live_app_read_snapshot(&app, &snapshot);
+  assert(snapshot.state == ASCOLTO_STATE_IDLE && !snapshot.session_paused);
+
+  AscoltoMenuController *menu = [[AscoltoMenuController alloc] init];
+  menu.app = &app;
+  menu.statusMenu = [[NSMenu alloc] initWithTitle:@"Pause regression"];
+  menu.statusMenu.autoenablesItems = NO;
+  char mic_path[700], sys_path[700];
+
+  /* Manual call: pause through the menu action, resume the same call, then
+   * stop while paused. The whole pause must stay on the timeline as silence. */
+  app.config.live_translation = true;
+  assert(!ascolto_live_app_start_session(&app, true));
+  int64_t session = app.files.database_session;
+  assert(session > 0);
+  attach_pause_capture(&app, directory, "manual", mic_path, sizeof(mic_path),
+                       sys_path, sizeof(sys_path));
+  feed_pause_tone(&app, 440.0, 16000);
+
+  /* The live panel's pause button uses the same session action as the menu. */
+  [menu performSelector:@selector(onShowLivePanel:) withObject:nil];
+  AscoltoLivePanel *live = [menu valueForKey:@"livePanel"];
+  assert(live && live.panel.visible);
+  [live refresh];
+  NSButton *livePause = (NSButton *)view_with_identifier(live.panel.contentView, @"livePause");
+  assert(livePause);
+  [livePause performClick:nil];
+  pump_run_loop(1.0);
+  ascolto_live_app_read_snapshot(&app, &snapshot);
+  assert(app.state == ASCOLTO_STATE_RECORDING && snapshot.state == ASCOLTO_STATE_RECORDING);
+  assert(snapshot.session_paused && app.session_paused);
+  /* Pausing never ends the recording or starts another call. */
+  assert(app.files.database_session == session);
+  assert(snapshot.mic_samples == 16000 && snapshot.sys_samples == 16000);
+  [live refresh];
+
+  /* Menu, card source and panel read the same paused session. */
+  snprintf(app.call_meta.calendar_title, sizeof(app.call_meta.calendar_title), "Design review");
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  app.session_start_epoch_s = (double)now.tv_sec + (double)now.tv_nsec / 1e9 - 754.0;
+  ascolto_live_app_publish_snapshot(&app);
+  [menu rebuildMenu];
+  NSView *header = menu.statusMenu.itemArray.firstObject.view;
+  assert(header && view_contains_text(header, @"In pausa · 12:34"));
+  assert(view_contains_text(header, @"Design review"));
+  NSMenuItem *pauseItem = find_action(menu.statusMenu, @selector(onTogglePause:));
+  assert(pauseItem && [pauseItem.title isEqual:@"Continua"]);
+  assert(find_action(menu.statusMenu, @selector(onStopRecording:)) != nil);
+  render_menu_to_png(menu.statusMenu, menuPreviews, @"10_Menu_bar_-_in_pausa.png");
+  app.call_meta.calendar_title[0] = '\0';
+  [menu rebuildMenu];
+
+  id previousHideOnShare = [NSUserDefaults.standardUserDefaults objectForKey:@"livePanelHideOnShare"];
+  [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"livePanelHideOnShare"];
+  [live applySettings];
+  live.panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+  [live refresh];
+  NSTextField *stateText = (NSTextField *)view_with_identifier(live.panel.contentView, @"liveState");
+  assert(stateText && [stateText.stringValue isEqual:@"In pausa · 12:34"]);
+  livePause = (NSButton *)view_with_identifier(live.panel.contentView, @"livePause");
+  assert(livePause && [livePause.accessibilityLabel isEqual:@"Continua"] &&
+         [livePause.toolTip isEqual:@"Continua"]);
+  NSTextField *liveFooter = (NSTextField *)view_with_identifier(live.panel.contentView, @"liveFooter");
+  assert(liveFooter && [liveFooter.stringValue isEqual:@"Escluso dalla condivisione quando possibile"]);
+  write_panel_preview(live, panelPreviews, @"paused.png");
+
+  /* A loud tone during the pause must not reach the consumer at all. */
+  feed_pause_tone(&app, 880.0, 32000);
+  ascolto_live_app_read_snapshot(&app, &snapshot);
+  assert(snapshot.state == ASCOLTO_STATE_RECORDING && snapshot.session_paused);
+  assert(app.mic_chunks.total_samples_processed == 48000);
+  assert(app.sys_chunks.total_samples_processed == 48000);
+  assert(app.pending_audio_count[ASCOLTO_CHANNEL_MIC] == 0 &&
+         app.pending_audio_count[ASCOLTO_CHANNEL_SYS] == 0);
+  for (int channel = 0; channel < 2; channel++) {
+    ascolto_audio_chunker_t *chunker = channel == ASCOLTO_CHANNEL_MIC ? &app.mic_chunks : &app.sys_chunks;
+    assert(pcm_region_has_signal(chunker->buffer, 48000, 0, 16000));
+    assert(pcm_region_is_zero(chunker->buffer, 48000, 16000, 48000));
+  }
+
+  /* Resume from the panel continues the same call; the post-pause tone is
+   * audible again. */
+  [livePause performClick:nil];
+  pump_run_loop(1.0);
+  ascolto_live_app_read_snapshot(&app, &snapshot);
+  assert(snapshot.session_paused == false && snapshot.state == ASCOLTO_STATE_RECORDING);
+  assert(app.files.database_session == session);
+  [live refresh];
+  stateText = (NSTextField *)view_with_identifier(live.panel.contentView, @"liveState");
+  assert(stateText && [stateText.stringValue containsString:@"In ascolto ·"]);
+  feed_pause_tone(&app, 660.0, 16000);
+  [menu rebuildMenu];
+
+  /* Stop is available while paused and must keep the last silence. */
+  pauseItem = find_action(menu.statusMenu, @selector(onTogglePause:));
+  assert(pauseItem && [pauseItem.title isEqual:@"Pausa"]);
+  assert([NSApp sendAction:pauseItem.action to:pauseItem.target from:pauseItem]);
+  pump_run_loop(1.0);
+  feed_pause_tone(&app, 990.0, 16000);
+  ascolto_live_app_read_snapshot(&app, &snapshot);
+  assert(snapshot.session_paused && app.mic_chunks.total_samples_processed == 80000);
+  NSMenuItem *stopItem = find_action(menu.statusMenu, @selector(onStopRecording:));
+  assert(stopItem != nil);
+  assert([NSApp sendAction:stopItem.action to:stopItem.target from:stopItem]);
+  pump_run_loop(2.0);
+  ascolto_live_app_read_snapshot(&app, &snapshot);
+  assert(snapshot.state == ASCOLTO_STATE_IDLE && snapshot.session_paused == false &&
+         app.state == ASCOLTO_STATE_IDLE);
+
+  size_t mic_count = 0, sys_count = 0;
+  float *mic_pcm = read_f32_file(mic_path, &mic_count);
+  float *sys_pcm = read_f32_file(sys_path, &sys_count);
+  assert(mic_count == 80000 && sys_count == 80000);
+  for (int channel = 0; channel < 2; channel++) {
+    const float *pcm = channel == ASCOLTO_CHANNEL_MIC ? mic_pcm : sys_pcm;
+    assert(pcm_region_has_signal(pcm, 80000, 0, 16000));
+    assert(pcm_region_is_zero(pcm, 80000, 16000, 48000));
+    assert(pcm_region_has_signal(pcm, 80000, 48000, 64000));
+    assert(pcm_region_is_zero(pcm, 80000, 64000, 80000));
+  }
+  free(mic_pcm);
+  free(sys_pcm);
+  char state[32];
+  assert(pause_session_duration_ms(directory, session, state, sizeof(state)) == 5000);
+  assert(!strcmp(state, "completed"));
+  app.config.live_translation = false;
+
+  /* A pause that starts inside a pending frame still clears every paused
+   * sample; the 100 pre-pause samples stay part of the timeline. */
+  assert(!ascolto_live_app_start_session(&app, true));
+  ascolto_live_app_read_snapshot(&app, &snapshot);
+  assert(!snapshot.session_paused);
+  int64_t boundary_session = app.files.database_session;
+  attach_pause_capture(&app, directory, "boundary", mic_path, sizeof(mic_path),
+                       sys_path, sizeof(sys_path));
+  feed_pause_tone(&app, 440.0, 100);
+  ascolto_live_app_set_paused(&app, true);
+  feed_pause_tone(&app, 880.0, 2100);
+  assert(app.mic_chunks.total_samples_processed == 6 * ASCOLTO_FRAME_SAMPLES);
+  assert(app.pending_audio_count[ASCOLTO_CHANNEL_MIC] == 280);
+  assert(app.pending_audio_count[ASCOLTO_CHANNEL_SYS] == 280);
+  assert(pcm_region_has_signal(app.mic_chunks.buffer, 1920, 0, 100));
+  assert(pcm_region_is_zero(app.mic_chunks.buffer, 1920, 100, 1920));
+  assert(pcm_region_is_zero(app.sys_chunks.buffer, 1920, 100, 1920));
+  assert(pcm_region_is_zero(app.pending_audio[ASCOLTO_CHANNEL_MIC], 280, 0, 280));
+  assert(pcm_region_is_zero(app.pending_audio[ASCOLTO_CHANNEL_SYS], 280, 0, 280));
+  ascolto_live_app_set_paused(&app, false);
+  feed_pause_tone(&app, 660.0, 10);
+  assert(!ascolto_live_app_stop_session(&app));
+  mic_pcm = read_f32_file(mic_path, &mic_count);
+  sys_pcm = read_f32_file(sys_path, &sys_count);
+  assert(mic_count == 2210 && sys_count == 2210);
+  assert(pcm_region_has_signal(mic_pcm, 2210, 0, 100));
+  assert(pcm_region_is_zero(mic_pcm, 2210, 100, 2200));
+  assert(pcm_region_is_zero(sys_pcm, 2210, 100, 2200));
+  assert(pcm_region_has_signal(mic_pcm, 2210, 2200, 2210));
+  free(mic_pcm);
+  free(sys_pcm);
+  assert(pause_session_duration_ms(directory, boundary_session, state, sizeof(state)) == 138);
+
+  /* Automatic call: pause keeps it open; the automatic end still closes it. */
+  ascolto_live_app_set_auto_trigger(&app, true);
+  ascolto_live_app_on_mic_hardware_change(&app, true, "Test microphone");
+  ascolto_live_app_read_snapshot(&app, &snapshot);
+  assert(snapshot.state == ASCOLTO_STATE_RECORDING && !snapshot.session_paused);
+  int64_t automatic_session = app.files.database_session;
+  attach_pause_capture(&app, directory, "automatic", mic_path, sizeof(mic_path),
+                       sys_path, sizeof(sys_path));
+  feed_pause_tone(&app, 440.0, 16000);
+  [menu rebuildMenu];
+  pauseItem = find_action(menu.statusMenu, @selector(onTogglePause:));
+  assert(pauseItem && [pauseItem.title isEqual:@"Pausa"]);
+  assert([NSApp sendAction:pauseItem.action to:pauseItem.target from:pauseItem]);
+  pump_run_loop(1.0);
+  feed_pause_tone(&app, 880.0, 16000);
+  ascolto_live_app_read_snapshot(&app, &snapshot);
+  assert(snapshot.state == ASCOLTO_STATE_RECORDING && snapshot.session_paused);
+  /* Still open: pausing an automatic session never commits its end. */
+  pause_session_duration_ms(directory, automatic_session, state, sizeof(state));
+  assert(strcmp(state, "completed") != 0);
+  /* Resume on the same call, then let the automatic call end close it while
+   * paused. */
+  [menu rebuildMenu];
+  pauseItem = find_action(menu.statusMenu, @selector(onTogglePause:));
+  assert(pauseItem && [pauseItem.title isEqual:@"Continua"]);
+  assert([NSApp sendAction:pauseItem.action to:pauseItem.target from:pauseItem]);
+  pump_run_loop(1.0);
+  feed_pause_tone(&app, 660.0, 16000);
+  [menu rebuildMenu];
+  pauseItem = find_action(menu.statusMenu, @selector(onTogglePause:));
+  assert(pauseItem && [pauseItem.title isEqual:@"Pausa"]);
+  assert([NSApp sendAction:pauseItem.action to:pauseItem.target from:pauseItem]);
+  pump_run_loop(1.0);
+  ascolto_live_app_on_mic_hardware_change(&app, false, "Test microphone");
+  ascolto_live_app_read_snapshot(&app, &snapshot);
+  assert(snapshot.state == ASCOLTO_STATE_IDLE && !snapshot.session_paused);
+  mic_pcm = read_f32_file(mic_path, &mic_count);
+  sys_pcm = read_f32_file(sys_path, &sys_count);
+  assert(mic_count == 48000 && sys_count == 48000);
+  assert(pcm_region_has_signal(mic_pcm, 48000, 0, 16000));
+  assert(pcm_region_is_zero(mic_pcm, 48000, 16000, 32000));
+  assert(pcm_region_has_signal(mic_pcm, 48000, 32000, 48000));
+  assert(pcm_region_is_zero(sys_pcm, 48000, 16000, 32000));
+  free(mic_pcm);
+  free(sys_pcm);
+  assert(pause_session_duration_ms(directory, automatic_session, state, sizeof(state)) == 3000);
+  assert(!strcmp(state, "completed"));
+
+  [live hide];
+  [live.panel close];
+  [menu setValue:nil forKey:@"livePanel"];
+  if (previousHideOnShare)
+    [NSUserDefaults.standardUserDefaults setObject:previousHideOnShare forKey:@"livePanelHideOnShare"];
+  else
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"livePanelHideOnShare"];
+  ascolto_live_app_free(&app);
+
+  /* A stored legacy monitoring pause no longer keeps automatic start off. */
+  char stored_dir[] = "/tmp/ascolto-paused-preference-XXXXXX";
+  assert(mkdtemp(stored_dir));
+  char stored_config[600];
+  snprintf(stored_config, sizeof(stored_config), "%s/config.json", stored_dir);
+  file = fopen(stored_config, "w");
+  assert(file);
+  fprintf(file, "{\"auto_trigger_mic\":true,\"paused\":true,\"save_audio\":false,\"output_dir\":");
+  ascolto_write_json_string(file, stored_dir);
+  fprintf(file, "}");
+  fclose(file);
+  ascolto_live_app_t stored;
+  assert(!ascolto_live_app_init(&stored, NULL, stored_config));
+  ascolto_live_app_read_snapshot(&stored, &snapshot);
+  assert(stored.config.paused && snapshot.state == ASCOLTO_STATE_IDLE &&
+         !snapshot.session_paused);
+  ascolto_live_app_on_mic_hardware_change(&stored, true, "Test microphone");
+  ascolto_live_app_read_snapshot(&stored, &snapshot);
+  assert(snapshot.state == ASCOLTO_STATE_RECORDING && !snapshot.session_paused);
+  assert(!ascolto_live_app_stop_session(&stored));
+  ascolto_live_app_free(&stored);
+}
+
 static void verify_menu_and_quit(AscoltoMenuController *controller,
                                  ascolto_live_app_t *app,
                                  NSString *previewsDirectory) {
@@ -4027,6 +4359,7 @@ int main(int argc, const char **argv) {
         verify_live_panel_search(controller, &app, panelPreviews);
         verify_onboarding(controller, mainWindow, &app, @"build/onboarding-previews");
         verify_menu_and_quit(controller, &app, menuPreviews);
+        verify_recording_pause(panelPreviews, menuPreviews);
       }
       controller.app = NULL;
       /* A changed future output directory must not hide an existing archive
@@ -4049,6 +4382,14 @@ int main(int argc, const char **argv) {
          "acts at once and stop reads Termina? until the second click, then the "
          "call returns as a normal archive row PASS; "
          "build/history-previews/recording-card{-stop}.png written");
+    puts("Recording pause: the menu, card and live panel agree on In pausa, "
+         "pause/resume/stop keep the same call in manual and automatic sessions, "
+         "the automatic call end still closes it, and synthetic paused audio "
+         "reaches only equal-duration silence in the pending buffer, chunker "
+         "and raw files while the duration is preserved PASS; "
+         "build/history-previews/recording-card-paused.png, "
+         "build/menu-previews/10_Menu_bar_-_in_pausa.png and "
+         "build/panel-previews/paused.png written");
     puts("Call detail: header date/time/duration/participants/language, "
          "Riassunto, Attività row states, only saved files listed and guarded "
          "summary regeneration PASS");

@@ -188,12 +188,13 @@ static NSString* menu_text(const char* text) {
     ascolto_live_snapshot_t snapshot;
     ascolto_live_app_read_snapshot(_app, &snapshot);
     BOOL pending = _recordingTransitionPending || snapshot.state == ASCOLTO_STATE_STOPPING;
+    BOOL sessionPaused = snapshot.session_paused || snapshot.state == ASCOLTO_STATE_PAUSED;
     BOOL recording = !pending && snapshot.state == ASCOLTO_STATE_RECORDING;
-    NSImage* icon = ascolto_status_icon(recording, snapshot.state == ASCOLTO_STATE_PAUSED, pending);
+    NSImage* icon = ascolto_status_icon(recording && !sessionPaused, sessionPaused, pending);
     _statusItem.button.image = icon;
     _statusItem.button.imagePosition = NSImageOnly;
     _statusItem.button.title = @"";
-    _recordingBadge.hidden = !recording;
+    _recordingBadge.hidden = !recording || sessionPaused;
     _recordingBadge.needsDisplay = YES;
     char title_buf[64];
     ascolto_live_app_format_statusbar(_app, title_buf, sizeof(title_buf));
@@ -235,7 +236,8 @@ static NSString* menu_text(const char* text) {
     BOOL modelChecking = !deferred && selectedModel && selectedModel->state == ASCOLTO_MODEL_CHECKING;
     BOOL pending = _sessionTransitionPending || st == ASCOLTO_STATE_STOPPING || modelLoading;
     BOOL recording = (st == ASCOLTO_STATE_RECORDING);
-    BOOL paused = (st == ASCOLTO_STATE_PAUSED);
+    BOOL paused = (st == ASCOLTO_STATE_PAUSED) ||
+                   (snapshot.session_paused && st == ASCOLTO_STATE_RECORDING);
 
     BOOL micGranted = (snapshot.microphone_permission == ASCOLTO_PERMISSION_GRANTED);
     BOOL audioCaptureGranted = (snapshot.audio_capture_permission == ASCOLTO_PERMISSION_GRANTED);
@@ -259,7 +261,7 @@ static NSString* menu_text(const char* text) {
         dotColor = [NSColor colorWithSRGBRed:178.0/255.0 green:106.0/255.0 blue:0.0/255.0 alpha:1.0];
     }
 
-    if (paused) {
+    if (paused && !recording) {
         heading = ASTR(@"Paused");
         subtitle = ASTR(@"Start manually");
         dotColor = [NSColor colorWithSRGBRed:178.0/255.0 green:106.0/255.0 blue:0.0/255.0 alpha:1.0];
@@ -271,11 +273,16 @@ static NSString* menu_text(const char* text) {
         double elapsed = snapshot.session_start_s > 0
             ? MAX(0.0, (double)now.tv_sec + (double)now.tv_nsec / 1e9 - snapshot.session_start_s) : 0;
         unsigned long seconds = (unsigned long)elapsed;
-        heading = [NSString stringWithFormat:ASTR(@"In call · %@"), [NSString stringWithFormat:@"%02lu:%02lu", seconds / 60, seconds % 60]];
+        NSString* time = [NSString stringWithFormat:@"%02lu:%02lu", seconds / 60, seconds % 60];
+        heading = [NSString stringWithFormat:ASTR(@"In call · %@"), time];
         NSString* callTitle = snapshot.call_meta.calendar_title[0] ? menu_text(snapshot.call_meta.calendar_title)
                              : snapshot.call_meta.window_title[0] ? menu_text(snapshot.call_meta.window_title) : nil;
         subtitle = callTitle.length ? callTitle : (snapshot.config.live_translation ? ASTR(@"Live translation active") : @"");
         dotColor = [NSColor colorWithSRGBRed:179.0/255.0 green:38.0/255.0 blue:30.0/255.0 alpha:1.0];
+        if (paused) {
+            heading = [NSString stringWithFormat:@"%@ · %@", ASTR(@"Paused"), time];
+            dotColor = [NSColor colorWithSRGBRed:178.0/255.0 green:106.0/255.0 blue:0.0/255.0 alpha:1.0];
+        }
     }
 
     if (pending) {
@@ -392,7 +399,8 @@ static NSString* menu_text(const char* text) {
 
     /* Recording controls */
     if (recording) {
-        NSMenuItem* pauseItem = [self itemWithTitle:ASTR(@"Pause") action:@selector(onTogglePause:) key:@""];
+        NSString* pauseTitle = paused ? ASTR(@"Continue") : ASTR(@"Pause");
+        NSMenuItem* pauseItem = [self itemWithTitle:pauseTitle action:@selector(onTogglePause:) key:@""];
         [_statusMenu addItem:pauseItem];
         NSMenuItem* stopItem = [self itemWithTitle:ASTR(@"Stop recording") action:@selector(onStopRecording:) key:@"r"];
         stopItem.keyEquivalent = @"r";
@@ -566,7 +574,7 @@ static NSString* menu_text(const char* text) {
             values[@"state"] = @(snapshot.state);
             /* The call list protects the call being recorded from deletion. */
             values[@"sessionID"] = @(snapshot.database_session);
-            values[@"paused"] = @(snapshot.config.paused);
+            values[@"paused"] = @(snapshot.session_paused && snapshot.state == ASCOLTO_STATE_RECORDING);
             /* The Call list's recording card drives the same session actions. */
             values[@"togglePause"] = ^{
                 AscoltoMenuController* current = weakSelf;
@@ -817,7 +825,7 @@ static NSString* menu_text(const char* text) {
     [self performSessionAction:^(ascolto_live_app_t* app) {
         ascolto_live_snapshot_t snapshot;
         ascolto_live_app_read_snapshot(app, &snapshot);
-        ascolto_live_app_set_paused(app, !snapshot.config.paused);
+        ascolto_live_app_set_paused(app, !snapshot.session_paused);
     }];
 }
 

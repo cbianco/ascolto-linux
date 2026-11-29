@@ -57,7 +57,7 @@ static NSDictionary *status(ascolto_live_app_t *app) {
         @"save_audio_checked": @(snapshot.config.save_audio), @"cloud_recap_checked": @(snapshot.config.cloud_recap),
         @"recap_tts_checked": @(snapshot.config.recap_tts), @"state": safe_string(ascolto_app_state_label(snapshot.state)),
         @"recording": @(snapshot.state == ASCOLTO_STATE_RECORDING),
-        @"paused": @(snapshot.config.paused), @"auto_mic_trigger": @(snapshot.config.auto_trigger_mic),
+        @"paused": @(snapshot.session_paused && snapshot.state == ASCOLTO_STATE_RECORDING), @"auto_mic_trigger": @(snapshot.config.auto_trigger_mic),
         @"save_audio": @(snapshot.config.save_audio), @"cloud_recap": @(snapshot.config.cloud_recap),
         @"recap_tts": @(snapshot.config.recap_tts), @"language": safe_string(snapshot.config.language),
         @"utterances": @(snapshot.utterances), @"remote_speakers": @(snapshot.remote_speakers),

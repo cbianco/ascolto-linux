@@ -29,8 +29,11 @@ This note holds the rules the screens do not show.
   first, no leading icon. Only "audio only" is coloured.
 - Setup banner and a Settings badge appear while a required permission is
   missing. The badge counts required permissions only.
-- The call being recorded is the first card, with pause and stop. Stop asks for
-  a second click ("Termina?"). Keep this card visible while searching.
+- The call being recorded is the first card, with pause and stop. Pause keeps
+  the same session open and replaces the paused interval with silence, so the
+  card, menu and live panel read the same paused state and resume continues the
+  call. Stop asks for a second click ("Termina?") and also works while paused.
+  Keep this card visible while searching.
 - Search covers title, date and transcript text. Do not promise participants
   unless they are searched.
 - Local retranscription creates a separate session

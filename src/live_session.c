@@ -46,6 +46,7 @@ static void publish_snapshot_unlocked(ascolto_live_app_t* app) {
     ascolto_live_snapshot_t* snapshot = &app->snapshot;
     snapshot->config = app->config;
     snapshot->state = app->state;
+    snapshot->session_paused = app->session_paused;
     snapshot->sys_audio_permission_ok = app->sys_audio_permission_ok;
     snapshot->microphone_permission = app->microphone_permission;
     snapshot->audio_capture_permission = app->audio_capture_permission;
@@ -269,7 +270,7 @@ int ascolto_live_app_init(ascolto_live_app_t* app, ascolto_whistle_t* whistle, c
     if (ascolto_audio_chunker_init(&app->mic_chunks, ASCOLTO_CHANNEL_MIC) ||
         ascolto_audio_chunker_init(&app->sys_chunks, ASCOLTO_CHANNEL_SYS)) return -1;
 
-    app->state = app->config.paused ? ASCOLTO_STATE_PAUSED : ASCOLTO_STATE_IDLE;
+    app->state = ASCOLTO_STATE_IDLE;
     app->sys_audio_permission_ok = false;
     app->last_mic_rms_db = -100.0f;
     app->last_sys_rms_db = -100.0f;
@@ -297,7 +298,11 @@ int ascolto_live_app_init(ascolto_live_app_t* app, ascolto_whistle_t* whistle, c
 }
 
 static int start_session_unlocked(ascolto_live_app_t* app, bool is_manual) {
-    if (app->state == ASCOLTO_STATE_RECORDING) return 0;
+    /* A manual start while the open session is paused resumes that call. */
+    if (app->state == ASCOLTO_STATE_RECORDING) {
+        app->session_paused = false;
+        return 0;
+    }
     if (app->state == ASCOLTO_STATE_STOPPING) return -2;
 
     /* Publish detected input before a potentially long model load. UI/status
@@ -329,6 +334,7 @@ static int start_session_unlocked(ascolto_live_app_t* app, bool is_manual) {
     app->capture_dropped_samples = 0;
     memset(app->capture_padded_samples, 0, sizeof(app->capture_padded_samples));
 
+    app->session_paused = false;
     app->session_generation++;
     app->session_start_epoch_s = now_monotonic_s();
     app->session_utterance_count = 0;
@@ -366,7 +372,8 @@ static int stop_session_unlocked(ascolto_live_app_t* app) {
     if (!app->deferred_worker) ascolto_local_stt_end(app->local_models, &app->local_stt);
 
     app->manual_override_active = false;
-    app->state = app->config.paused ? ASCOLTO_STATE_PAUSED : ASCOLTO_STATE_IDLE;
+    app->session_paused = false;
+    app->state = ASCOLTO_STATE_IDLE;
     return 0;
 }
 
@@ -379,7 +386,6 @@ int ascolto_live_app_start_session(ascolto_live_app_t* app, bool is_manual) {
         return -2;
     }
     if (is_manual) {
-        app->config.paused = false;
         app->manual_stop_for_current_call = false;
     }
     int rc = start_session_unlocked(app, is_manual);
@@ -436,10 +442,11 @@ void ascolto_live_app_on_mic_hardware_change(ascolto_live_app_t* app, bool mic_a
     if (!mic_active) app->manual_stop_for_current_call = false;
     app->mic_hardware_active = mic_active;
     if (mic_name && mic_name[0]) snprintf(app->active_mic_name, sizeof(app->active_mic_name), "%s", mic_name);
-    if (app->config.auto_trigger_mic && !app->config.paused) {
+    if (app->config.auto_trigger_mic) {
         if (mic_active && app->state == ASCOLTO_STATE_IDLE && !app->manual_stop_for_current_call) {
             start_session_unlocked(app, false);
         } else if (!mic_active && app->state == ASCOLTO_STATE_RECORDING && !app->manual_override_active) {
+            /* The automatic end closes a paused automatic session too. */
             stop_session_locked(app);
         }
     }
@@ -455,22 +462,12 @@ static bool save_preferences_unlocked(ascolto_live_app_t *app, const ascolto_con
     return !app->settings_error;
 }
 
+/* Pause belongs to the open session and is never persisted: incoming audio is
+ * replaced by equal-duration silence until resume or the end of the call. */
 void ascolto_live_app_set_paused(ascolto_live_app_t* app, bool paused) {
     if (!app) return;
     pthread_mutex_lock(&app->lock);
-    ascolto_config_t previous = app->config;
-    app->config.paused = paused;
-    if (!save_preferences_unlocked(app, &previous)) { pthread_mutex_unlock(&app->lock); return; }
-    if (paused && app->state == ASCOLTO_STATE_RECORDING && !app->manual_override_active) {
-        stop_session_locked(app);
-    } else if (!paused && app->state == ASCOLTO_STATE_PAUSED) {
-        app->state = ASCOLTO_STATE_IDLE;
-        if (app->config.auto_trigger_mic && app->mic_hardware_active && !app->manual_stop_for_current_call) {
-            start_session_unlocked(app, false);
-        }
-    } else if (paused && app->state == ASCOLTO_STATE_IDLE) {
-        app->state = ASCOLTO_STATE_PAUSED;
-    }
+    if (app->state == ASCOLTO_STATE_RECORDING) app->session_paused = paused;
     publish_snapshot_unlocked(app);
     pthread_mutex_unlock(&app->lock);
 }
@@ -481,7 +478,7 @@ void ascolto_live_app_set_auto_trigger(ascolto_live_app_t* app, bool enabled) {
     ascolto_config_t previous = app->config;
     app->config.auto_trigger_mic = enabled;
     if (!save_preferences_unlocked(app, &previous)) { pthread_mutex_unlock(&app->lock); return; }
-    if (enabled && !app->config.paused && app->mic_hardware_active && app->state == ASCOLTO_STATE_IDLE) {
+    if (enabled && app->mic_hardware_active && app->state == ASCOLTO_STATE_IDLE) {
         start_session_unlocked(app, false);
     }
     publish_snapshot_unlocked(app);
@@ -626,13 +623,30 @@ void ascolto_live_app_feed_audio(ascolto_live_app_t* app, ascolto_channel_t chan
     if (!app || !samples || num_samples <= 0 || channel < 0 || channel > ASCOLTO_CHANNEL_SYS) return;
     pthread_mutex_lock(&app->lock);
     if (app->state == ASCOLTO_STATE_RECORDING || app->state == ASCOLTO_STATE_STOPPING) {
-        if (channel == ASCOLTO_CHANNEL_SYS && app->live_runtime)
-            ascolto_live_runtime_feed(app->live_runtime, samples, num_samples);
+        /* Capture only enqueues PCM. While paused the same number of samples is
+         * enqueued as silence on both channels, so files, transcript times and
+         * translation offsets keep one continuous timeline and nothing from the
+         * interval reaches the consumer. The flag survives a stop so samples
+         * still arriving while draining are silence too. */
+        bool silenced = app->session_paused;
+        if (channel == ASCOLTO_CHANNEL_SYS && app->live_runtime) {
+            if (!silenced) {
+                ascolto_live_runtime_feed(app->live_runtime, samples, num_samples);
+            } else {
+                float zeros[ASCOLTO_FRAME_SAMPLES] = {0};
+                for (int remaining = num_samples; remaining > 0; ) {
+                    int n = remaining > ASCOLTO_FRAME_SAMPLES ? ASCOLTO_FRAME_SAMPLES : remaining;
+                    ascolto_live_runtime_feed(app->live_runtime, zeros, n);
+                    remaining -= n;
+                }
+            }
+        }
         int ch = (int)channel;
         while (num_samples > 0) {
             int n = 320 - app->pending_audio_count[ch];
             if (n > num_samples) n = num_samples;
-            memcpy(app->pending_audio[ch] + app->pending_audio_count[ch], samples, (size_t)n * sizeof(float));
+            if (silenced) memset(app->pending_audio[ch] + app->pending_audio_count[ch], 0, (size_t)n * sizeof(float));
+            else memcpy(app->pending_audio[ch] + app->pending_audio_count[ch], samples, (size_t)n * sizeof(float));
             app->pending_audio_count[ch] += n;
             samples += n;
             num_samples -= n;
@@ -650,12 +664,16 @@ void ascolto_live_app_format_statusbar(ascolto_live_app_t* app, char* out_buf, s
     if (!app || !out_buf || out_cap == 0) return;
     ascolto_live_snapshot_t snapshot;
     ascolto_live_app_read_snapshot(app, &snapshot);
-    if (snapshot.state == ASCOLTO_STATE_RECORDING) {
+    if (snapshot.state == ASCOLTO_STATE_STOPPING) {
+        snprintf(out_buf, out_cap, "Ascolto…");
+    } else if (snapshot.session_paused) {
+        char tbuf[16];
+        format_mm_ss(now_monotonic_s() - snapshot.session_start_s, tbuf, sizeof(tbuf));
+        snprintf(out_buf, out_cap, "⏸️ %s", tbuf);
+    } else if (snapshot.state == ASCOLTO_STATE_RECORDING) {
         char tbuf[16];
         format_mm_ss(now_monotonic_s() - snapshot.session_start_s, tbuf, sizeof(tbuf));
         snprintf(out_buf, out_cap, "🔴 %s", tbuf);
-    } else if (snapshot.state == ASCOLTO_STATE_STOPPING) {
-        snprintf(out_buf, out_cap, "Ascolto…");
     } else if (snapshot.state == ASCOLTO_STATE_PAUSED) {
         snprintf(out_buf, out_cap, "⏸️ Ascolto");
     } else {

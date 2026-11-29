@@ -31,7 +31,11 @@ menu status row. Permission dialogs remain owned by the operating system.
 
 ## Platform behavior
 
-- macOS pauses automatic monitoring; manual start remains available. Audio is
+- macOS pauses the current recording, manual or automatic: the session stays
+  open, incoming audio becomes equal-duration silence on both channels and
+  resume continues the same call. Stop works while paused and the automatic end
+  of a call still closes it. Pause is not persisted; the stored legacy
+  monitoring-pause preference no longer keeps automatic start off. Audio is
   archived as stereo M4A. Optional Accessibility and Calendar actions live under
   session details. A missing call-audio permission is also exposed while recording.
 - Linux pauses and resumes the current transcription. Its automatic-microphone
@@ -232,8 +236,10 @@ paused), and a stop button that reads **Termina?** until a second click. The
 card ignores the search filter, and the same session's archive row stays hidden
 while it runs. The card reads the copied live snapshot and its actions go to the
 same session queue as the menu; when the session ends the card disappears and
-the call returns as a normal archive row. **Salvataggio…** replaces the time
-while the session is stopping.
+the call returns as a normal archive row. Pause keeps that session open and
+replaces the paused interval with silence, so the recording card, menu and live
+panel read the same state and resume (**Continua**) continues the call.
+**Salvataggio…** replaces the time while the session is stopping.
 
 ## Call detail (macOS v2)
 

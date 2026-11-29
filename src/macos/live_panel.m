@@ -1097,12 +1097,13 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
 }
 
 - (void)refreshPauseButton:(const ascolto_live_snapshot_t*)snapshot {
-    BOOL paused = snapshot->config.paused;
+    BOOL paused = snapshot->session_paused && snapshot->state == ASCOLTO_STATE_RECORDING;
     _pauseButton.image = [AscoltoTheme symbolNamed:(paused ? @"play.fill" : @"pause.fill")
                                            pointSize:17 weight:NSFontWeightRegular];
     NSString* label = paused ? ASTR(@"Continue") : ASTR(@"Pause");
     _pauseButton.toolTip = label;
     [_pauseButton setAccessibilityLabel:label];
+    _pauseButton.enabled = snapshot->state != ASCOLTO_STATE_STOPPING;
 }
 
 - (NSString*)stateTextForSnapshot:(const ascolto_live_snapshot_t*)snapshot {
@@ -1113,6 +1114,8 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
             ? (double)now.tv_sec + (double)now.tv_nsec / 1e9 - snapshot->session_start_s : 0;
         unsigned long seconds = (unsigned long)MAX(0.0, elapsed);
         NSString* time = [NSString stringWithFormat:@"%02lu:%02lu", seconds / 60, seconds % 60];
+        if (snapshot->session_paused)
+            return [NSString stringWithFormat:@"%@ · %@", ASTR(@"Paused"), time];
         return [NSString stringWithFormat:ASTR(@"Listening · %@"), time];
     }
     if (snapshot->state == ASCOLTO_STATE_PAUSED) return ASTR(@"Paused");
@@ -1271,8 +1274,9 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     NSArray<AscoltoLiveTurn*>* turns = ascolto_parse_live_turns(text[0] ? [NSString stringWithUTF8String:text] : nil);
 
     _stateLabel.stringValue = [self stateTextForSnapshot:&snapshot];
-    _statusDot.fillColor = snapshot.state == ASCOLTO_STATE_RECORDING
-        ? [AscoltoTheme toneInk:AscoltoToneRequired] : AscoltoTheme.muted;
+    _statusDot.fillColor = snapshot.session_paused
+        ? [AscoltoTheme toneInk:AscoltoToneOptional]
+        : snapshot.state == ASCOLTO_STATE_RECORDING ? [AscoltoTheme toneInk:AscoltoToneRequired] : AscoltoTheme.muted;
     NSString* code = turns.lastObject.language.length ? turns.lastObject.language
         : [NSString stringWithUTF8String:snapshot.config.language];
     NSString* direction = languageMissing ? ASTR(@"Original only")

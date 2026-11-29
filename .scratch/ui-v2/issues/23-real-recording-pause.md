@@ -1,6 +1,6 @@
 # 23: Pause must really pause the recording
 
-Status: ready-for-agent
+Status: done
 Blocked by: None (can start immediately)
 Spec: ../spec.md
 
@@ -26,3 +26,5 @@ Automatic start of recordings stays, as the user asked: the "Monitoraggio automa
 - [ ] Menu, live panel and card agree on the paused state; Linux still builds and behaves coherently
 
 ## Comments
+
+Known limit from review: silencing happens when the consumer takes the audio, so on Resume any samples still queued from the pause (milliseconds with post-call transcription) are processed as recorded.

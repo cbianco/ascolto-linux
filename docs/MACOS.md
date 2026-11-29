@@ -31,6 +31,11 @@ retention of the compressed final archive. Failed/cancelled jobs retain sources.
 - A committed STOPPING transition completes its generation despite preference
   changes. Duplicate stops wait on `session_cond`; new starts return busy until
   completion.
+- Pause is a state of the open session, never a persisted preference: the
+  controller replaces incoming PCM with equal-duration silence on both channels,
+  keeps `RECORDING`, and resumes the same call. Stop drains while paused and the
+  automatic end of a call still closes the session. A stored legacy monitoring
+  pause is ignored by automatic start.
 - Query device inventory on its dedicated background queue. The main thread owns
   an immutable cache; `rebuildMenu` never calls CoreAudio directly.
 - Action completion and timers use common run-loop modes, including menu tracking.

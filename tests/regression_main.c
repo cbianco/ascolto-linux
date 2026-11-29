@@ -148,7 +148,7 @@ static int verify_committed_stop(const char* directory, bool pause) {
     pthread_join(manual, NULL);
     ascolto_live_app_read_snapshot(&app, &snapshot);
     bool pass = stopping && start_result == -2 && duplicate_waits && context.calls == 1 &&
-                snapshot.state == (pause ? ASCOLTO_STATE_PAUSED : ASCOLTO_STATE_IDLE) &&
+                snapshot.state == ASCOLTO_STATE_IDLE && !snapshot.session_paused &&
                 app.session_generation == context.generation;
     pthread_mutex_lock(&app.lock);
     app.capture = NULL;
