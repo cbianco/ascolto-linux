@@ -4,6 +4,7 @@
 #import "../src/macos/settings.h"
 #import "../src/macos/calls.h"
 #import "../src/macos/history.h"
+#import "../src/macos/player.h"
 #import "../src/macos/strings.h"
 #import "../src/macos/theme.h"
 #import "../src/macos/live_panel.h"
@@ -635,6 +636,171 @@ static void verify_transcript_tab(AscoltoSettingsWindow *mainWindow,
   collect_avatars(detail, @"turnAvatar:", againLabels, againColours);
   assert(([againLabels isEqual:turnLabels]));
   assert(([againColours isEqual:turnColours]));
+}
+
+/* Ticket 13: a call whose transcript overflows the pane, so following playback
+ * has something to scroll. Its own fixture keeps ticket 05's design call and
+ * its five turns exactly as the board shows them. */
+static int64_t seed_player_call(const char *directory) {
+  NSString *root = @(directory);
+  NSString *folder = [root stringByAppendingPathComponent:@"player-call"];
+  NSString *audio = [folder stringByAppendingPathComponent:@"Audio/recording.m4a"];
+  NSString *transcript = [folder stringByAppendingPathComponent:@"transcript.md"];
+  NSFileManager *files = NSFileManager.defaultManager;
+  assert([files createDirectoryAtPath:[folder stringByAppendingPathComponent:@"Audio"]
+          withIntermediateDirectories:YES attributes:nil error:NULL]);
+  write_text(audio.fileSystemRepresentation, "stereo m4a fixture");
+  write_text(transcript.fileSystemRepresentation, "# Riunione lunga\n");
+
+  sqlite3 *db = open_database(directory);
+  int64_t session = insert_session(db, "Riunione lunga", local_day_ms(-2, 17, 0),
+                                   local_day_ms(-2, 17, 10), NULL);
+  int64_t me = insert_speaker(db, session, "ME");
+  int64_t others = insert_speaker(db, session, "SPEAKER_1");
+  /* Twelve turns, thirty seconds apart: the list is taller than its pane. */
+  for (int index = 0; index < 12; index++) {
+    char text[96];
+    snprintf(text, sizeof(text), "Frase %d della riunione lunga.", index + 1);
+    insert_utterance(db, session, index % 2 ? others : me,
+                     (int64_t)index * 30000, (int64_t)index * 30000 + 24000, text);
+  }
+  insert_artifact(db, session, "audio_m4a", audio.fileSystemRepresentation, "ready");
+  insert_artifact(db, session, "transcript_md", transcript.fileSystemRepresentation, "ready");
+  sqlite3_close(db);
+  return session;
+}
+
+static BOOL transcript_row_visible(NSScrollView *scroll, NSView *row) {
+  if (!scroll || !row || !scroll.documentView) return NO;
+  NSRect frame = [row convertRect:row.bounds toView:scroll.documentView];
+  return NSContainsRect(NSInsetRect(scroll.contentView.bounds, 0, -1), frame);
+}
+
+/* Sends the row's own click gesture, the way the list cards are clicked. */
+static void click_turn(NSView *detail, NSString *identifier) {
+  NSView *row = view_with_identifier(detail, identifier);
+  assert(row);
+  NSClickGestureRecognizer *click = (NSClickGestureRecognizer *)row.gestureRecognizers.firstObject;
+  assert(click && click.target && click.action);
+  /* The recogniser is the sender, exactly as AppKit calls it. */
+  [NSApp sendAction:click.action to:click.target from:click];
+}
+
+/* Ticket 13: play, pause, ten second skips, speed and a speaker timeline for
+ * calls with kept audio; clicking a turn seeks, the playing turn is highlighted
+ * and kept in view, and scrolling away offers the way back. The player's output
+ * is the only substitute: ASCOLTO_SILENT_AUDIO=1 keeps the real timeline on the
+ * wall clock, so nothing is ever played through a device. */
+static void verify_audio_player(AscoltoSettingsWindow *mainWindow,
+                               AscoltoCallsViewController *calls,
+                               NSString *previews, int64_t design_session,
+                               int64_t long_session) {
+  NSWindow *window = mainWindow.window;
+  window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+  [window.appearance performAsCurrentDrawingAppearance:^{
+    [window setContentSize:NSMakeSize(1080, 720)];
+    [mainWindow layoutSharedWindow];
+    [window.contentView layoutSubtreeIfNeeded];
+    NSView *detail = [calls valueForKey:@"detailContainer"];
+    AscoltoCallPlayer *player = [calls valueForKey:@"player"];
+    assert(!player || player.silent);
+
+    /* The board's call: the bar stands where the design puts it. */
+    open_detail_card(calls, design_session);
+    pump_run_loop(0.6);
+    click_tab(detail, @"detailTabTranscript");
+    player = [calls valueForKey:@"player"];
+    assert(player && player.silent && player.duration > 23 * 60 && player.duration < 25 * 60);
+    NSView *bar = view_with_identifier(detail, @"audioBar");
+    NSScrollView *scroll = [calls valueForKey:@"transcriptScroll"];
+    assert(bar && scroll);
+
+    NSButton *play = (NSButton *)view_with_identifier(detail, @"audioPlay");
+    NSButton *back = (NSButton *)view_with_identifier(detail, @"audioBack");
+    NSButton *forward = (NSButton *)view_with_identifier(detail, @"audioForward");
+    NSButton *speed = (NSButton *)view_with_identifier(detail, @"audioSpeed");
+    NSTextField *elapsed = (NSTextField *)view_with_identifier(detail, @"audioElapsed");
+    NSTextField *total = (NSTextField *)view_with_identifier(detail, @"audioTotal");
+    assert(play && back && forward && speed && elapsed && total);
+    /* Icon-only control: tooltip and accessibility label, in Italian copy. */
+    assert([play.toolTip isEqual:@"Riproduci"] && [play.accessibilityLabel isEqual:@"Riproduci"]);
+    assert([back.toolTip isEqual:@"10 secondi indietro"] && back.accessibilityLabel.length);
+    assert([forward.toolTip isEqual:@"10 secondi avanti"] && forward.accessibilityLabel.length);
+    assert([speed.toolTip isEqual:@"Velocità di riproduzione"]);
+    assert([total.stringValue isEqual:@"24:00"]);
+    assert([elapsed.stringValue isEqual:@"00:00"]);
+    /* The timeline carries one speaker segment per turn on the call's length. */
+    NSView *timeline = view_with_identifier(detail, @"audioTimeline");
+    assert(timeline && [[timeline valueForKey:@"turns"] count] == 5);
+    assert([[timeline valueForKey:@"slots"] count] == 5);
+    assert(fabs([[timeline valueForKey:@"duration"] doubleValue] - 1440.0) < 1.0);
+    assert(!player.playing && play.image != nil);
+
+    /* Clicking a turn seeks there, plays and highlights it. */
+    NSView *first = view_with_identifier(detail, @"turnRow:0");
+    NSView *second = view_with_identifier(detail, @"turnRow:1");
+    assert(first && second);
+    assert([(AscoltoFillView *)first fillColor] == nil);
+    click_turn(detail, @"turnRow:1");
+    assert(player.playing);
+    assert(fabs(player.position - 41.0) < 1.5);
+    /* The playing turn carries the board's soft fill; the others do not. */
+    assert([(AscoltoFillView *)second fillColor] != nil);
+    assert([(AscoltoFillView *)first fillColor] == nil);
+    assert([second.accessibilityValue isEqual:@"In riproduzione"] && !first.accessibilityValue);
+    assert([play.toolTip isEqual:@"Pausa"] && [play.accessibilityLabel isEqual:@"Pausa"]);
+    assert([elapsed.stringValue isEqual:@"00:41"] || [elapsed.stringValue isEqual:@"00:42"]);
+    write_detail_preview(mainWindow, window, @"call-detail-transcript-playing.png", previews);
+
+    /* Ten second skips and the speed control act on the same timeline. */
+    [back performClick:nil];
+    assert(fabs(player.position - 31.0) < 1.5);
+    [forward performClick:nil];
+    assert(fabs(player.position - 41.0) < 1.5);
+    [speed performClick:nil];
+    assert(player.rate > 1.4 && player.rate < 1.6 && [speed.title isEqual:@"1.5×"]);
+    [speed performClick:nil];
+    assert(player.rate > 1.9 && [speed.title isEqual:@"2×"]);
+    [speed performClick:nil];
+    assert(player.rate == 1.0 && [speed.title isEqual:@"1×"]);
+    [play performClick:nil];
+    assert(!player.playing && [play.toolTip isEqual:@"Riproduci"]);
+
+    /* A long call: the playing turn is kept in the visible part of the list. */
+    [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+    open_detail_card(calls, long_session);
+    pump_run_loop(0.6);
+    click_tab(detail, @"detailTabTranscript");
+    player = [calls valueForKey:@"player"];
+    scroll = [calls valueForKey:@"transcriptScroll"];
+    NSView *far = view_with_identifier(detail, @"turnRow:9");
+    assert(player && scroll && far);
+    assert(!transcript_row_visible(scroll, far));
+    click_turn(detail, @"turnRow:9");
+    assert(fabs(player.position - 270.0) < 1.5);
+    assert(transcript_row_visible(scroll, far));
+    assert([far.accessibilityValue isEqual:@"In riproduzione"]);
+
+    /* Scrolling away stops the follow and offers the way back. */
+    NSButton *wayBack = (NSButton *)view_with_identifier(detail, @"transcriptBack");
+    assert(wayBack && wayBack.hidden);
+    [scroll.contentView scrollToPoint:NSMakePoint(0, 0)];
+    [scroll reflectScrolledClipView:scroll.contentView];
+    assert(!wayBack.hidden);
+    assert([wayBack.title containsString:@"Torna al punto in ascolto"]);
+    assert(!transcript_row_visible(scroll, far));
+    /* The highlight stays on the turn being played while the list is free. */
+    assert([far.accessibilityValue isEqual:@"In riproduzione"]);
+    write_detail_preview(mainWindow, window, @"call-detail-transcript-scrolled.png", previews);
+
+    [wayBack performClick:nil];
+    assert(wayBack.hidden);
+    assert(transcript_row_visible(scroll, far));
+
+    /* Leaving the call releases the output and the timer. */
+    [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+    assert([calls valueForKey:@"player"] == nil);
+  }];
 }
 
 /* Ticket 04: header, Summary, Activity and the Dettagli column on the real
@@ -1445,12 +1611,16 @@ int main(int argc, const char **argv) {
         [mainWindow refreshNativeValues];
         int64_t files_session = 0;
         int64_t detail_session = seed_detail_call(directory, &files_session);
+        /* Ticket 13's own call: a transcript taller than its pane. */
+        int64_t player_session = seed_player_call(directory);
         [calls reload];
         pump_run_loop(0.8);
         original.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
         [original setContentSize:NSMakeSize(1080, 720)];
         [original.appearance performAsCurrentDrawingAppearance:^{
           verify_call_detail(mainWindow, calls, previewDirectory, detail_session, files_session);
+          /* Ticket 13: audio player, highlight follow and the way back. */
+          verify_audio_player(mainWindow, calls, previewDirectory, detail_session, player_session);
         }];
       }
       AscoltoSetUILanguagePreference(@"system");
@@ -1485,6 +1655,10 @@ int main(int argc, const char **argv) {
          "speaker shared with Dettagli, and Audio non conservato without audio "
          "or cloud controls PASS; build/history-previews/call-detail-transcript"
          "(-no-audio).png written");
+    puts("Audio player: clicking a turn seeks and plays it, the playing turn "
+         "is highlighted and kept in view, scrolling away stops the follow and "
+         "\"Torna al punto in ascolto\" returns PASS; build/history-previews/"
+         "call-detail-transcript-playing.png and -scrolled.png written");
     puts("Live panel: Altri, large translation, follow/return, missing "
          "language settings link and passive focus PASS");
     puts("Live panel search: magnifier focus hand-off, count/arrows over "

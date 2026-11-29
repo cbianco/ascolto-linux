@@ -66,10 +66,13 @@ Preview hooks: `ASCOLTO_UI_LANGUAGE=it|en` pins the copy,
 `make test-history` also writes PNG previews of the real live panel at 420×560
 to `build/panel-previews/` (active, scrolled back, waiting, missing language,
 stop confirmation, search in light/dark and the dark panel, Italian copy) for
-comparison with the design board. It writes the Call shell and the call detail's Riassunto, Attività
+comparison with the design board. It writes the Call shell and the call detail's Riassunto, Trascrizione, Attività
 and summary-regeneration states at 1080×720 to `build/history-previews/` (light,
 Italian fixtures, regeneration exercised against the real worker with no
-provider connected).
+provider connected). The Trascrizione previews include the audio player while
+playing and the list scrolled away from the playing turn. The suite runs with
+`ASCOLTO_SILENT_AUDIO=1`: the player keeps its real timeline on the wall clock
+but never opens an audio device, so the tests make no sound.
 See [LOCAL_STT.md](LOCAL_STT.md) for opt-in native runtime and production-pipeline
 verification with preinstalled weights and synthetic speech.
 

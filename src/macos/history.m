@@ -9,14 +9,23 @@ static dispatch_queue_t history_queue(void) {
     return queue;
 }
 
+/* The history reader never writes a row, but the connection needs write access
+ * so SQLite can recover or checkpoint a WAL left by the last writer; a
+ * read-only connection fails with "unable to open database file" instead.
+ * The wait covers a writer that is still finishing; this runs off the UI thread. */
 static sqlite3* open_history_database(NSString* config) {
     NSString* path = [config stringByDeletingLastPathComponent];
     NSString* database = [path stringByAppendingPathComponent:@"ascolto.sqlite3"];
     sqlite3* db = NULL;
-    if (sqlite3_open_v2(database.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, NULL) != SQLITE_OK) {
+    if (sqlite3_open_v2(database.fileSystemRepresentation, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, NULL) != SQLITE_OK) {
         if (db) sqlite3_close(db);
-        return NULL;
+        db = NULL;
+        if (sqlite3_open_v2(database.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, NULL) != SQLITE_OK) {
+            if (db) sqlite3_close(db);
+            return NULL;
+        }
     }
+    sqlite3_busy_timeout(db, 2000);
     return db;
 }
 

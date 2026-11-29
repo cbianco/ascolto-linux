@@ -74,6 +74,7 @@ capture drains every queued sample before transcript/audio resources close.
 | Control protocol | `control.c` | `macos/control.m` |
 | Socket transport and telemetry | `observability.c` | `macos/control.m`, `diagnostics.c` |
 | UI | `tray_ui.c` | `menubar_macos.m`, `macos/live_panel.m` |
+| Call history and transcript playback | — (Linux keeps its live UI) | `macos/calls.m`, `macos/history.m`, `macos/player.m` |
 | Settings UI and adapters | `linux/settings.inc`, `types_config.c` | `macos/settings.m`, `config.c` |
 | Engine and diarization | `whistle_engine.c`, `diarizer.c` | Corresponding files under `macos/` |
 

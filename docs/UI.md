@@ -207,7 +207,14 @@ the committed turns in time order, each with a speaker avatar, name and start
 time; a speaker keeps one pastel colour across turns and the Dettagli column.
 Archives without committed rows still show their saved Markdown. A call without
 kept audio shows a quiet **Audio non conservato** note in place of the audio
-bar and the cloud action. The summary tab renders the saved recap Markdown
+bar and the cloud action. Calls with kept audio play from that bar:
+play/pause, ten second skips, a timeline whose segments carry the speaker
+colours, and the speed. Clicking a turn seeks there and plays it; the playing
+turn takes a soft green fill and the list keeps it in view. Scrolling the list
+stops that follow and offers **Torna al punto in ascolto**. Playback runs from
+`src/macos/player.m`, whose only substitute is the audio output: tests set
+`ASCOLTO_SILENT_AUDIO=1` to keep the same timeline on the wall clock without
+opening a device. The summary tab renders the saved recap Markdown
 with Italian section names and keeps its timing citations in the file;
 **Rigenera riassunto** runs the AI worker for that session in the background,
 shows progress and cannot run twice at once. Activity summarises

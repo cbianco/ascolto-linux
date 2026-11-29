@@ -58,6 +58,10 @@ typedef NS_ENUM(NSInteger, AscoltoButtonStyle) {
  * timeline and the call detail's Dettagli column. */
 + (NSColor*)speakerFill:(NSInteger)index;
 + (NSColor*)speakerInk:(NSInteger)index;
+/* Mid tone for the audio timeline's speaker segments, readable at 5 px. */
++ (NSColor*)speakerSegment:(NSInteger)index;
+/* Soft green behind the turn being played. */
++ (NSColor*)highlight;
 + (NSFont*)displayFont;
 + (NSFont*)titleFont;
 + (NSFont*)bodyFont;

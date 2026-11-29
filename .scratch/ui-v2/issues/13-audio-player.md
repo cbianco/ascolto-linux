@@ -1,6 +1,6 @@
 # 13: Audio player that follows the transcript
 
-Status: ready-for-agent
+Status: done
 Blocked by: 05
 Spec: ../spec.md
 

@@ -2,6 +2,7 @@
 #import "theme.h"
 #import "strings.h"
 #import "history.h"
+#import "player.h"
 #include "ascolto.h"
 #include "ascolto/ai_settings.h"
 
@@ -115,6 +116,9 @@ static NSString* ascolto_status_text(AscoltoCallRecord* record) {
 
 /* Icon-only header action: quiet tile, tooltip and accessibility label. */
 @interface AscoltoIconButton : NSButton
+/* Tile colour; the quiet field fill when nil. */
+@property (nonatomic, strong) NSColor* fillColor;
+@property (nonatomic, assign) CGFloat cornerRadius;
 + (instancetype)symbol:(NSString*)symbol accessibilityLabel:(NSString*)label target:(id)target action:(SEL)action;
 @end
 
@@ -135,9 +139,18 @@ static NSString* ascolto_status_text(AscoltoCallRecord* record) {
     [button updateFill];
     return button;
 }
+- (void)setFillColor:(NSColor*)color {
+    _fillColor = color;
+    [self updateFill];
+}
+- (void)setCornerRadius:(CGFloat)radius {
+    _cornerRadius = radius;
+    self.layer.cornerRadius = radius;
+}
 - (void)updateFill {
+    NSColor* fill = self.fillColor ?: AscoltoTheme.field;
     [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
-        self.layer.backgroundColor = AscoltoTheme.field.CGColor;
+        self.layer.backgroundColor = fill.CGColor;
     }];
 }
 - (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; [self updateFill]; }
@@ -182,6 +195,14 @@ static NSString* ascolto_turn_time(int64_t milliseconds) {
     return [NSString stringWithFormat:@"%02ld:%02ld", (long)(seconds / 60), (long)(seconds % 60)];
 }
 
+/* The audio bar keeps hours only when a call needs them. */
+static NSString* ascolto_audio_time(double seconds) {
+    NSInteger total = (NSInteger)MAX(0, llround(seconds));
+    if (total >= 3600)
+        return [NSString stringWithFormat:@"%ld:%02ld:%02ld", (long)(total / 3600), (long)((total / 60) % 60), (long)(total % 60)];
+    return [NSString stringWithFormat:@"%02ld:%02ld", (long)(total / 60), (long)(total % 60)];
+}
+
 static NSString* ascolto_initial(NSString* name) {
     return name.length ? [[name substringToIndex:1] uppercaseString] : @"?";
 }
@@ -216,6 +237,235 @@ static NSString* ascolto_summary_heading(NSString* heading) {
     return heading;
 }
 
+/* One turn row. The turn being played carries the board's soft green fill and
+ * its accent bar; VoiceOver hears the same state instead of a colour. */
+@interface AscoltoTurnView : AscoltoFillView
+@property (nonatomic, strong) AscoltoFillView* accentBar;
+@property (nonatomic, assign) NSInteger turnIndex;
+@property (nonatomic, assign) int64_t startMS;
+@property (nonatomic, assign, getter=isCurrent) BOOL current;
+@end
+
+@implementation AscoltoTurnView
+- (void)setCurrent:(BOOL)current {
+    if (_current == current) return;
+    _current = current;
+    self.fillColor = current ? AscoltoTheme.highlight : nil;
+    self.accentBar.hidden = !current;
+    self.accessibilityValue = current ? ASTR(@"Playing now") : nil;
+}
+@end
+
+/* Timeline: speaker segments above the track, elapsed progress and the thumb.
+ * Clicking or dragging seeks, like the control it looks like. */
+@interface AscoltoAudioTimeline : NSView
+@property (nonatomic, assign) double duration;
+@property (nonatomic, assign) double position;
+@property (nonatomic, copy) NSArray<AscoltoCallTurn*>* turns;
+@property (nonatomic, copy) NSArray<NSNumber*>* slots;
+@property (nonatomic, copy) void (^seek)(double seconds);
+@end
+
+@implementation AscoltoAudioTimeline
+- (BOOL)isFlipped { return YES; }
+- (void)setPosition:(double)position {
+    _position = position;
+    [self setNeedsDisplay:YES];
+}
+- (void)setDuration:(double)duration {
+    _duration = duration;
+    [self setNeedsDisplay:YES];
+}
+- (void)setTurns:(NSArray<AscoltoCallTurn*>*)turns {
+    _turns = [turns copy];
+    [self setNeedsDisplay:YES];
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    CGFloat width = NSWidth(self.bounds);
+    if (width <= 0) return;
+    CGFloat trackY = NSHeight(self.bounds) - 9;
+    [[AscoltoTheme rule] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(0, trackY, width, 4) xRadius:2 yRadius:2] fill];
+    double duration = self.duration;
+    CGFloat thumbX = width * (duration > 0 ? MIN(1, MAX(0, self.position / duration)) : 0);
+    if (thumbX > 1) {
+        [[AscoltoTheme accent] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(0, trackY, thumbX, 4) xRadius:2 yRadius:2] fill];
+    }
+    /* One segment per uninterrupted speaker block, on the recording's timeline. */
+    NSArray<AscoltoCallTurn*>* turns = self.turns ?: @[];
+    NSUInteger index = 0;
+    while (duration > 0 && index < turns.count) {
+        NSString* label = turns[index].speakerLabel ?: @"";
+        NSUInteger last = index;
+        while (last + 1 < turns.count && [(turns[last + 1].speakerLabel ?: @"") isEqual:label]) last++;
+        double start = turns[index].startMS / 1000.0;
+        double stop = MAX(turns[last].endMS / 1000.0, start + 0.2);
+        CGFloat x = width * MIN(1, MAX(0, start / duration));
+        CGFloat segment = MAX(6, width * MIN(1, stop / duration) - x);
+        NSInteger slot = index < self.slots.count ? self.slots[index].integerValue : 0;
+        [[AscoltoTheme speakerSegment:slot] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(MIN(x, width - segment), 1, segment, 5)
+                                         xRadius:2.5 yRadius:2.5] fill];
+        index = last + 1;
+    }
+    CGFloat diameter = 14;
+    NSRect thumb = NSMakeRect(MIN(MAX(thumbX - diameter / 2, 0), MAX(0, width - diameter)),
+                              trackY + 2 - diameter / 2, diameter, diameter);
+    [[AscoltoTheme primary] setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:thumb] fill];
+}
+- (void)seekToEvent:(NSEvent*)event {
+    CGFloat width = NSWidth(self.bounds);
+    if (width <= 0 || self.duration <= 0) return;
+    NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    double fraction = MIN(1, MAX(0, point.x / width));
+    if (self.seek) self.seek(fraction * self.duration);
+}
+- (void)mouseDown:(NSEvent*)event { [self seekToEvent:event]; }
+- (void)mouseDragged:(NSEvent*)event { [self seekToEvent:event]; }
+- (BOOL)acceptsFirstMouse:(NSEvent*)event { (void)event; return YES; }
+@end
+
+/* The call's audio bar. It reads the player, so one refresh call after any
+ * change is enough to show play/pause, time, progress and speed. */
+@interface AscoltoAudioBar : NSView
+@property (nonatomic, weak) AscoltoCallPlayer* player;
+@property (nonatomic, strong) AscoltoAudioTimeline* timeline;
+@property (nonatomic, strong) AscoltoIconButton* playButton;
+@property (nonatomic, strong) AscoltoButton* speedButton;
+@property (nonatomic, strong) NSTextField* elapsed;
+@property (nonatomic, strong) NSTextField* total;
+- (instancetype)initWithPlayer:(AscoltoCallPlayer*)player turns:(NSArray<AscoltoCallTurn*>*)turns
+                         slots:(NSArray<NSNumber*>*)slots target:(id)target;
+- (void)refresh;
+@end
+
+/* "−10" and "+10": words on screen, a sentence for VoiceOver. */
+static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id target, SEL action) {
+    AscoltoButton* button = [AscoltoButton title:title style:AscoltoButtonStyleText target:target action:action];
+    button.toolTip = label;
+    button.accessibilityLabel = label;
+    [button.heightAnchor constraintEqualToConstant:28].active = YES;
+    [button.widthAnchor constraintGreaterThanOrEqualToConstant:32].active = YES;
+    return button;
+}
+
+@implementation AscoltoAudioBar
+
+- (instancetype)initWithPlayer:(AscoltoCallPlayer*)player turns:(NSArray<AscoltoCallTurn*>*)turns
+                         slots:(NSArray<NSNumber*>*)slots target:(id)target {
+    self = [super initWithFrame:NSZeroRect];
+    if (!self) return nil;
+    _player = player;
+    self.translatesAutoresizingMaskIntoConstraints = NO;
+    self.identifier = @"audioBar";
+
+    AscoltoIconButton* play = [AscoltoIconButton symbol:@"play.fill" accessibilityLabel:ASTR(@"Play")
+                                                  target:target action:@selector(togglePlayback:)];
+    play.identifier = @"audioPlay";
+    play.fillColor = AscoltoTheme.primaryButton;
+    play.cornerRadius = 18;
+    play.contentTintColor = NSColor.whiteColor;
+    _playButton = play;
+
+    AscoltoButton* back = ascolto_skip_button(@"\u221210", ASTR(@"10 seconds back"), target, @selector(skipBackward:));
+    back.identifier = @"audioBack";
+    AscoltoButton* forward = ascolto_skip_button(@"+10", ASTR(@"10 seconds forward"), target, @selector(skipForward:));
+    forward.identifier = @"audioForward";
+
+    _elapsed = [AscoltoTheme label:@"00:00" font:[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular]
+                             color:AscoltoTheme.muted];
+    _elapsed.identifier = @"audioElapsed";
+    _elapsed.alignment = NSTextAlignmentRight;
+    [_elapsed.widthAnchor constraintGreaterThanOrEqualToConstant:42].active = YES;
+    _total = [AscoltoTheme label:@"00:00" font:[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular]
+                           color:AscoltoTheme.muted];
+    _total.identifier = @"audioTotal";
+    [_total.widthAnchor constraintGreaterThanOrEqualToConstant:42].active = YES;
+
+    _timeline = [[AscoltoAudioTimeline alloc] initWithFrame:NSZeroRect];
+    _timeline.translatesAutoresizingMaskIntoConstraints = NO;
+    _timeline.identifier = @"audioTimeline";
+    _timeline.turns = turns;
+    _timeline.slots = slots;
+    _timeline.duration = player.duration;
+    [_timeline.heightAnchor constraintEqualToConstant:26].active = YES;
+    [_timeline setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    __weak AscoltoCallPlayer* weakPlayer = player;
+    __weak AscoltoAudioBar* weakSelf = self;
+    _timeline.seek = ^(double seconds) {
+        [weakPlayer seekTo:seconds];
+        [weakSelf refresh];
+        if (weakPlayer.onTick) weakPlayer.onTick();
+    };
+
+    _speedButton = [AscoltoButton title:@"1\u00d7" style:AscoltoButtonStylePlain target:target action:@selector(cyclePlaybackSpeed:)];
+    _speedButton.identifier = @"audioSpeed";
+    _speedButton.toolTip = ASTR(@"Playback speed");
+    _speedButton.accessibilityLabel = ASTR(@"Playback speed");
+    _speedButton.layer.cornerRadius = 14;
+    [_speedButton.heightAnchor constraintEqualToConstant:28].active = YES;
+    [_speedButton.widthAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+
+    NSStackView* row = [NSStackView stackViewWithViews:@[play, back, forward, _elapsed, _timeline, _total, _speedButton]];
+    row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    row.alignment = NSLayoutAttributeCenterY;
+    row.spacing = 8;
+    [row setCustomSpacing:12 afterView:play];
+    [row setCustomSpacing:2 afterView:back];
+    [row setCustomSpacing:12 afterView:forward];
+    [row setCustomSpacing:10 afterView:_elapsed];
+    [row setCustomSpacing:10 afterView:_timeline];
+    [row setCustomSpacing:16 afterView:_total];
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:row];
+    [NSLayoutConstraint activateConstraints:@[
+        [row.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:22],
+        [row.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-22],
+        [row.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+    ]];
+    return self;
+}
+
+- (void)refresh {
+    AscoltoCallPlayer* player = self.player;
+    if (!player) return;
+    BOOL playing = player.playing;
+    NSString* action = ASTR(playing ? @"Pause" : @"Play");
+    self.playButton.image = [AscoltoTheme symbolNamed:playing ? @"pause.fill" : @"play.fill"
+                                               pointSize:14 weight:NSFontWeightSemibold];
+    self.playButton.toolTip = action;
+    self.playButton.accessibilityLabel = action;
+    self.elapsed.stringValue = ascolto_audio_time(player.position);
+    self.total.stringValue = ascolto_audio_time(player.duration);
+    self.timeline.duration = player.duration;
+    self.timeline.position = player.position;
+    NSString* speed = [NSString stringWithFormat:@"%g\u00d7", player.rate];
+    if (![self.speedButton.title isEqual:speed]) self.speedButton.title = speed;
+    self.speedButton.accessibilityLabel = [NSString stringWithFormat:@"%@ %@", ASTR(@"Playback speed"), speed];
+}
+
+/* The band shares the card's bottom corners, keeps its own fill and is closed
+ * by the rule the board puts above it. */
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect bounds = self.bounds;
+    NSBezierPath* rounded = [NSBezierPath bezierPathWithRoundedRect:bounds xRadius:14 yRadius:14];
+    [NSGraphicsContext saveGraphicsState];
+    [rounded addClip];
+    [[AscoltoTheme screen] setFill];
+    NSRectFill(bounds);
+    [NSGraphicsContext restoreGraphicsState];
+    [[AscoltoTheme screen] setFill];
+    NSRectFill(NSMakeRect(0, NSHeight(bounds) - 14, NSWidth(bounds), 14));
+    [[AscoltoTheme rule] setFill];
+    NSRectFill(NSMakeRect(0, NSHeight(bounds) - 1, NSWidth(bounds), 1));
+}
+
+@end
+
 @interface AscoltoCallsViewController () <NSTextFieldDelegate>
 @property (nonatomic, strong) NSView* listPage;
 @property (nonatomic, strong) NSStackView* listStack;
@@ -243,6 +493,17 @@ static NSString* ascolto_summary_heading(NSString* heading) {
 @property (nonatomic, strong) NSString* activityMessage;
 @property (nonatomic, strong) NSTask* summaryTask;
 @property (nonatomic, assign) BOOL summaryRunning;
+/* Playback of the open call's kept audio (Transcript tab only). */
+@property (nonatomic, strong) AscoltoCallPlayer* player;
+@property (nonatomic, assign) int64_t playerSessionID;
+@property (nonatomic, strong) AscoltoAudioBar* audioBar;
+@property (nonatomic, strong) NSArray<AscoltoTurnView*>* turnViews;
+@property (nonatomic, strong) NSScrollView* transcriptScroll;
+@property (nonatomic, strong) AscoltoButton* backToPoint;
+/* The list follows playback until the user scrolls away from it. */
+@property (nonatomic, assign) BOOL following;
+@property (nonatomic, assign) NSInteger currentTurn;
+@property (nonatomic, assign) BOOL adjustingScroll;
 @end
 
 @implementation AscoltoCallsViewController
@@ -250,6 +511,8 @@ static NSString* ascolto_summary_heading(NSString* heading) {
 - (instancetype)init {
     self = [super initWithNibName:nil bundle:nil];
     if (!self) return nil;
+    _following = YES;
+    _currentTurn = -1;
     self.view = [[AscoltoCallsBackground alloc] initWithFrame:NSMakeRect(0, 0, 800, 700)];
     [self buildInterface];
     [self buildFormatters];
@@ -280,10 +543,12 @@ static NSString* ascolto_summary_heading(NSString* heading) {
     [self reload];
 }
 
+
 - (void)stopLoading {
     self.loading = NO;
     [self.setupTimer invalidate];
     self.setupTimer = nil;
+    [self stopPlayer];
     NSTask* task = self.summaryTask;
     self.summaryTask = nil;
     self.summaryRunning = NO;
@@ -639,6 +904,14 @@ static NSString* ascolto_summary_heading(NSString* heading) {
 }
 
 - (NSView*)cardWithScroll:(void (^)(NSStackView* stack))build {
+    return [self cardWithScrollInset:24 accessory:nil overlay:nil build:build];
+}
+
+/* A card whose content scrolls. An accessory (the audio bar) closes the card and
+ * takes the scroll's bottom; an overlay ("back to the playing point") floats over
+ * the scroll just above it. */
+- (NSView*)cardWithScrollInset:(CGFloat)inset accessory:(NSView*)accessory overlay:(NSView*)overlay
+                         build:(void (^)(NSStackView* stack))build {
     NSView* card = [AscoltoTheme cardView];
     card.translatesAutoresizingMaskIntoConstraints = NO;
     NSScrollView* scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
@@ -663,12 +936,32 @@ static NSString* ascolto_summary_heading(NSString* heading) {
         [document.widthAnchor constraintEqualToAnchor:scroll.contentView.widthAnchor],
     ]];
     [card addSubview:scroll];
-    [NSLayoutConstraint activateConstraints:@[
-        [scroll.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:24],
-        [scroll.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-24],
+    NSMutableArray<NSLayoutConstraint*>* constraints = [NSMutableArray arrayWithArray:@[
+        [scroll.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:inset],
+        [scroll.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-inset],
         [scroll.topAnchor constraintEqualToAnchor:card.topAnchor constant:22],
-        [scroll.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-22],
     ]];
+    if (accessory) {
+        [card addSubview:accessory];
+        [constraints addObjectsFromArray:@[
+            [accessory.leadingAnchor constraintEqualToAnchor:card.leadingAnchor],
+            [accessory.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
+            [accessory.bottomAnchor constraintEqualToAnchor:card.bottomAnchor],
+            [accessory.heightAnchor constraintEqualToConstant:64],
+            [scroll.bottomAnchor constraintEqualToAnchor:accessory.topAnchor],
+        ]];
+    } else {
+        [constraints addObject:[scroll.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-22]];
+    }
+    if (overlay) {
+        NSView* above = accessory ?: card;
+        [card addSubview:overlay];
+        [constraints addObjectsFromArray:@[
+            [overlay.centerXAnchor constraintEqualToAnchor:card.centerXAnchor],
+            [overlay.bottomAnchor constraintEqualToAnchor:above.topAnchor constant:-14],
+        ]];
+    }
+    [NSLayoutConstraint activateConstraints:constraints];
     if (build) build(stack);
     return card;
 }
@@ -852,20 +1145,49 @@ static NSString* ascolto_summary_heading(NSString* heading) {
 }
 
 - (NSView*)transcriptTabFor:(AscoltoCallRecord*)call {
-    NSView* card = [self cardWithScroll:^(NSStackView* stack) {
+    NSArray<AscoltoCallTurn*>* turns = self.detail.turns ?: @[];
+    NSDictionary<NSString*, NSNumber*>* slots = [self speakerSlotsForTurns:turns];
+    NSMutableArray<AscoltoTurnView*>* rows = [NSMutableArray array];
+    NSMutableArray<NSNumber*>* rowSlots = [NSMutableArray array];
+    for (NSUInteger index = 0; index < turns.count; index++) {
+        NSString* label = turns[index].speakerLabel ?: @"";
+        NSInteger slot = slots[label] ? slots[label].integerValue : 0;
+        [rows addObject:[self transcriptTurn:turns[index] slot:slot index:(NSInteger)index]];
+        [rowSlots addObject:@(slot)];
+    }
+    self.turnViews = rows;
+
+    /* Kept audio gets the bar and the player; without it the quiet note stands
+     * alone, because the ticket that renders turns removes audio controls. */
+    AscoltoCallPlayer* player = [self hasKeptAudio] ? [self playerForCall:call] : nil;
+    self.currentTurn = player ? [self turnIndexAtPosition:player.position] : -1;
+    AscoltoAudioBar* bar = player ? [[AscoltoAudioBar alloc] initWithPlayer:player turns:turns slots:rowSlots target:self] : nil;
+    [bar refresh];
+    self.audioBar = bar;
+    if (bar) {
+        AscoltoButton* back = [AscoltoButton title:[@"\u2191 " stringByAppendingString:ASTR(@"Back to the playing point")]
+                                             style:AscoltoButtonStylePrimary target:self action:@selector(backToPlayingPoint:)];
+        back.identifier = @"transcriptBack";
+        back.accessibilityLabel = ASTR(@"Back to the playing point");
+        back.layer.cornerRadius = 16;
+        back.translatesAutoresizingMaskIntoConstraints = NO;
+        back.hidden = YES;
+        [back.heightAnchor constraintEqualToConstant:32].active = YES;
+        [back.widthAnchor constraintGreaterThanOrEqualToConstant:210].active = YES;
+        self.backToPoint = back;
+    }
+
+    NSView* card = [self cardWithScrollInset:(bar ? 12 : 24) accessory:bar overlay:self.backToPoint
+                                       build:^(NSStackView* stack) {
         NSView* previous = [self transcriptHeader];
         if (previous) {
             [stack addArrangedSubview:previous];
             [stack.widthAnchor constraintEqualToAnchor:previous.widthAnchor].active = YES;
         }
-        NSArray<AscoltoCallTurn*>* turns = self.detail.turns ?: @[];
         if (turns.count) {
-            NSDictionary<NSString*, NSNumber*>* slots = [self speakerSlotsForTurns:turns];
-            for (NSUInteger index = 0; index < turns.count; index++) {
-                AscoltoCallTurn* turn = turns[index];
-                NSString* label = turn.speakerLabel ?: @"";
-                NSView* row = [self transcriptTurn:turn slot:slots[label].integerValue];
-                if (previous) [stack setCustomSpacing:index ? 26 : 18 afterView:previous];
+            for (NSUInteger index = 0; index < rows.count; index++) {
+                AscoltoTurnView* row = rows[index];
+                if (previous) [stack setCustomSpacing:index ? 6 : 18 afterView:previous];
                 [stack addArrangedSubview:row];
                 [stack.widthAnchor constraintEqualToAnchor:row.widthAnchor].active = YES;
                 previous = row;
@@ -879,6 +1201,15 @@ static NSString* ascolto_summary_heading(NSString* heading) {
         [self detailLabel:text toStack:stack font:[AscoltoTheme bodyFont] color:AscoltoTheme.ink];
     }];
     card.identifier = @"transcriptTab";
+    for (NSView* view in card.subviews)
+        if ([view isKindOfClass:NSScrollView.class]) self.transcriptScroll = (NSScrollView*)view;
+    if (self.transcriptScroll) {
+        NSClipView* clip = self.transcriptScroll.contentView;
+        clip.postsBoundsChangedNotifications = YES;
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(transcriptClipChanged:)
+                                                   name:NSViewBoundsDidChangeNotification object:clip];
+    }
+    [self highlightCurrentTurn];
     return card;
 }
 
@@ -916,11 +1247,24 @@ static NSString* ascolto_summary_heading(NSString* heading) {
     return slots;
 }
 
-/* A turn: avatar, name and time on one line, the words underneath. */
-- (NSView*)transcriptTurn:(AscoltoCallTurn*)turn slot:(NSInteger)slot {
-    NSView* row = [[NSView alloc] initWithFrame:NSZeroRect];
+/* A turn: avatar, name and time on one line, the words underneath. The row owns
+ * a little padding so the playing turn's fill has room, and a click seeks. */
+- (AscoltoTurnView*)transcriptTurn:(AscoltoCallTurn*)turn slot:(NSInteger)slot index:(NSInteger)index {
+    AscoltoTurnView* row = [[AscoltoTurnView alloc] initWithFrame:NSZeroRect];
     row.translatesAutoresizingMaskIntoConstraints = NO;
+    row.turnIndex = index;
+    row.startMS = turn.startMS;
+    row.cornerRadius = 10;
+    row.identifier = [NSString stringWithFormat:@"turnRow:%ld", (long)index];
     NSString* name = ascolto_speaker_name(turn.speakerLabel);
+    row.accessibilityLabel = [NSString stringWithFormat:@"%@, %@", name, ascolto_turn_time(turn.startMS)];
+    AscoltoFillView* accent = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
+    accent.fillColor = AscoltoTheme.accent;
+    accent.cornerRadius = 1.5;
+    accent.hidden = YES;
+    accent.translatesAutoresizingMaskIntoConstraints = NO;
+    row.accentBar = accent;
+    [row addSubview:accent];
     NSView* avatar = [self avatarForName:name index:slot];
     avatar.identifier = [@"turnAvatar:" stringByAppendingString:turn.speakerLabel ?: @""];
     NSTextField* speaker = [AscoltoTheme label:name font:[AscoltoTheme semiboldFontOfSize:13] color:AscoltoTheme.ink];
@@ -935,18 +1279,24 @@ static NSString* ascolto_summary_heading(NSString* heading) {
     body.translatesAutoresizingMaskIntoConstraints = NO;
     for (NSView* view in @[avatar, speaker, time, body]) [row addSubview:view];
     [NSLayoutConstraint activateConstraints:@[
-        [avatar.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
-        [avatar.topAnchor constraintEqualToAnchor:row.topAnchor],
+        [accent.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:1],
+        [accent.topAnchor constraintEqualToAnchor:row.topAnchor constant:6],
+        [accent.bottomAnchor constraintEqualToAnchor:row.bottomAnchor constant:-6],
+        [accent.widthAnchor constraintEqualToConstant:3],
+        [avatar.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:13],
+        [avatar.topAnchor constraintEqualToAnchor:row.topAnchor constant:10],
         [speaker.leadingAnchor constraintEqualToAnchor:avatar.trailingAnchor constant:11],
         [speaker.centerYAnchor constraintEqualToAnchor:avatar.centerYAnchor],
         [time.leadingAnchor constraintEqualToAnchor:speaker.trailingAnchor constant:10],
         [time.centerYAnchor constraintEqualToAnchor:speaker.centerYAnchor],
-        [time.trailingAnchor constraintLessThanOrEqualToAnchor:row.trailingAnchor],
+        [time.trailingAnchor constraintLessThanOrEqualToAnchor:row.trailingAnchor constant:-14],
         [body.leadingAnchor constraintEqualToAnchor:speaker.leadingAnchor],
-        [body.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+        [body.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-14],
         [body.topAnchor constraintEqualToAnchor:avatar.bottomAnchor constant:4],
-        [body.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
+        [body.bottomAnchor constraintEqualToAnchor:row.bottomAnchor constant:-10],
     ]];
+    NSClickGestureRecognizer* click = [[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(turnClicked:)];
+    [row addGestureRecognizer:click];
     return row;
 }
 
@@ -1091,10 +1441,168 @@ static NSString* ascolto_summary_heading(NSString* heading) {
 /* Kept audio is a saved archive on disk, not a database row: playback, skips
  * and the cloud action all depend on the file being there. */
 - (BOOL)hasKeptAudio {
+    return [self audioPath].length > 0;
+}
+
+/* The playable archive: the stereo M4A macOS writes, or the first channel file
+ * of an imported archive (a single channel is still something to hear). */
+- (NSString*)audioPath {
     NSDictionary<NSString*, NSString*>* artifacts = self.detail.artifacts ?: @{};
     for (NSString* kind in @[@"audio_m4a", @"audio_mic_flac", @"audio_sys_flac"])
-        if (ascolto_file_exists(artifacts[kind])) return YES;
-    return NO;
+        if (ascolto_file_exists(artifacts[kind])) return artifacts[kind];
+    return nil;
+}
+
+#pragma mark - Playback
+
+/* A kept recording's length. The player replaces it with the decoded duration
+ * when it has one; this covers the test output and undecodable files. */
+- (NSTimeInterval)playbackDurationForCall:(AscoltoCallRecord*)call {
+    if (call.started && call.ended) {
+        NSTimeInterval seconds = [call.ended timeIntervalSinceDate:call.started];
+        if (seconds > 0) return seconds;
+    }
+    int64_t lastMS = 0;
+    for (AscoltoCallTurn* turn in self.detail.turns ?: @[]) lastMS = MAX(lastMS, turn.endMS);
+    return lastMS / 1000.0;
+}
+
+/* One player per open call: switching tabs keeps the position, another call
+ * starts from its own beginning. */
+- (AscoltoCallPlayer*)playerForCall:(AscoltoCallRecord*)call {
+    if (self.player && self.playerSessionID == call.sessionID) return self.player;
+    [self.player stop];
+    AscoltoCallPlayer* player = [[AscoltoCallPlayer alloc] initWithPath:[self audioPath]
+                                                              duration:[self playbackDurationForCall:call]];
+    __weak AscoltoCallsViewController* weakSelf = self;
+    player.onTick = ^{ [weakSelf playerTicked]; };
+    self.player = player;
+    self.playerSessionID = call.sessionID;
+    self.following = YES;
+    self.currentTurn = -1;
+    return player;
+}
+
+- (void)stopPlayer {
+    [self.player stop];
+    self.player = nil;
+    self.playerSessionID = 0;
+    self.following = YES;
+    self.currentTurn = -1;
+    [self highlightCurrentTurn];
+}
+
+/* The turn being played is the last one that already started, so the highlight
+ * and the follow stay on a turn instead of flickering between them. */
+- (NSInteger)turnIndexAtPosition:(NSTimeInterval)seconds {
+    NSInteger found = -1;
+    NSArray<AscoltoCallTurn*>* turns = self.detail.turns ?: @[];
+    for (NSInteger index = 0; index < (NSInteger)turns.count; index++)
+        if (turns[index].startMS / 1000.0 <= seconds + 0.05) found = index;
+    return found;
+}
+
+- (void)highlightCurrentTurn {
+    for (NSUInteger index = 0; index < self.turnViews.count; index++)
+        [self.turnViews[index] setCurrent:(NSInteger)index == self.currentTurn];
+}
+
+- (void)playerTicked {
+    if (!self.player || !self.audioBar) return;
+    [self.audioBar refresh];
+    NSInteger index = [self turnIndexAtPosition:self.player.position];
+    if (index != self.currentTurn) {
+        self.currentTurn = index;
+        [self highlightCurrentTurn];
+        if (self.following) [self scrollToTurn:index];
+    }
+    self.backToPoint.hidden = self.following || self.currentTurn < 0;
+}
+
+/* Keep the playing turn in the visible part of the list, without centring it
+ * more than needed. Programmatic scrolling never counts as the user's. */
+- (void)scrollToTurn:(NSInteger)index {
+    if (index < 0 || index >= (NSInteger)self.turnViews.count || !self.transcriptScroll) return;
+    NSView* document = self.transcriptScroll.documentView;
+    if (!document) return;
+    NSView* row = self.turnViews[(NSUInteger)index];
+    [document layoutSubtreeIfNeeded];
+    NSRect target = [row convertRect:row.bounds toView:document];
+    self.adjustingScroll = YES;
+    [document scrollRectToVisible:NSInsetRect(target, 0, -16)];
+    [self.transcriptScroll reflectScrolledClipView:self.transcriptScroll.contentView];
+    self.adjustingScroll = NO;
+}
+
+- (void)togglePlayback:(id)sender {
+    (void)sender;
+    if (!self.player) return;
+    [self.player toggle];
+    if (self.player.playing) self.following = YES;
+    [self playerTicked];
+    if (self.player.playing) [self scrollToTurn:self.currentTurn];
+}
+
+- (void)skipBackward:(id)sender {
+    (void)sender;
+    [self.player skipBy:-10];
+    [self playerTicked];
+}
+
+- (void)skipForward:(id)sender {
+    (void)sender;
+    [self.player skipBy:10];
+    [self playerTicked];
+}
+
+- (void)cyclePlaybackSpeed:(id)sender {
+    (void)sender;
+    double rate = self.player.rate;
+    self.player.rate = rate < 1.25 ? 1.5 : rate < 1.75 ? 2.0 : 1.0;
+    [self playerTicked];
+}
+
+/* Clicking a turn seeks there and plays it: the list follows the words the user
+ * asked to hear. */
+- (void)turnClicked:(NSClickGestureRecognizer*)gesture {
+    if (![gesture.view isKindOfClass:AscoltoTurnView.class] || !self.player) return;
+    AscoltoTurnView* row = (AscoltoTurnView*)gesture.view;
+    [self.player seekTo:row.startMS / 1000.0];
+    if (!self.player.playing) [self.player play];
+    self.following = YES;
+    [self playerTicked];
+    [self scrollToTurn:row.turnIndex];
+}
+
+- (void)backToPlayingPoint:(id)sender {
+    (void)sender;
+    self.following = YES;
+    self.backToPoint.hidden = YES;
+    [self scrollToTurn:self.currentTurn];
+}
+
+/* A scroll the list performs itself is guarded by adjustingScroll, so reaching
+ * this point means the user moved the list away from the playing turn. A live
+ * resize is the window, not the user reading elsewhere. */
+- (void)transcriptClipChanged:(NSNotification*)notification {
+    (void)notification;
+    /* Filling the card for the first time is not a scroll, and a live resize
+     * is the window, not the user reading elsewhere. */
+    if (self.adjustingScroll || self.view.inLiveResize) return;
+    self.following = NO;
+    self.backToPoint.hidden = self.currentTurn < 0;
+}
+
+/* Leave the tab: drop the views and the observers, keep the position. */
+- (void)teardownTranscript {
+    if (self.transcriptScroll)
+        [NSNotificationCenter.defaultCenter removeObserver:self name:NSViewBoundsDidChangeNotification
+                                                    object:self.transcriptScroll.contentView];
+    self.transcriptScroll = nil;
+    self.audioBar = nil;
+    self.turnViews = nil;
+    self.backToPoint = nil;
+    self.currentTurn = -1;
 }
 
 - (NSString*)transcriptionDetailFor:(AscoltoCallRecord*)call model:(NSString*)model {
@@ -1409,12 +1917,16 @@ static NSString* ascolto_summary_heading(NSString* heading) {
     self.detailTab = 0;
     self.summaryMessage = nil;
     self.activityMessage = nil;
+    [self stopPlayer];
     [self renderList];
     [self renderDetail];
     [self loadDetailFor:record];
 }
 
 - (void)renderDetail {
+    [self teardownTranscript];
+    /* Audio never plays from a tab that has no controls on screen. */
+    if (self.detailTab != 1) [self.player pause];
     for (NSView* view in self.detailContainer.subviews.copy) [view removeFromSuperview];
     AscoltoCallRecord* call = self.selected;
     if (!call) return;
@@ -1559,6 +2071,8 @@ static NSString* ascolto_summary_heading(NSString* heading) {
 
 - (void)back:(id)sender {
     (void)sender;
+    [self stopPlayer];
+    [self teardownTranscript];
     self.selected = nil;
     self.detail = nil;
     self.summaryMessage = nil;
