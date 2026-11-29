@@ -79,6 +79,15 @@
     (void)notification;
     [self.timer invalidate];
     self.timer = nil;
+    /* The welcome window is not an app window: with it gone, a menu-bar-only
+       app must go back to the accessory policy instead of keeping its Dock icon
+       and menu bar. A call window still open keeps the regular policy. */
+    dispatch_async(dispatch_get_main_queue(), ^{
+        BOOL visible = NO;
+        for (NSWindow* window in NSApp.windows)
+            if (window.isVisible && window != self.window) { visible = YES; break; }
+        if (!visible) [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    });
 }
 
 - (NSString*)permissionSignature {
