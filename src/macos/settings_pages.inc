@@ -313,6 +313,7 @@ static const CGFloat MainWidth = 468, SideWidth = 256, CardPad = 20;
     liveSwitch.target = _actionTarget;
     liveSwitch.action = @selector(onToggleLiveTranslation:);
     liveSwitch.identifier = @"liveTranslationToggle";
+    self.liveTranslationSwitch = liveSwitch;
     liveSwitch.accessibilityLabel = ASTR(@"Translate in Italian during the call");
     [liveSwitch sizeToFit];
 
@@ -543,8 +544,11 @@ static const CGFloat MainWidth = 468, SideWidth = 256, CardPad = 20;
 
 - (NSString*)localQueueSignature:(NSDictionary*)queue {
     if (!queue) return @"";
-    return [NSString stringWithFormat:@"%@/%@/%@/%@/%@", queue[@"processing"], queue[@"queued"], queue[@"retry"],
-        queue[@"cancel"], queue[@"model"]];
+    /* Progress and errors belong to the signature: a job that moves without
+       changing its counters must still refresh the panel. */
+    return [NSString stringWithFormat:@"%@/%@/%@/%@/%@/%@/%@/%@", queue[@"processing"], queue[@"queued"],
+        queue[@"retry"], queue[@"cancel"], queue[@"model"], queue[@"progress"], queue[@"error"],
+        queue[@"state"]];
 }
 
 - (void)buildLocalQueuePanel:(NSDictionary*)queue {

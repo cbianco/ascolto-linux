@@ -93,6 +93,9 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
 @property NSPopUpButton* account;
 @property NSButton* automatic;
 @property NSSwitch* monitoring;
+/* Reached from refreshNativeValues so the switch follows the session, not only
+   the moment its page was built. */
+@property NSSwitch* liveTranslationSwitch;
 @property NSButton* saveAudio;
 @property NSButton* connect;
 @property NSButton* useProvider;
@@ -1425,6 +1428,10 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
     [self refreshShellBadge];
     if (_calls && [self callsCategory]) [_calls refreshSetup];
     _monitoring.state = [values[@"automatic"] boolValue]; _saveAudio.state = [values[@"saveAudio"] boolValue];
+    if (self.liveTranslationSwitch) {
+        NSControlStateValue wanted = [values[@"liveEnabled"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+        if (self.liveTranslationSwitch.state != wanted) self.liveTranslationSwitch.state = wanted;
+    }
     if (!_nativeMenuTracking) {
         for (NSPopUpButton* popup in _nativePopups) {
             NSMenu* menu = values[popup.identifier];
