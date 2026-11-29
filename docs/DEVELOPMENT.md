@@ -60,10 +60,11 @@ previews of Advanced, Cloud transcription, the local queue recovery and the
 Activity subpage are written to `build/settings-previews/`.
 Preview hooks: `ASCOLTO_UI_LANGUAGE=it|en` pins the copy,
 `ASCOLTO_OPEN_SECTION=<section>` opens a window section on launch,
-`ASCOLTO_ONBOARDING_STEP=0…4` opens a wizard step and
+`ASCOLTO_ONBOARDING_STEP=0…2` opens a wizard step and
 `ASCOLTO_SKIP_ONBOARDING=1` bypasses the first-run wizard. See
 [the redesign implementation](design/redesign.md).
-`make test-history` also writes PNG previews of the real live panel at 420×560
+`make test-history` also writes PNG previews of the 3-step onboarding wizard at
+1080×720 to `build/onboarding-previews/`, and the real live panel at 420×560
 to `build/panel-previews/` (active, scrolled back, waiting, missing language,
 stop confirmation, search in light/dark and the dark panel, Italian copy) for
 comparison with the design board. It writes the Call shell and the call detail's Riassunto, Trascrizione, Attività

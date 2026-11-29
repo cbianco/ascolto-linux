@@ -1,6 +1,6 @@
 # 19: Three-step onboarding
 
-Status: ready-for-agent
+Status: done
 Blocked by: 09
 Spec: ../spec.md
 

@@ -8,6 +8,7 @@
 #import "../src/macos/strings.h"
 #import "../src/macos/theme.h"
 #import "../src/macos/live_panel.h"
+#import "../src/macos/onboarding.h"
 #include <assert.h>
 #include <math.h>
 #include <sqlite3.h>
@@ -22,8 +23,13 @@
 @interface AscoltoMenuController : NSObject
 @property(nonatomic, assign) ascolto_live_app_t *app;
 @property(nonatomic, strong) NSMenu *statusMenu;
+@property(nonatomic, strong) AscoltoOnboardingController *onboarding;
+@property(nonatomic, strong) AscoltoSettingsWindow *settingsWindow;
 - (void)rebuildMenu;
 - (BOOL)applicationShouldHandleReopen:(NSApplication*)sender hasVisibleWindows:(BOOL)visible;
+- (void)showOnboarding;
+- (void)onShowOnboarding:(id)sender;
+- (void)prepareSettings;
 @end
 
 @interface AscoltoSettingsWindow (HistoryTesting)
@@ -1666,6 +1672,173 @@ static void verify_live_panel_search(AscoltoMenuController *controller,
   else unsetenv("ASCOLTO_UI_LANGUAGE");
 }
 
+static NSButton *find_button_with_action(NSView *view, SEL action) {
+  if ([view isKindOfClass:NSButton.class] && [(NSButton *)view action] == action)
+    return (NSButton *)view;
+  for (NSView *child in view.subviews) {
+    NSButton *found = find_button_with_action(child, action);
+    if (found) return found;
+  }
+  return nil;
+}
+
+static NSButton *find_button_with_title(NSView *view, NSString *title) {
+  if ([view isKindOfClass:NSButton.class]) {
+    NSButton *b = (NSButton *)view;
+    if ([b.title containsString:title] || [b.attributedTitle.string containsString:title])
+      return b;
+  }
+  for (NSView *child in view.subviews) {
+    NSButton *found = find_button_with_title(child, title);
+    if (found) return found;
+  }
+  return nil;
+}
+
+static void write_onboarding_preview(NSView *canvas, NSString *directory, NSString *name) {
+  [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:NULL];
+  [canvas layoutSubtreeIfNeeded];
+  [canvas displayIfNeeded];
+  assert(NSWidth(canvas.bounds) == 1080 && NSHeight(canvas.bounds) == 720);
+  NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc]
+      initWithBitmapDataPlanes:NULL
+                    pixelsWide:1080
+                    pixelsHigh:720
+                 bitsPerSample:8
+               samplesPerPixel:4
+                      hasAlpha:YES
+                      isPlanar:NO
+                colorSpaceName:NSDeviceRGBColorSpace
+                   bytesPerRow:0
+                  bitsPerPixel:0];
+  [canvas cacheDisplayInRect:canvas.bounds toBitmapImageRep:bitmap];
+  NSString *path = [directory stringByAppendingPathComponent:name];
+  assert([[bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES]);
+}
+
+static void verify_onboarding(AscoltoMenuController *controller,
+                              AscoltoSettingsWindow *mainWindow,
+                              ascolto_live_app_t *app,
+                              NSString *previewsDirectory) {
+  const char *previousLanguage = getenv("ASCOLTO_UI_LANGUAGE");
+  char savedLanguage[16] = {0};
+  if (previousLanguage)
+    snprintf(savedLanguage, sizeof(savedLanguage), "%s", previousLanguage);
+  setenv("ASCOLTO_UI_LANGUAGE", "it", 1);
+  AscoltoSetUILanguagePreference(@"it");
+
+  /* Acceptance criterion 2: AI and ready steps gone (max 3 steps: 0, 1, 2) */
+  [controller showOnboarding];
+  assert(controller.onboarding != nil);
+  NSWindow *window = controller.onboarding.window;
+  assert(window != nil);
+  window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+  NSView *canvas = window.contentView;
+  pump_run_loop(0.2);
+
+  /* Step 0: Welcome and privacy */
+  assert([[controller.onboarding valueForKey:@"step"] integerValue] == 0);
+  assert(view_contains_text(canvas, @"Ascolto trascrive le tue call, sul tuo Mac"));
+  assert(view_contains_text(canvas, @"Registra quando parte una call e ti dà testo e riassunto."));
+  assert(view_contains_text(canvas, @"L’audio resta sul Mac"));
+  assert(view_contains_text(canvas, @"La trascrizione non usa il cloud."));
+  assert(view_contains_text(canvas, @"Il cloud è una tua scelta"));
+  assert(view_contains_text(canvas, @"Riassunti e trascrizione online sono spenti."));
+  assert(view_contains_text(canvas, @"Avvisa chi partecipa"));
+  assert(view_contains_text(canvas, @"Registrare richiede il consenso degli altri."));
+  write_onboarding_preview(canvas, previewsDirectory, @"onboarding-1-benvenuto.png");
+
+  /* Click Continua to go to step 1 (Permissions) */
+  NSButton *continueBtn = find_button_with_title(canvas, @"Continua");
+  assert(continueBtn != nil && continueBtn.enabled);
+  [NSApp sendAction:continueBtn.action to:continueBtn.target from:continueBtn];
+  pump_run_loop(0.2);
+  assert([[controller.onboarding valueForKey:@"step"] integerValue] == 1);
+
+  /* Step 1: Permissions
+   * Acceptance criterion 1: Can continue without system audio, stating the consequence */
+  pthread_mutex_lock(&app->snapshot_lock);
+  app->snapshot.microphone_permission = ASCOLTO_PERMISSION_GRANTED;
+  app->snapshot.audio_capture_permission = ASCOLTO_PERMISSION_DENIED;
+  app->snapshot.accessibility_permission = ASCOLTO_PERMISSION_NOT_DETERMINED;
+  app->snapshot.calendar_permission = ASCOLTO_PERMISSION_NOT_DETERMINED;
+  pthread_mutex_unlock(&app->snapshot_lock);
+  [controller.onboarding performSelector:@selector(render)];
+  pump_run_loop(0.2);
+
+  assert(view_contains_text(canvas, @"Servono due permessi"));
+  assert(view_contains_text(canvas, @"Gli altri due sono facoltativi: puoi concederli più tardi."));
+  assert(view_contains_text(canvas, @"Microfono"));
+  assert(view_contains_text(canvas, @"Serve per trascrivere la tua voce."));
+  assert(view_contains_text(canvas, @"Concesso"));
+  assert(view_contains_text(canvas, @"Audio di sistema"));
+  assert(view_contains_text(canvas, @"Serve per sentire gli altri partecipanti."));
+  assert(view_contains_text(canvas, @"Manca"));
+  assert(view_contains_text(canvas, @"Accessibilità"));
+  assert(view_contains_text(canvas, @"Legge il titolo della finestra della call."));
+  assert(view_contains_text(canvas, @"Non attivo"));
+  assert(view_contains_text(canvas, @"Calendario"));
+  assert(view_contains_text(canvas, @"Aggiunge titolo e partecipanti."));
+
+  /* Stating the consequence of missing system audio */
+  assert(view_contains_text(canvas, @"Senza audio di sistema registri solo il tuo microfono."));
+
+  /* Can continue without system audio: button is present and enabled */
+  continueBtn = find_button_with_title(canvas, @"Continua");
+  assert(continueBtn != nil && continueBtn.enabled);
+  write_onboarding_preview(canvas, previewsDirectory, @"onboarding-2-permessi.png");
+
+  /* Click Continua to go to step 2 (Live translation) */
+  [NSApp sendAction:continueBtn.action to:continueBtn.target from:continueBtn];
+  pump_run_loop(0.2);
+  assert([[controller.onboarding valueForKey:@"step"] integerValue] == 2);
+
+  /* Step 2: Live translation */
+  assert(view_contains_text(canvas, @"Vuoi la traduzione durante la call?"));
+  assert(view_contains_text(canvas, @"Se le tue call sono in inglese, vedi l’italiano frase per frase."));
+  assert(view_contains_text(canvas, @"Traduzione live"));
+  assert(view_contains_text(canvas, @"Sul Mac: nessun testo va al cloud"));
+  assert(view_contains_text(canvas, @"Puoi cambiarla quando vuoi dalle Impostazioni o dalla menu bar."));
+
+  /* Toggle live translation */
+  NSSwitch *toggle = [controller.onboarding valueForKey:@"liveToggle"];
+  assert(toggle != nil);
+  toggle.state = NSControlStateValueOn;
+  [NSApp sendAction:toggle.action to:toggle.target from:toggle];
+  pump_run_loop(0.2);
+  assert(app->config.live_translation == true);
+
+  write_onboarding_preview(canvas, previewsDirectory, @"onboarding-3-traduzione-live.png");
+
+  /* Acceptance criterion 2: AI and ready steps are gone.
+   * Clicking "Inizia" completes onboarding directly without any AI/ready steps. */
+  NSButton *startBtn = find_button_with_title(canvas, @"Inizia");
+  assert(startBtn != nil && startBtn.enabled);
+  [NSApp sendAction:startBtn.action to:startBtn.target from:startBtn];
+  pump_run_loop(0.2);
+  assert([[NSUserDefaults standardUserDefaults] boolForKey:@"onboardingComplete"] == YES);
+  assert(!window.isVisible);
+  assert([[controller.onboarding valueForKey:@"step"] integerValue] <= 2);
+
+  /* Acceptance criterion 3: Can be reopened from General */
+  [controller prepareSettings];
+  [controller.settingsWindow showSection:@"General"];
+  pump_run_loop(0.2);
+  NSButton *showIntro = find_button_with_action(mainWindow.window.contentView, @selector(onShowOnboarding:));
+  assert(showIntro != nil);
+  [NSApp sendAction:showIntro.action to:showIntro.target from:showIntro];
+  pump_run_loop(0.2);
+  assert(controller.onboarding.window.isVisible);
+  assert([[controller.onboarding valueForKey:@"step"] integerValue] == 0);
+  assert(view_contains_text(controller.onboarding.window.contentView, @"Ascolto trascrive le tue call, sul tuo Mac"));
+  [controller.onboarding close];
+  [mainWindow.window close];
+  pump_run_loop(0.1);
+
+  if (savedLanguage[0]) setenv("ASCOLTO_UI_LANGUAGE", savedLanguage, 1);
+  else unsetenv("ASCOLTO_UI_LANGUAGE");
+}
+
 int main(int argc, const char **argv) {
   @autoreleasepool {
     /* Preview files are not source artifacts. */
@@ -1974,6 +2147,7 @@ int main(int argc, const char **argv) {
       if (!launch) {
         verify_live_panel(controller, &app, panelPreviews);
         verify_live_panel_search(controller, &app, panelPreviews);
+        verify_onboarding(controller, mainWindow, &app, @"build/onboarding-previews");
       }
       controller.app = NULL;
       /* A changed future output directory must not hide an existing archive
@@ -2012,6 +2186,7 @@ int main(int argc, const char **argv) {
     puts("Live panel search: magnifier focus hand-off, count/arrows over "
          "translation and original, paused auto-follow, Escape/close PASS; "
          "build/panel-previews/search.png written");
+    puts("Onboarding: 3-step wizard (welcome, permissions with system-audio consequence, live translation), AI and ready steps gone, and reopened from General PASS; build/onboarding-previews/ written");
   }
   return 0;
 }
