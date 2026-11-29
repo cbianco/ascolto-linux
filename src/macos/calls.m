@@ -885,6 +885,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 @property (nonatomic, assign) BOOL loading;
 /* Monotonic list request id: only the newest answer may render. */
 @property (nonatomic, assign) NSUInteger loadGeneration;
+@property (nonatomic, copy) NSString* queueSignature;
 @property (nonatomic, assign) NSInteger detailTab;
 @property (nonatomic, strong) AscoltoCallDetail* detail;
 @property (nonatomic, strong) NSArray<NSString*>* detailTabTitles;
@@ -1040,8 +1041,23 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     if (![self.setupButton.title isEqual:ASTR(@"Open settings")]) self.setupButton.title = ASTR(@"Open settings");
 }
 
+/* The archive follows the post-call queue: a job that moves between queued,
+ * running and finished changes the call it belongs to, and an open detail that
+ * is never reloaded keeps saying "Queued" after completion. */
+- (void)refreshQueueDrivenReload {
+    NSDictionary* (^queue)(void) = self.snapshot ? self.snapshot()[@"localQueue"] : nil;
+    NSDictionary* values = queue ? queue() : nil;
+    if (![values isKindOfClass:NSDictionary.class]) return;
+    NSString* signature = [NSString stringWithFormat:@"%@/%@/%@/%@", values[@"processing"], values[@"queued"],
+        values[@"progress"], values[@"failed"]];
+    if ([signature isEqualToString:self.queueSignature ?: @""]) return;
+    self.queueSignature = signature;
+    [self reload];
+}
+
 - (void)refreshSetup {
     [self refreshRecordingCard];
+    [self refreshQueueDrivenReload];
     [self applyCopy];
     NSInteger missing = [self missingRequiredPermissions];
     self.banner.hidden = missing == 0;
