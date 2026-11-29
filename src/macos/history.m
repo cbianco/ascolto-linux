@@ -1,6 +1,8 @@
 #import "history.h"
 #import "strings.h"
 #import <sqlite3.h>
+#include "ascolto/database.h"
+#include "ascolto/storage.h"
 
 static dispatch_queue_t history_queue(void) {
     static dispatch_queue_t queue;
@@ -145,10 +147,11 @@ static NSString* column(sqlite3_stmt* statement, int index) {
 
 static void load_calls(NSString* config, NSInteger limit, void (^completion)(NSArray<AscoltoCallRecord*>*)) {
     NSMutableArray<AscoltoCallRecord*>* records = [NSMutableArray array];
-    NSString* path = [config stringByDeletingLastPathComponent];
-    NSString* database = [path stringByAppendingPathComponent:@"ascolto.sqlite3"];
-    sqlite3* db = NULL;
-    if (sqlite3_open_v2(database.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, NULL) == SQLITE_OK) {
+    /* The list now shares the archive with rename and delete, so its connection
+     * needs the same write-capable open as the detail: a read-only reader
+     * cannot recreate a WAL the last writer just checkpointed away. */
+    sqlite3* db = open_history_database(config);
+    if (db) {
         const char* sql =
             "SELECT s.id,s.started_at_ms,s.ended_at_ms,s.state,"
             "coalesce(nullif(s.call_title,''),nullif(s.meeting_title,''),s.source_app,''),"
@@ -323,4 +326,146 @@ NSString* AscoltoReadPreview(NSString* path, NSUInteger maxCharacters) {
     if (!text) return nil;
     if (text.length > maxCharacters) text = [[text substringToIndex:maxCharacters] stringByAppendingString:@"\n…"];
     return text;
+}
+
+/* A call folder is the one that holds transcript.md; Data/ and Audio/ sit below
+ * it, so an artifact older than the transcript resolves from them. */
+static NSString* folder_for_artifact(NSString* path) {
+    NSString* parent = path.stringByDeletingLastPathComponent;
+    NSString* name = parent.lastPathComponent;
+    if ([name isEqual:@"Audio"] || [name isEqual:@"Data"])
+        return parent.stringByDeletingLastPathComponent;
+    return parent;
+}
+
+/* What a delete may move to the Trash: whole call folders, and single files
+ * wherever a folder is not the call's own. Legacy archives keep several calls
+ * side by side in the archive root, so a folder is only ever moved when it has
+ * the per-call layout, is not (above) the archive or configuration folder and
+ * holds nothing that belongs to another call. */
+static BOOL path_is_within(NSString* path, NSString* folder) {
+    return [path isEqual:folder] || [path hasPrefix:[folder stringByAppendingString:@"/"]];
+}
+
+static BOOL owns_folder(NSString* folder, NSString* configDirectory, NSString* archiveRoot,
+                        NSArray<NSString*>* otherPaths) {
+    if (folder.pathComponents.count < 3 || [folder isEqual:NSHomeDirectory().stringByStandardizingPath]) return NO;
+    if (path_is_within(configDirectory, folder)) return NO;
+    if (archiveRoot.length && path_is_within(archiveRoot, folder)) return NO;
+    for (NSString* other in otherPaths)
+        if (path_is_within(other, folder)) return NO;
+    BOOL isDirectory = NO;
+    for (NSString* child in @[@"Data", @"Audio"])
+        if ([NSFileManager.defaultManager fileExistsAtPath:[folder stringByAppendingPathComponent:child]
+                                               isDirectory:&isDirectory] && isDirectory) return YES;
+    return NO;
+}
+
+/* Targets for one call and its local retranscription versions: folders first,
+ * then the files that no moved folder already carries. */
+static NSArray<NSString*>* call_trash_targets(sqlite3* db, int64_t sessionID,
+                                              NSString* configDirectory, NSString* archiveRoot) {
+    NSMutableSet<NSNumber*>* sessions = [NSMutableSet setWithObject:@(sessionID)];
+    sqlite3_stmt* statement = NULL;
+    if (sqlite3_prepare_v2(db,
+        "SELECT id FROM sessions WHERE CASE WHEN json_valid(metadata_json) THEN "
+        "json_extract(metadata_json,'$.native_transcription_source_session') END=?1",
+        -1, &statement, NULL) != SQLITE_OK) return nil;
+    sqlite3_bind_int64(statement, 1, (sqlite3_int64)sessionID);
+    while (sqlite3_step(statement) == SQLITE_ROW)
+        [sessions addObject:@(sqlite3_column_int64(statement, 0))];
+    sqlite3_finalize(statement);
+
+    NSMutableArray<NSString*>* own = [NSMutableArray array];
+    NSMutableArray<NSString*>* others = [NSMutableArray array];
+    if (sqlite3_prepare_v2(db, "SELECT session_id,path FROM artifacts", -1, &statement, NULL) != SQLITE_OK) return nil;
+    while (sqlite3_step(statement) == SQLITE_ROW) {
+        NSString* path = column(statement, 1).stringByStandardizingPath;
+        if (!path.length) continue;
+        [([sessions containsObject:@(sqlite3_column_int64(statement, 0))] ? own : others) addObject:path];
+    }
+    sqlite3_finalize(statement);
+
+    NSMutableArray<NSString*>* candidates = [NSMutableArray array];
+    for (NSString* path in own) {
+        NSString* folder = folder_for_artifact(path);
+        if (owns_folder(folder, configDirectory, archiveRoot, others)) [candidates addObject:folder];
+    }
+    [candidates sortUsingComparator:^NSComparisonResult(NSString* left, NSString* right) {
+        return left.length == right.length ? [left compare:right] : left.length < right.length ? NSOrderedAscending : NSOrderedDescending;
+    }];
+    [candidates addObjectsFromArray:own];
+    NSMutableArray<NSString*>* targets = [NSMutableArray array];
+    for (NSString* candidate in candidates) {
+        BOOL covered = NO;
+        for (NSString* kept in targets)
+            if (path_is_within(candidate, kept)) { covered = YES; break; }
+        if (covered) continue;
+        BOOL isDirectory = NO;
+        if (![NSFileManager.defaultManager fileExistsAtPath:candidate isDirectory:&isDirectory]) continue;
+        /* A directory is moved only when it passed the ownership test, and a
+         * file another call also lists stays where it is. */
+        if (isDirectory && !owns_folder(candidate, configDirectory, archiveRoot, others)) continue;
+        if (!isDirectory && [others containsObject:candidate]) continue;
+        [targets addObject:candidate];
+    }
+    return targets;
+}
+
+static BOOL trash_targets(NSArray<NSString*>* targets, NSMutableArray<NSString*>* trashed) {
+    for (NSString* target in targets) {
+        NSURL* result = nil;
+        if (![NSFileManager.defaultManager trashItemAtURL:[NSURL fileURLWithPath:target]
+                                        resultingItemURL:&result error:NULL]) return NO;
+        if (result.path.length) [trashed addObject:result.path];
+    }
+    return YES;
+}
+
+void AscoltoRenameCall(NSString* configPath, int64_t sessionID, NSString* title,
+                       void (^completion)(BOOL saved)) {
+    if (!completion) return;
+    NSString* trimmed = [(title ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!configPath.length || sessionID <= 0 || !trimmed.length) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
+        return;
+    }
+    NSString* config = [configPath copy];
+    dispatch_async(history_queue(), ^{
+        BOOL saved = ascolto_storage_session_title(config.UTF8String, sessionID, trimmed.UTF8String) == SQLITE_OK;
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(saved); });
+    });
+}
+
+void AscoltoDeleteCall(NSString* configPath, int64_t sessionID,
+                       void (^completion)(BOOL deleted, NSArray<NSString*>* trashedPaths)) {
+    if (!completion) return;
+    if (!configPath.length || sessionID <= 0) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, @[]); });
+        return;
+    }
+    NSString* config = [configPath copy];
+    dispatch_async(history_queue(), ^{
+        NSMutableArray<NSString*>* trashed = [NSMutableArray array];
+        NSString* configDirectory = config.stringByDeletingLastPathComponent.stringByStandardizingPath;
+        char root[4096] = "";
+        ascolto_db_t* settings = NULL;
+        if (ascolto_storage_open(config.UTF8String, &settings) == SQLITE_OK) {
+            ascolto_storage_read_text(settings, "output_dir", root, sizeof(root));
+            ascolto_db_close(settings);
+        }
+        NSString* archiveRoot = root[0] ? @(root).stringByStandardizingPath : @"";
+        NSArray<NSString*>* targets = nil;
+        sqlite3* db = open_history_database(config);
+        if (db) {
+            targets = call_trash_targets(db, sessionID, configDirectory, archiveRoot);
+            sqlite3_close(db);
+        }
+        /* The rows go last: a file that cannot reach the Trash leaves the call
+         * visible instead of hiding files that are still in the archive. */
+        BOOL deleted = targets && trash_targets(targets, trashed) &&
+                       ascolto_storage_session_delete(config.UTF8String, sessionID) == SQLITE_OK;
+        NSArray<NSString*>* moved = trashed.copy;
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(deleted, moved); });
+    });
 }

@@ -494,6 +494,61 @@ int ascolto_storage_session(const char *config,
   ascolto_db_close(db);
   return rc;
 }
+int ascolto_storage_session_title(const char *config, int64_t session,
+                                  const char *title) {
+  if (!session || !title || !*title)
+    return SQLITE_MISUSE;
+  ascolto_db_t *db = NULL;
+  int rc = ascolto_storage_open(config, &db);
+  if (rc)
+    return rc;
+  sqlite3_stmt *q = NULL;
+  rc = sqlite3_prepare_v2(ascolto_db_sqlite(db),
+                          "UPDATE sessions SET call_title=?2 WHERE id=?1", -1,
+                          &q, NULL);
+  if (!rc) {
+    sqlite3_bind_int64(q, 1, session);
+    sqlite3_bind_text(q, 2, title, -1, SQLITE_TRANSIENT);
+    int step = sqlite3_step(q);
+    if (step != SQLITE_DONE)
+      rc = sqlite3_errcode(ascolto_db_sqlite(db));
+    else if (!sqlite3_changes(ascolto_db_sqlite(db)))
+      rc = SQLITE_NOTFOUND;
+  }
+  sqlite3_finalize(q);
+  ascolto_db_close(db);
+  return rc;
+}
+int ascolto_storage_session_delete(const char *config, int64_t session) {
+  if (!session)
+    return SQLITE_MISUSE;
+  ascolto_db_t *db = NULL;
+  int rc = ascolto_storage_open(config, &db);
+  if (rc)
+    return rc;
+  rc = ascolto_db_begin(db);
+  sqlite3_stmt *q = NULL;
+  if (!rc)
+    rc = sqlite3_prepare_v2(
+        ascolto_db_sqlite(db),
+        "DELETE FROM sessions WHERE id=?1 OR (CASE WHEN json_valid(metadata_json)"
+        " THEN json_extract(metadata_json,'$.native_transcription_source_session')"
+        " END)=?1",
+        -1, &q, NULL);
+  if (!rc) {
+    sqlite3_bind_int64(q, 1, session);
+    int step = sqlite3_step(q);
+    if (step != SQLITE_DONE)
+      rc = sqlite3_errcode(ascolto_db_sqlite(db));
+  }
+  sqlite3_finalize(q);
+  if (!rc)
+    rc = ascolto_db_commit(db);
+  else
+    ascolto_db_rollback(db);
+  ascolto_db_close(db);
+  return rc;
+}
 int ascolto_storage_state(const char *config, int64_t session,
                           const char *state, const char *metadata) {
   if (!session)

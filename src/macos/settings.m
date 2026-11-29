@@ -572,6 +572,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
         @"setupIncomplete": @(mic != 2 || audio != 2),
         @"autoMonitoring": values[@"automatic"] ?: @YES,
         @"configPath": values[@"config"] ?: @"",
+        @"recordingSessionID": values[@"sessionID"] ?: @0,
     };
 }
 

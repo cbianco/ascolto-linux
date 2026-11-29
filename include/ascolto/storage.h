@@ -15,6 +15,13 @@ int ascolto_storage_flush(const char *config, ascolto_storage_writer_t *writer);
 /* All functions run before UI startup or on existing background action/consumer
  * workers. */
 int ascolto_storage_open(const char *config, ascolto_db_t **out);
+/* Rename a call: the archive title is what the list shows, while artifact file
+ * names never change. An empty title is refused. */
+int ascolto_storage_session_title(const char *config, int64_t session,
+                                  const char *title);
+/* Remove a call and its local retranscription versions from the archive. Their
+ * folders belong to the caller, which moves them to the Trash first. */
+int ascolto_storage_session_delete(const char *config, int64_t session);
 /* Create one private call folder with Data/ and Audio/ subdirectories. */
 int ascolto_storage_call_directory(const char *root, const char *title,
                                     char *out, size_t capacity);

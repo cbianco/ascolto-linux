@@ -201,6 +201,12 @@ Opening a call replaces the list with its header, the **Riassunto**,
 **Trascrizione** and **Attività** tabs and the **Dettagli** column. The header
 carries the title, date, start time, duration, participant count and the
 language of the committed turns; the folder action shows the call in Finder.
+The pencil edits the title in place: Return saves, Escape and an empty title
+restore the previous one, and the archive keeps its file names. The trash asks
+for confirmation, moves the call folder including its local retranscription
+versions to the Trash and then removes the call; the call being recorded has no
+trash action at all. Both writes run on the history queue through
+`ascolto_storage_session_title` and `ascolto_storage_session_delete`.
 Dettagli lists participants, the transcription model and only the files that
 exist on disk, so a deleted artifact never appears. The transcript tab renders
 the committed turns in time order, each with a speaker avatar, name and start

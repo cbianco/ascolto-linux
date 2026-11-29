@@ -62,3 +62,12 @@ void AscoltoLoadRecentCalls(NSString* configPath, NSInteger limit, void (^comple
 void AscoltoLoadCallDetail(NSString* configPath, int64_t sessionID, void (^completion)(AscoltoCallDetail* detail));
 /* Bounded preview for the call detail tabs. */
 NSString* AscoltoReadPreview(NSString* path, NSUInteger maxCharacters);
+
+/* Archive writes, both off the UI thread. Rename keeps the artifact file names
+ * and refuses an empty title. Delete moves the call folder and those of its
+ * local retranscription versions to the Trash first, then removes the rows; a
+ * Trash failure leaves the call intact. */
+void AscoltoRenameCall(NSString* configPath, int64_t sessionID, NSString* title,
+                       void (^completion)(BOOL saved));
+void AscoltoDeleteCall(NSString* configPath, int64_t sessionID,
+                       void (^completion)(BOOL deleted, NSArray<NSString*>* trashedPaths));

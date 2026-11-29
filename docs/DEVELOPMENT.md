@@ -73,7 +73,10 @@ Italian fixtures, regeneration exercised against the real worker with no
 provider connected). The Trascrizione previews include Originale, Entrambi and
 Italiano on a call translated mid-way, a microphone turn that keeps its
 original, a call without live translation, the audio player while playing and
-the list scrolled away from the playing turn. The suite runs with
+the list scrolled away from the playing turn. `call-detail-rename.png` shows the
+in-place title editor and `call-detail-delete.png` the delete confirmation over
+the dimmed window; the suite deletes its own fixture call through the real Trash
+and removes it afterwards. The suite runs with
 `ASCOLTO_SILENT_AUDIO=1`: the player keeps its real timeline on the wall clock
 but never opens an audio device, so the tests make no sound.
 See [LOCAL_STT.md](LOCAL_STT.md) for opt-in native runtime and production-pipeline

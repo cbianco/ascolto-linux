@@ -122,6 +122,45 @@ static NSString* ascolto_status_text(AscoltoCallRecord* record) {
 + (instancetype)symbol:(NSString*)symbol accessibilityLabel:(NSString*)label target:(id)target action:(SEL)action;
 @end
 
+/* Red on pink action for a destructive confirmation (design board). */
+@interface AscoltoDestructiveButton : AscoltoButton
+@end
+
+/* AscoltoButton styles itself privately; the destructive variant keeps drawing
+ * its own colours across appearance changes. */
+@interface AscoltoButton (CallsStyle)
+- (void)applyStyle;
+@end
+
+@implementation AscoltoDestructiveButton
++ (instancetype)title:(NSString*)title target:(id)target action:(SEL)action {
+    AscoltoDestructiveButton* button = [[self alloc] initWithFrame:NSZeroRect];
+    button.target = target;
+    button.action = action;
+    button.style = AscoltoButtonStylePlain;
+    button.bordered = NO;
+    button.wantsLayer = YES;
+    button.layer.cornerRadius = 10;
+    button.focusRingType = NSFocusRingTypeNone;
+    [button setTitle:title];
+    return button;
+}
+- (void)applyStyle {
+    [super applyStyle];
+    NSMutableParagraphStyle* centred = [[NSMutableParagraphStyle alloc] init];
+    centred.alignment = NSTextAlignmentCenter;
+    self.attributedTitle = [[NSAttributedString alloc] initWithString:self.title attributes:@{
+        NSForegroundColorAttributeName: [AscoltoTheme toneInk:AscoltoToneRequired],
+        NSFontAttributeName: [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold],
+        NSParagraphStyleAttributeName: centred,
+    }];
+    [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        self.layer.backgroundColor = [AscoltoTheme toneFill:AscoltoToneRequired].CGColor;
+        self.layer.borderWidth = 0;
+    }];
+}
+@end
+
 @implementation AscoltoIconButton
 + (instancetype)symbol:(NSString*)symbol accessibilityLabel:(NSString*)label target:(id)target action:(SEL)action {
     AscoltoIconButton* button = [AscoltoIconButton buttonWithTitle:@"" target:target action:action];
@@ -602,6 +641,13 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 /* 0 Originale, 1 Entrambi, 2 Italiano; only a translated call shows it. */
 @property (nonatomic, assign) NSInteger translationMode;
 @property (nonatomic, strong) AscoltoTranscriptSelector* translationSelector;
+/* The title is edited in place: Return saves, Escape restores the previous one. */
+@property (nonatomic, assign) BOOL renaming;
+@property (nonatomic, strong) NSTextField* titleField;
+/* Confirmation veil over the whole window while a call is about to be deleted. */
+@property (nonatomic, strong) NSView* deleteOverlay;
+/* Quiet failure line under the header; never a modal error after an action. */
+@property (nonatomic, copy) NSString* actionMessage;
 @end
 
 @implementation AscoltoCallsViewController
@@ -647,6 +693,9 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     self.loading = NO;
     [self.setupTimer invalidate];
     self.setupTimer = nil;
+    [self dismissDeleteConfirmation];
+    self.renaming = NO;
+    self.titleField = nil;
     [self stopPlayer];
     NSTask* task = self.summaryTask;
     self.summaryTask = nil;
@@ -880,6 +929,8 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     for (AscoltoCallRecord* call in calls) {
         if (call.sessionID != self.selected.sessionID) continue;
         self.selected = call;
+        /* A background reload never pulls the title out of an edit. */
+        if (self.renaming) return;
         [self renderDetail];
         [self loadDetailFor:call];
         return;
@@ -988,8 +1039,17 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 }
 
 - (void)controlTextDidChange:(NSNotification*)notification {
-    (void)notification;
+    if (notification.object == self.titleField) return;
     [self renderList];
+}
+
+/* Return saves the title, Escape restores the previous one. */
+- (BOOL)control:(NSControl*)control textView:(NSTextView*)textView doCommandBySelector:(SEL)command {
+    (void)textView;
+    if (control != self.titleField) return NO;
+    if (command == @selector(insertNewline:)) { [self commitRename]; return YES; }
+    if (command == @selector(cancelOperation:)) { [self cancelRename]; return YES; }
+    return NO;
 }
 
 - (void)focusSearch:(id)sender {
@@ -2026,29 +2086,257 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [title setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
     NSView* spacer = [[NSView alloc] initWithFrame:NSZeroRect];
     [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-    NSMutableArray<NSView*>* titleViews = [NSMutableArray arrayWithObjects:title, spacer, nil];
+    NSMutableArray<NSView*>* titleViews = [NSMutableArray arrayWithObject:self.renaming ? [self titleEditorFor:call] : title];
+    [titleViews addObject:spacer];
+    /* Header actions in board order: show in Finder, rename, delete. The call
+     * being recorded keeps its files away from the Trash. */
     if (call.folderPath.length) {
         NSButton* reveal = [AscoltoIconButton symbol:@"folder" accessibilityLabel:ASTR(@"Show in Finder") target:self action:@selector(openFolder:)];
         reveal.identifier = @"detailShowInFinder";
         [titleViews addObject:reveal];
     }
+    NSButton* rename = [AscoltoIconButton symbol:@"pencil" accessibilityLabel:ASTR(@"Rename") target:self action:@selector(beginRename:)];
+    rename.identifier = @"detailRename";
+    [titleViews addObject:rename];
+    if (![self isRecordingCall:call]) {
+        AscoltoIconButton* remove = [AscoltoIconButton symbol:@"trash" accessibilityLabel:ASTR(@"Delete") target:self action:@selector(confirmDelete:)];
+        remove.identifier = @"detailDelete";
+        remove.fillColor = [AscoltoTheme toneFill:AscoltoToneRequired];
+        remove.contentTintColor = [AscoltoTheme toneInk:AscoltoToneRequired];
+        [titleViews addObject:remove];
+    }
     NSStackView* titleRow = [NSStackView stackViewWithViews:titleViews];
     titleRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     titleRow.alignment = NSLayoutAttributeCenterY;
-    titleRow.spacing = 16;
+    titleRow.spacing = 8;
     [header addArrangedSubview:titleRow];
     [header.widthAnchor constraintEqualToAnchor:titleRow.widthAnchor].active = YES;
     [header setCustomSpacing:6 afterView:titleRow];
 
-    NSTextField* meta = [AscoltoTheme label:[self detailMetaFor:call] font:[NSFont systemFontOfSize:13 weight:NSFontWeightRegular] color:AscoltoTheme.muted];
-    meta.identifier = @"detailMeta";
+    NSTextField* meta = self.renaming
+        ? [AscoltoTheme label:ASTR(@"Press Return to save · Esc to cancel") font:[AscoltoTheme captionFont] color:AscoltoTheme.muted]
+        : [AscoltoTheme label:[self detailMetaFor:call] font:[NSFont systemFontOfSize:13 weight:NSFontWeightRegular] color:AscoltoTheme.muted];
+    meta.identifier = self.renaming ? @"detailRenameHint" : @"detailMeta";
     [header addArrangedSubview:meta];
     [header setCustomSpacing:20 afterView:meta];
+    if (self.actionMessage.length) {
+        NSTextField* message = [AscoltoTheme label:self.actionMessage font:[AscoltoTheme captionFont]
+                                             color:[AscoltoTheme toneInk:AscoltoToneRequired]];
+        message.identifier = @"detailActionMessage";
+        [header setCustomSpacing:6 afterView:meta];
+        [header addArrangedSubview:message];
+        [header setCustomSpacing:20 afterView:message];
+    }
 
     NSView* tabs = [self detailTabsView];
     [header addArrangedSubview:tabs];
     [header.widthAnchor constraintEqualToAnchor:tabs.widthAnchor].active = YES;
     return header;
+}
+
+/* Rename edits the title in place, in the header's own type size. */
+- (NSView*)titleEditorFor:(AscoltoCallRecord*)call {
+    AscoltoFillView* box = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
+    box.identifier = @"detailRenameBox";
+    box.fillColor = AscoltoTheme.card;
+    box.borderColor = AscoltoTheme.accent;
+    box.borderWidth = 2;
+    box.cornerRadius = 12;
+    box.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSTextField* field = [[NSTextField alloc] initWithFrame:NSZeroRect];
+    field.identifier = @"detailTitleField";
+    field.bordered = NO;
+    field.bezeled = NO;
+    field.drawsBackground = NO;
+    field.focusRingType = NSFocusRingTypeNone;
+    field.font = [AscoltoTheme displayFont];
+    field.textColor = AscoltoTheme.ink;
+    field.lineBreakMode = NSLineBreakByTruncatingTail;
+    field.stringValue = call.title;
+    field.delegate = self;
+    field.accessibilityLabel = ASTR(@"Rename");
+    field.translatesAutoresizingMaskIntoConstraints = NO;
+    [box addSubview:field];
+    [NSLayoutConstraint activateConstraints:@[
+        [box.widthAnchor constraintEqualToConstant:480],
+        [box.heightAnchor constraintEqualToConstant:46],
+        [field.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:10],
+        [field.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-10],
+        [field.centerYAnchor constraintEqualToAnchor:box.centerYAnchor],
+    ]];
+    self.titleField = field;
+    return box;
+}
+
+/* The call being recorded cannot be deleted, and its files stay put. */
+- (BOOL)isRecordingCall:(AscoltoCallRecord*)call {
+    NSDictionary* values = self.snapshot ? self.snapshot() : @{};
+    int64_t session = [values[@"recordingSessionID"] longLongValue];
+    return call && session > 0 && session == call.sessionID && [values[@"state"] integerValue] != ASCOLTO_STATE_IDLE;
+}
+
+- (NSString*)editedTitle {
+    NSText* editor = self.titleField.currentEditor;
+    NSString* text = editor ? editor.string : self.titleField.stringValue;
+    return [(text ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+
+- (void)beginRename:(id)sender {
+    (void)sender;
+    if (!self.selected || self.renaming) return;
+    self.renaming = YES;
+    self.actionMessage = nil;
+    [self renderDetail];
+    [self.view.window makeFirstResponder:self.titleField];
+    [self.titleField selectText:nil];
+}
+
+- (void)cancelRename {
+    self.renaming = NO;
+    self.titleField = nil;
+    [self renderDetail];
+}
+
+/* Return saves; an empty title restores the previous one instead of saving it. */
+- (void)commitRename {
+    AscoltoCallRecord* call = self.selected;
+    NSString* title = [self editedTitle];
+    self.renaming = NO;
+    self.titleField = nil;
+    if (!call) { [self renderDetail]; return; }
+    if (!title.length || [title isEqual:call.title]) { [self renderDetail]; return; }
+    call.title = title;
+    self.actionMessage = nil;
+    [self renderDetail];
+    NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
+    __weak AscoltoCallsViewController* weakSelf = self;
+    AscoltoRenameCall(config, call.sessionID, title, ^(BOOL saved) {
+        AscoltoCallsViewController* strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (!saved) {
+            strongSelf.actionMessage = ASTR(@"The call could not be renamed.");
+            [strongSelf reload];
+            return;
+        }
+        [strongSelf reload];
+    });
+}
+
+- (void)dismissDeleteConfirmation {
+    [self.deleteOverlay removeFromSuperview];
+    self.deleteOverlay = nil;
+}
+
+/* Destructive actions confirm over the whole window, as on the board. */
+- (void)confirmDelete:(id)sender {
+    (void)sender;
+    AscoltoCallRecord* call = self.selected;
+    if (!call || [self isRecordingCall:call]) return;
+    if (self.renaming) { self.renaming = NO; self.titleField = nil; [self renderDetail]; }
+    [self dismissDeleteConfirmation];
+    NSView* host = self.view.window.contentView ?: self.view;
+    AscoltoFillView* veil = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
+    veil.identifier = @"deleteConfirmation";
+    veil.fillColor = [AscoltoTheme.ink colorWithAlphaComponent:0.35];
+    veil.accessibilityRole = NSAccessibilityGroupRole;
+    veil.accessibilityLabel = [NSString stringWithFormat:ASTR(@"Delete “%@”?"), call.title];
+    veil.translatesAutoresizingMaskIntoConstraints = NO;
+    [host addSubview:veil];
+    [NSLayoutConstraint activateConstraints:@[
+        [veil.leadingAnchor constraintEqualToAnchor:host.leadingAnchor],
+        [veil.trailingAnchor constraintEqualToAnchor:host.trailingAnchor],
+        [veil.topAnchor constraintEqualToAnchor:host.topAnchor],
+        [veil.bottomAnchor constraintEqualToAnchor:host.bottomAnchor],
+    ]];
+    self.deleteOverlay = veil;
+
+    AscoltoFillView* card = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
+    card.fillColor = AscoltoTheme.card;
+    card.cornerRadius = 14;
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    [veil addSubview:card];
+
+    NSTextField* heading = [AscoltoTheme label:[NSString stringWithFormat:ASTR(@"Delete “%@”?"), call.title]
+                                          font:[AscoltoTheme semiboldFontOfSize:17] color:AscoltoTheme.ink];
+    heading.identifier = @"deleteHeading";
+    heading.maximumNumberOfLines = 2;
+    heading.translatesAutoresizingMaskIntoConstraints = NO;
+    NSTextField* body = [AscoltoTheme label:ASTR(@"Audio, transcript and summary are moved to the Trash.\nThe call disappears from the list.")
+                                       font:[NSFont systemFontOfSize:13 weight:NSFontWeightRegular] color:AscoltoTheme.muted];
+    body.identifier = @"deleteBody";
+    body.translatesAutoresizingMaskIntoConstraints = NO;
+    NSMutableParagraphStyle* bodyStyle = [[NSMutableParagraphStyle alloc] init];
+    bodyStyle.lineSpacing = 5;
+    body.attributedStringValue = [[NSAttributedString alloc] initWithString:body.stringValue attributes:@{
+        NSFontAttributeName: body.font,
+        NSForegroundColorAttributeName: body.textColor,
+        NSParagraphStyleAttributeName: bodyStyle,
+    }];
+    NSFont* buttonFont = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+    AscoltoButton* cancel = [AscoltoButton title:ASTR(@"Cancel") style:AscoltoButtonStylePlain target:self action:@selector(cancelDelete:)];
+    cancel.identifier = @"deleteCancel";
+    AscoltoDestructiveButton* confirm = [AscoltoDestructiveButton title:ASTR(@"Move to Trash") target:self action:@selector(performDelete:)];
+    confirm.identifier = @"deleteConfirm";
+    confirm.accessibilityLabel = ASTR(@"Move to Trash");
+    NSView* gap = [[NSView alloc] initWithFrame:NSZeroRect];
+    [gap setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSStackView* buttons = [NSStackView stackViewWithViews:@[gap, cancel, confirm]];
+    buttons.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    buttons.alignment = NSLayoutAttributeCenterY;
+    buttons.spacing = 12;
+    buttons.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:heading];
+    [card addSubview:body];
+    [card addSubview:buttons];
+    [NSLayoutConstraint activateConstraints:@[
+        [card.centerXAnchor constraintEqualToAnchor:veil.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:veil.centerYAnchor],
+        [card.widthAnchor constraintEqualToConstant:440],
+        [heading.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:24],
+        [heading.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-24],
+        [heading.topAnchor constraintEqualToAnchor:card.topAnchor constant:23],
+        [body.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:24],
+        [body.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-24],
+        [body.topAnchor constraintEqualToAnchor:heading.bottomAnchor constant:13],
+        [buttons.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:24],
+        [buttons.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-24],
+        [buttons.topAnchor constraintEqualToAnchor:body.bottomAnchor constant:32],
+        [buttons.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-21],
+        [cancel.widthAnchor constraintGreaterThanOrEqualToConstant:94],
+        [cancel.heightAnchor constraintEqualToConstant:40],
+        [confirm.widthAnchor constraintGreaterThanOrEqualToConstant:ceil([ASTR(@"Move to Trash") sizeWithAttributes:@{NSFontAttributeName: buttonFont}].width) + 44],
+        [confirm.heightAnchor constraintEqualToConstant:40],
+    ]];
+    [self.view.window makeFirstResponder:cancel];
+}
+
+- (void)cancelDelete:(id)sender {
+    (void)sender;
+    [self dismissDeleteConfirmation];
+}
+
+- (void)performDelete:(id)sender {
+    (void)sender;
+    AscoltoCallRecord* call = self.selected;
+    [self dismissDeleteConfirmation];
+    if (!call || [self isRecordingCall:call]) return;
+    NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
+    self.actionMessage = nil;
+    __weak AscoltoCallsViewController* weakSelf = self;
+    AscoltoDeleteCall(config, call.sessionID, ^(BOOL deleted, NSArray<NSString*>* trashedPaths) {
+        (void)trashedPaths;
+        AscoltoCallsViewController* strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (!deleted) {
+            strongSelf.actionMessage = ASTR(@"The call could not be moved to the Trash.");
+            [strongSelf renderDetail];
+            return;
+        }
+        if (!strongSelf.selected || strongSelf.selected.sessionID != call.sessionID) return;
+        [strongSelf back:nil];
+        [strongSelf reload];
+    });
 }
 
 - (NSString*)detailMetaFor:(AscoltoCallRecord*)call {
@@ -2081,6 +2369,10 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 }
 
 - (void)selectCall:(AscoltoCallRecord*)record {
+    [self dismissDeleteConfirmation];
+    self.renaming = NO;
+    self.titleField = nil;
+    self.actionMessage = nil;
     self.selected = record;
     self.detail = nil;
     self.detailTab = 0;
@@ -2146,6 +2438,8 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 
 - (void)changeDetailTab:(NSButton*)sender {
     if (!self.selected) return;
+    /* Leaving the title while editing saves it, like Return. */
+    if (self.renaming) [self commitRename];
     self.detailTab = sender.tag;
     [self renderDetail];
 }
@@ -2243,6 +2537,10 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     (void)sender;
     [self stopPlayer];
     [self teardownTranscript];
+    [self dismissDeleteConfirmation];
+    self.renaming = NO;
+    self.titleField = nil;
+    self.actionMessage = nil;
     self.selected = nil;
     self.detail = nil;
     self.summaryMessage = nil;

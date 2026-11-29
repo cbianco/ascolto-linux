@@ -1092,6 +1092,415 @@ static void verify_translation_tab(AscoltoSettingsWindow *mainWindow,
   }];
 }
 
+/* Ticket 07: rename in place and delete through the Trash. The fixture call
+ * keeps its own folder plus one local retranscription version, so deleting it
+ * must take the whole call away.
+ *
+ * The delete confirmation is a sibling of the page caches in the window, so its
+ * own render is drawn over the composition; it is the real view, not a redraw. */
+static void write_window_preview(AscoltoSettingsWindow *mainWindow, NSView *overlay,
+                                 NSString *name, NSString *previews) {
+  [mainWindow layoutSharedWindow];
+  NSWindow *window = mainWindow.window;
+  [window.contentView layoutSubtreeIfNeeded];
+  NSView *sidebar = [mainWindow valueForKey:@"sidebar"];
+  NSView *page = [mainWindow valueForKey:@"page"];
+  [sidebar layoutSubtreeIfNeeded];
+  [page layoutSubtreeIfNeeded];
+  [window displayIfNeeded];
+  NSSize size = NSMakeSize(NSWidth(sidebar.bounds) + NSWidth(page.bounds),
+                           MAX(NSHeight(sidebar.bounds), NSHeight(page.bounds)));
+  NSBitmapImageRep *out = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+      pixelsWide:size.width pixelsHigh:size.height bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
+      isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+  NSBitmapImageRep *left = [sidebar bitmapImageRepForCachingDisplayInRect:sidebar.bounds];
+  [sidebar cacheDisplayInRect:sidebar.bounds toBitmapImageRep:left];
+  NSBitmapImageRep *right = [page bitmapImageRepForCachingDisplayInRect:page.bounds];
+  [page cacheDisplayInRect:page.bounds toBitmapImageRep:right];
+
+  [NSGraphicsContext saveGraphicsState];
+  NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:out];
+  [[NSColor windowBackgroundColor] setFill];
+  NSRectFill(NSMakeRect(0, 0, size.width, size.height));
+  [left drawInRect:NSMakeRect(0, size.height - NSHeight(sidebar.bounds), NSWidth(sidebar.bounds), NSHeight(sidebar.bounds))];
+  [right drawInRect:NSMakeRect(NSWidth(sidebar.bounds), size.height - NSHeight(page.bounds), NSWidth(page.bounds), NSHeight(page.bounds))
+           fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+  /* Draw the confirmation straight into the final context: it covers the real
+   * sidebar and page, and an intermediate cache would colour-convert it. */
+  NSRect frame = [overlay convertRect:overlay.bounds toView:nil];
+  NSAffineTransform *shift = [NSAffineTransform transform];
+  [shift translateXBy:NSMinX(frame) yBy:NSMinY(frame)];
+  [shift concat];
+  [overlay displayRectIgnoringOpacity:overlay.bounds inContext:NSGraphicsContext.currentContext];
+  [NSGraphicsContext restoreGraphicsState];
+  NSData *png = [out representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+  assert(png.length > 0);
+  NSBitmapImageRep *check = [NSBitmapImageRep imageRepWithData:png];
+  assert(check.pixelsWide == 1080 && check.pixelsHigh == 720);
+  assert([png writeToFile:[previews stringByAppendingPathComponent:name] atomically:YES]);
+}
+
+static NSString *delete_call_folder_name(const char *directory) {
+  return [NSString stringWithFormat:@"delete-call-%@",
+                  [@(directory) lastPathComponent]];
+}
+
+/* A saved recap belongs to a recap job; the artifact row references it and a
+ * database trigger keeps that relationship from blocking the delete. */
+static int64_t seed_recap_job(sqlite3 *db, int64_t session) {
+  sqlite3_stmt *statement = NULL;
+  assert(sqlite3_prepare_v2(db,
+      "INSERT INTO recap_jobs(session_id,provider_code_snapshot,model_id_snapshot,"
+      "model_label_snapshot,language,input_hash,phase,task,attempt,status,"
+      "queued_at_ms,started_at_ms,finished_at_ms) VALUES(?1,'openrouter',"
+      "'fixture/model','Fixture model','it',?2,'final','recap',1,'completed',?3,?3,?3)",
+      -1, &statement, NULL) == SQLITE_OK);
+  sqlite3_bind_int64(statement, 1, session);
+  sqlite3_bind_text(statement, 2,
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", -1,
+      SQLITE_STATIC);
+  sqlite3_bind_int64(statement, 3, ascolto_db_now_ms());
+  assert(sqlite3_step(statement) == SQLITE_DONE);
+  sqlite3_finalize(statement);
+  return sqlite3_last_insert_rowid(db);
+}
+
+static void insert_job_artifact(sqlite3 *db, int64_t session, int64_t job,
+                                const char *kind, const char *path) {
+  sqlite3_stmt *statement = NULL;
+  assert(sqlite3_prepare_v2(db,
+      "INSERT INTO artifacts(session_id,recap_job_id,kind,path,state,created_at_ms) "
+      "VALUES(?1,?2,?3,?4,'ready',?5)", -1, &statement, NULL) == SQLITE_OK);
+  sqlite3_bind_int64(statement, 1, session);
+  sqlite3_bind_int64(statement, 2, job);
+  sqlite3_bind_text(statement, 3, kind, -1, SQLITE_STATIC);
+  sqlite3_bind_text(statement, 4, path, -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(statement, 5, ascolto_db_now_ms());
+  assert(sqlite3_step(statement) == SQLITE_DONE);
+  sqlite3_finalize(statement);
+}
+
+static int64_t seed_delete_call(const char *directory, int64_t *version_session) {
+  NSFileManager *files = NSFileManager.defaultManager;
+  NSString *folder = [@(directory) stringByAppendingPathComponent:delete_call_folder_name(directory)];
+  NSString *data = [folder stringByAppendingPathComponent:@"Data"];
+  NSString *audio = [folder stringByAppendingPathComponent:@"Audio"];
+  NSString *version = [[data stringByAppendingPathComponent:@"Local-transcription-history"]
+      stringByAppendingPathComponent:@"version-20261120"];
+  assert([files createDirectoryAtPath:audio withIntermediateDirectories:YES attributes:nil error:NULL]);
+  assert([files createDirectoryAtPath:version withIntermediateDirectories:YES attributes:nil error:NULL]);
+  NSString *transcript = [folder stringByAppendingPathComponent:@"transcript.md"];
+  NSString *recap = [folder stringByAppendingPathComponent:@"recap.md"];
+  NSString *jsonl = [data stringByAppendingPathComponent:@"transcript.jsonl"];
+  NSString *recording = [audio stringByAppendingPathComponent:@"recording.m4a"];
+  NSString *versionTranscript = [version stringByAppendingPathComponent:@"transcript.md"];
+  NSString *finalRecap = [folder stringByAppendingPathComponent:@"recap-final.md"];
+  for (NSString *path in @[transcript, recap, jsonl, recording, versionTranscript, finalRecap])
+    assert([@"# Fixture\n" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+
+  sqlite3 *db = open_database(directory);
+  int64_t session = insert_session(db, "Call da eliminare", local_day_ms(0, 11, 0),
+                                   local_day_ms(0, 11, 20), "{}");
+  insert_artifact(db, session, "transcript_md", transcript.fileSystemRepresentation, "ready");
+  insert_artifact(db, session, "recap_md", recap.fileSystemRepresentation, "ready");
+  insert_artifact(db, session, "transcript_jsonl", jsonl.fileSystemRepresentation, "ready");
+  insert_artifact(db, session, "audio_m4a", recording.fileSystemRepresentation, "ready");
+  insert_job_artifact(db, session, seed_recap_job(db, session), "recap_md",
+                      finalRecap.fileSystemRepresentation);
+  int64_t speaker = insert_speaker(db, session, "SPEAKER_1");
+  insert_utterance(db, session, speaker, 1000, 2000, "Questa call verra' eliminata.");
+  char metadata[128];
+  snprintf(metadata, sizeof(metadata),
+           "{\"native_transcription_source_session\":%lld}", (long long)session);
+  int64_t versionID = insert_session(db, "Call da eliminare", local_day_ms(0, 12, 0),
+                                     local_day_ms(0, 12, 20), metadata);
+  insert_artifact(db, versionID, "transcript_md", versionTranscript.fileSystemRepresentation, "ready");
+  insert_utterance(db, versionID, insert_speaker(db, versionID, "SPEAKER_1"), 1000, 2000,
+                   "Versione locale della stessa call.");
+  sqlite3_close(db);
+  *version_session = versionID;
+  return session;
+}
+
+static NSString *stored_title(const char *directory, int64_t session) {
+  sqlite3 *db = open_database(directory);
+  sqlite3_stmt *query = NULL;
+  NSString *title = nil;
+  if (sqlite3_prepare_v2(db, "SELECT coalesce(call_title,'') FROM sessions WHERE id=?1",
+                         -1, &query, NULL) == SQLITE_OK) {
+    sqlite3_bind_int64(query, 1, session);
+    if (sqlite3_step(query) == SQLITE_ROW)
+      title = sqlite3_column_text(query, 0) ? @((const char *)sqlite3_column_text(query, 0)) : @"";
+    sqlite3_finalize(query);
+  }
+  sqlite3_close(db);
+  return title;
+}
+
+/* Type into the real field editor; Return and Escape go through its key
+ * bindings, exactly as they do for a user. */
+static void edit_title(AscoltoCallsViewController *calls, NSWindow *window,
+                       NSString *text) {
+  NSTextField *field = (NSTextField *)view_with_identifier([calls valueForKey:@"detailContainer"],
+                                                          @"detailTitleField");
+  assert(field && field.isEditable);
+  [window makeFirstResponder:field];
+  NSTextView *editor = (NSTextView *)field.currentEditor;
+  assert(editor);
+  [editor selectAll:nil];
+  if (text.length)
+    [editor insertText:text replacementRange:NSMakeRange(NSNotFound, 0)];
+  else
+    [editor setString:@""];
+}
+
+static void press_title_key(AscoltoCallsViewController *calls, NSWindow *window,
+                            NSString *characters, unsigned short keyCode) {
+  NSTextField *field = (NSTextField *)view_with_identifier([calls valueForKey:@"detailContainer"],
+                                                          @"detailTitleField");
+  [window makeFirstResponder:field];
+  NSTextView *editor = (NSTextView *)field.currentEditor;
+  assert(editor);
+  NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                             modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+                              windowNumber:window.windowNumber context:nil
+                               characters:characters charactersIgnoringModifiers:characters
+                                 isARepeat:NO keyCode:keyCode];
+  [editor keyDown:event];
+}
+
+/* Legacy archives keep calls side by side in one folder: deleting one must
+ * move only its own files, never the folder or another call's. */
+static void verify_delete_flat_legacy(const char *directory) {
+  NSFileManager *files = NSFileManager.defaultManager;
+  NSString *folder = [@(directory) stringByAppendingPathComponent:@"legacy-flat"];
+  assert([files createDirectoryAtPath:[folder stringByAppendingPathComponent:@"Audio"]
+          withIntermediateDirectories:YES attributes:nil error:NULL]);
+  NSString *suffix = [@(directory) lastPathComponent];
+  NSString *gone = [folder stringByAppendingPathComponent:[suffix stringByAppendingString:@"-gone.md"]];
+  NSString *kept = [folder stringByAppendingPathComponent:[suffix stringByAppendingString:@"-kept.md"]];
+  for (NSString *path in @[gone, kept])
+    assert([@"# Fixture\n" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+  sqlite3 *db = open_database(directory);
+  int64_t first = insert_session(db, "Legacy da eliminare", local_day_ms(-3, 9, 0), local_day_ms(-3, 9, 5), "{}");
+  int64_t second = insert_session(db, "Legacy da tenere", local_day_ms(-3, 10, 0), local_day_ms(-3, 10, 5), "{}");
+  insert_artifact(db, first, "transcript_md", gone.fileSystemRepresentation, "ready");
+  insert_artifact(db, second, "transcript_md", kept.fileSystemRepresentation, "ready");
+  sqlite3_close(db);
+
+  __block BOOL done = NO, deleted = NO;
+  __block NSArray<NSString *> *moved = nil;
+  NSString *config = [@(directory) stringByAppendingPathComponent:@"config.json"];
+  AscoltoDeleteCall(config, first, ^(BOOL ok, NSArray<NSString *> *trashedPaths) {
+    deleted = ok;
+    moved = trashedPaths;
+    done = YES;
+  });
+  NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:10];
+  while (!done && limit.timeIntervalSinceNow > 0) pump_run_loop(0.05);
+  assert(done && deleted);
+  assert(![files fileExistsAtPath:gone]);
+  assert([files fileExistsAtPath:kept]);
+  assert([files fileExistsAtPath:folder]);
+  assert(moved.count == 1);
+  for (NSString *path in moved) assert([files removeItemAtPath:path error:NULL]);
+  puts("Delete in a shared legacy folder... PASS");
+}
+
+static void verify_rename_and_delete(AscoltoSettingsWindow *mainWindow,
+                                     AscoltoCallsViewController *calls, NSString *previews,
+                                     ascolto_live_app_t *app, const char *directory,
+                                     int64_t designSession, int64_t deleteSession,
+                                     int64_t versionSession) {
+  NSWindow *window = mainWindow.window;
+  NSView *detail = [calls valueForKey:@"detailContainer"];
+  NSView *content = window.contentView;
+  NSString *trash = [NSHomeDirectory() stringByAppendingPathComponent:@".Trash"];
+  NSString *trashed = [trash stringByAppendingPathComponent:delete_call_folder_name(directory)];
+  /* A previous interrupted run may have left the same fixture in the Trash. */
+  if ([NSFileManager.defaultManager fileExistsAtPath:trashed])
+    assert([NSFileManager.defaultManager removeItemAtPath:trashed error:NULL]);
+
+  /* The design call offers the three header actions with tooltip and label. */
+  open_detail_card(calls, designSession);
+  pump_run_loop(0.6);
+  NSButton *rename = (NSButton *)view_with_identifier(detail, @"detailRename");
+  NSButton *remove = (NSButton *)view_with_identifier(detail, @"detailDelete");
+  assert(rename && rename.toolTip.length && rename.accessibilityLabel.length);
+  assert(remove && remove.toolTip.length && remove.accessibilityLabel.length);
+
+  /* Rename in place, as on the board: the title becomes a field and the meta
+   * line becomes the keyboard hint. */
+  [rename performClick:nil];
+  pump_run_loop(0.1);
+  NSTextField *field = (NSTextField *)view_with_identifier(detail, @"detailTitleField");
+  assert(field && [field.stringValue isEqual:@"Design review"]);
+  assert(view_has_text(detail, @"Invio per salvare · Esc per annullare"));
+  assert(!view_with_identifier(detail, @"detailMeta"));
+  NSTextView *editor = (NSTextView *)field.currentEditor;
+  assert(editor);
+  [editor setSelectedRange:NSMakeRange(field.stringValue.length, 0)];
+  write_detail_preview(mainWindow, window, @"call-detail-rename.png", previews);
+  /* Escape cancels the edit and nothing is written. */
+  press_title_key(calls, window, @"\x1b", 53);
+  pump_run_loop(0.1);
+  assert(!view_with_identifier(detail, @"detailTitleField"));
+  assert(view_with_identifier(detail, @"detailMeta"));
+  assert(view_has_text(detail, @"Design review"));
+  pump_run_loop(0.3);
+  assert([stored_title(directory, designSession) isEqual:@"Design review"]);
+
+  /* Delete confirms in the window and names the call; Annulla keeps it. */
+  remove = (NSButton *)view_with_identifier(detail, @"detailDelete");
+  [remove performClick:nil];
+  pump_run_loop(0.1);
+  NSView *veil = view_with_identifier(content, @"deleteConfirmation");
+  assert(veil);
+  assert(view_has_text(veil, @"Eliminare «Design review»?"));
+  assert(view_has_text(veil, @"Audio, trascrizione e riassunto vengono spostati nel Cestino."));
+  assert(view_has_text(veil, @"La call sparisce dall’elenco."));
+  NSButton *cancel = (NSButton *)view_with_identifier(veil, @"deleteCancel");
+  NSButton *confirm = (NSButton *)view_with_identifier(veil, @"deleteConfirm");
+  assert(cancel && confirm);
+  assert([confirm.title isEqual:@"Sposta nel Cestino"]);
+  write_window_preview(mainWindow, veil, @"call-detail-delete.png", previews);
+  [cancel performClick:nil];
+  pump_run_loop(0.1);
+  assert(!view_with_identifier(content, @"deleteConfirmation"));
+  {
+    sqlite3 *db = open_database(directory);
+    char query[160];
+    snprintf(query, sizeof(query), "SELECT count(*) FROM sessions WHERE id=%lld", (long long)designSession);
+    assert(scalar(db, query) == 1);
+    sqlite3_close(db);
+  }
+  [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+  pump_run_loop(0.2);
+
+  /* Rename of the fixture call: Return saves in the archive and on the card. */
+  open_detail_card(calls, deleteSession);
+  pump_run_loop(0.6);
+  rename = (NSButton *)view_with_identifier(detail, @"detailRename");
+  [rename performClick:nil];
+  pump_run_loop(0.1);
+  edit_title(calls, window, @"Call rinominata");
+  press_title_key(calls, window, @"\r", 36);
+  pump_run_loop(0.1);
+  assert(!view_with_identifier(detail, @"detailTitleField"));
+  assert(view_has_text(detail, @"Call rinominata"));
+  NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  while (![stored_title(directory, deleteSession) isEqual:@"Call rinominata"] && deadline.timeIntervalSinceNow > 0)
+    pump_run_loop(0.05);
+  assert([stored_title(directory, deleteSession) isEqual:@"Call rinominata"]);
+  pump_run_loop(0.4);
+  [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+  pump_run_loop(0.2);
+  assert([detail_card_for(calls, deleteSession).accessibilityLabel isEqual:@"Call rinominata"]);
+
+  /* An empty title restores the previous one instead of erasing the name. */
+  open_detail_card(calls, deleteSession);
+  pump_run_loop(0.4);
+  rename = (NSButton *)view_with_identifier(detail, @"detailRename");
+  [rename performClick:nil];
+  pump_run_loop(0.1);
+  edit_title(calls, window, @"");
+  press_title_key(calls, window, @"\r", 36);
+  pump_run_loop(0.1);
+  assert(!view_with_identifier(detail, @"detailTitleField"));
+  assert(view_has_text(detail, @"Call rinominata"));
+  pump_run_loop(0.3);
+  assert([stored_title(directory, deleteSession) isEqual:@"Call rinominata"]);
+
+  /* Escape cancels a real edit: the old title is back on screen and on disk. */
+  rename = (NSButton *)view_with_identifier(detail, @"detailRename");
+  [rename performClick:nil];
+  pump_run_loop(0.1);
+  edit_title(calls, window, @"Titolo scartato");
+  press_title_key(calls, window, @"\x1b", 53);
+  pump_run_loop(0.3);
+  assert(!view_with_identifier(detail, @"detailTitleField"));
+  assert(view_has_text(detail, @"Call rinominata"));
+  assert(!view_has_text(detail, @"Titolo scartato"));
+  assert([stored_title(directory, deleteSession) isEqual:@"Call rinominata"]);
+  [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+  pump_run_loop(0.2);
+
+  /* The call being recorded has no delete action at all, and the confirmation
+   * itself refuses to open for it. */
+  app->files.database_session = deleteSession;
+  app->state = ASCOLTO_STATE_RECORDING;
+  ascolto_live_app_publish_snapshot(app);
+  [mainWindow refreshNativeValues];
+  [calls reload];
+  pump_run_loop(0.4);
+  open_detail_card(calls, deleteSession);
+  pump_run_loop(0.6);
+  assert(view_with_identifier(detail, @"detailRename"));
+  assert(!view_with_identifier(detail, @"detailDelete"));
+  [calls performSelector:@selector(confirmDelete:) withObject:nil];
+  pump_run_loop(0.1);
+  assert(!view_with_identifier(content, @"deleteConfirmation"));
+  [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+  pump_run_loop(0.2);
+  app->state = ASCOLTO_STATE_IDLE;
+  app->files.database_session = 0;
+  ascolto_live_app_publish_snapshot(app);
+  [mainWindow refreshNativeValues];
+  [calls reload];
+  pump_run_loop(0.4);
+
+  /* Delete moves the call folder, versions included, to the Trash and drops
+   * the rows; the list loses the call. */
+  open_detail_card(calls, deleteSession);
+  pump_run_loop(0.6);
+  remove = (NSButton *)view_with_identifier(detail, @"detailDelete");
+  assert(remove);
+  [remove performClick:nil];
+  pump_run_loop(0.1);
+  veil = view_with_identifier(content, @"deleteConfirmation");
+  assert(veil && view_has_text(veil, @"Eliminare «Call rinominata»?"));
+  confirm = (NSButton *)view_with_identifier(veil, @"deleteConfirm");
+  assert(confirm);
+  [confirm performClick:nil];
+  /* The delete runs off the UI thread; the detail closes when it is done. */
+  NSView *detailContainer = [calls valueForKey:@"detailContainer"];
+  deadline = [NSDate dateWithTimeIntervalSinceNow:10];
+  while (!detailContainer.isHidden && deadline.timeIntervalSinceNow > 0)
+    pump_run_loop(0.05);
+  assert(detailContainer.isHidden);
+  pump_run_loop(0.4);
+  assert(!detail_card_for(calls, deleteSession));
+  assert(!view_with_identifier(content, @"deleteConfirmation"));
+  {
+    sqlite3 *db = open_database(directory);
+    char query[320];
+    snprintf(query, sizeof(query),
+             "SELECT count(*) FROM sessions WHERE id=%lld OR (CASE WHEN json_valid(metadata_json)"
+             " THEN json_extract(metadata_json,'$.native_transcription_source_session') END)=%lld",
+             (long long)deleteSession, (long long)deleteSession);
+    assert(scalar(db, query) == 0);
+    snprintf(query, sizeof(query), "SELECT count(*) FROM sessions WHERE id=%lld", (long long)versionSession);
+    assert(scalar(db, query) == 0);
+    snprintf(query, sizeof(query), "SELECT count(*) FROM utterances WHERE session_id=%lld", (long long)deleteSession);
+    assert(scalar(db, query) == 0);
+    snprintf(query, sizeof(query), "SELECT count(*) FROM artifacts WHERE session_id=%lld", (long long)deleteSession);
+    assert(scalar(db, query) == 0);
+    /* A recap job and its artifacts go with the call too. */
+    snprintf(query, sizeof(query), "SELECT count(*) FROM recap_jobs WHERE session_id=%lld", (long long)deleteSession);
+    assert(scalar(db, query) == 0);
+    sqlite3_close(db);
+  }
+  NSString *folder = [@(directory) stringByAppendingPathComponent:delete_call_folder_name(directory)];
+  assert(![NSFileManager.defaultManager fileExistsAtPath:folder]);
+  assert([NSFileManager.defaultManager fileExistsAtPath:trashed]);
+  assert([NSFileManager.defaultManager fileExistsAtPath:
+          [trashed stringByAppendingPathComponent:@"Audio/recording.m4a"]]);
+  assert([NSFileManager.defaultManager fileExistsAtPath:
+          [trashed stringByAppendingPathComponent:@"Data/Local-transcription-history/version-20261120/transcript.md"]]);
+  /* Leave nothing of the fixture behind in the real Trash. */
+  assert([NSFileManager.defaultManager removeItemAtPath:trashed error:NULL]);
+}
+
 /* Ticket 06: the artifact says where each runtime sat on the recording, so a
  * call translated from half-way still places its segments on the right turns.
  * At session start the offset is zero; the file is appended to on every start. */
@@ -2124,10 +2533,17 @@ int main(int argc, const char **argv) {
         /* Ticket 06's translated call and its microphone-only companion. */
         int64_t mic_session = 0;
         int64_t translation_session = seed_translation_call(directory, &mic_session);
+        /* Ticket 07's call with one local retranscription version. */
+        int64_t delete_version = 0;
+        int64_t delete_session = seed_delete_call(directory, &delete_version);
         [calls reload];
         pump_run_loop(0.8);
         original.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
         [original setContentSize:NSMakeSize(1080, 720)];
+        /* Addresses of the loop locals must not be taken inside the block: it
+         * would capture a copy of the app state. */
+        ascolto_live_app_t *liveApp = &app;
+        const char *archiveDirectory = directory;
         [original.appearance performAsCurrentDrawingAppearance:^{
           verify_call_detail(mainWindow, calls, previewDirectory, detail_session, files_session);
           /* Ticket 13: audio player, highlight follow and the way back. */
@@ -2135,7 +2551,11 @@ int main(int argc, const char **argv) {
           /* Ticket 06: translation in the Transcript tab. */
           verify_translation_tab(mainWindow, calls, previewDirectory, translation_session,
                                  mic_session, detail_session);
+          /* Ticket 07: rename in place and delete through the Trash. */
+          verify_rename_and_delete(mainWindow, calls, previewDirectory, liveApp, archiveDirectory,
+                                   detail_session, delete_session, delete_version);
         }];
+        verify_delete_flat_legacy(directory);
         /* Ticket 06: each runtime records where it sat on the recording. */
         verify_live_translation_offset(&app, directory);
       }
@@ -2181,6 +2601,11 @@ int main(int argc, const char **argv) {
          "single-language turns and the approved Others pairing rule with the "
          "runtime's recording offset PASS; build/history-previews/"
          "call-detail-transcript-{original,both,italian,mic-turn}.png written");
+    puts("Rename and delete: Return saves the title, Escape and an empty title "
+         "restore the previous one, delete confirms, drops the call with its "
+         "retranscription versions and leaves their files in the Trash, and the "
+         "call being recorded has no delete action PASS; "
+         "build/history-previews/call-detail-{rename,delete}.png written");
     puts("Live panel: Altri, large translation, follow/return, missing "
          "language settings link and passive focus PASS");
     puts("Live panel search: magnifier focus hand-off, count/arrows over "

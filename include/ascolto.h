@@ -273,6 +273,9 @@ typedef struct {
     int64_t sys_samples;
     int64_t capture_dropped_samples;
     int64_t mic_padding;
+    /* Archive row of the call being recorded; 0 when no session owns the
+     * capture. The call list uses it to protect that call from deletion. */
+    int64_t database_session;
 } ascolto_live_snapshot_t;
 
 /* Resources owned by the transcript writer for one session. */

@@ -503,6 +503,8 @@ static NSString* menu_text(const char* text) {
             values[@"accessibilityPermission"] = @(snapshot.accessibility_permission);
             values[@"calendarPermission"] = @(snapshot.calendar_permission);
             values[@"state"] = @(snapshot.state);
+            /* The call list protects the call being recorded from deletion. */
+            values[@"sessionID"] = @(snapshot.database_session);
             values[@"paused"] = @(snapshot.config.paused);
             struct timespec now;
             clock_gettime(CLOCK_MONOTONIC, &now);
