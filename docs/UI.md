@@ -242,7 +242,13 @@ line per turn. The selector reads the **Live translation** artifact, so a
 segment joins the canonical turn of the Others it overlaps most and a segment
 over no such turn is not shown; because segment times count from the live
 runtime's start, the artifact's start events record that runtime's offset on the
-recording. A call without
+recording. Clicking a speaker name opens a small editor over the transcript,
+prefilled with the readable name and suggesting the call's calendar attendees;
+Return saves the name for every turn of that call and Escape cancels. Giving
+two speakers on the same channel the same readable name merges them: their
+utterances move to the kept speaker before the other row is removed, so no turn
+is lost. Both writes run on the history queue through
+`ascolto_storage_speaker_rename`. A call without
 kept audio shows a quiet **Audio non conservato** note in place of the audio
 bar and the cloud action. Calls with kept audio play from that bar:
 play/pause, ten second skips, a timeline whose segments carry the speaker

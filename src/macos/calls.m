@@ -240,21 +240,6 @@ static NSString* ascolto_day_text(NSDate* date, NSDateFormatter* medium) {
     return [medium stringFromDate:date];
 }
 
-/* Stable archive labels ("ME", "SPEAKER_2") become readable participant names. */
-static NSString* ascolto_speaker_name(NSString* label) {
-    if (!label.length) return @"—";
-    /* Imported turns fall back to the capture channel when no speaker row exists. */
-    if ([label isEqual:@"ME"] || [label isEqual:@"MIC"]) return ASTR(@"You");
-    if ([label isEqual:@"SYS"]) return ASTR(@"Others");
-    NSMutableString* digits = [NSMutableString string];
-    for (NSUInteger index = 0; index < label.length; index++) {
-        unichar character = [label characterAtIndex:index];
-        if (character >= '0' && character <= '9') [digits appendFormat:@"%C", character];
-    }
-    if (digits.length) return [NSString stringWithFormat:ASTR(@"Speaker %@"), digits];
-    return label;
-}
-
 /* Turn times are offsets inside the recording, like the audio timeline. */
 static NSString* ascolto_turn_time(int64_t milliseconds) {
     NSInteger seconds = (NSInteger)MAX((int64_t)0, milliseconds / 1000);
@@ -726,6 +711,11 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 /* 0 Originale, 1 Entrambi, 2 Italiano; only a translated call shows it. */
 @property (nonatomic, assign) NSInteger translationMode;
 @property (nonatomic, strong) AscoltoTranscriptSelector* translationSelector;
+/* Inline speaker rename over the transcript: the clicked name and its editor. */
+@property (nonatomic, strong) NSView* speakerEditor;
+@property (nonatomic, strong) NSTextField* speakerField;
+@property (nonatomic, copy) NSString* speakerLabel;
+@property (nonatomic, copy) NSString* speakerChannel;
 /* The title is edited in place: Return saves, Escape restores the previous one. */
 @property (nonatomic, assign) BOOL renaming;
 @property (nonatomic, strong) NSTextField* titleField;
@@ -796,6 +786,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [self.setupTimer invalidate];
     self.setupTimer = nil;
     [self dismissDeleteConfirmation];
+    [self dismissSpeakerEditor];
     self.renaming = NO;
     self.titleField = nil;
     [self stopPlayer];
@@ -1150,13 +1141,19 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 }
 
 - (void)controlTextDidChange:(NSNotification*)notification {
-    if (notification.object == self.titleField) return;
+    if (notification.object == self.titleField || notification.object == self.speakerField) return;
     [self renderList];
 }
 
-/* Return saves the title, Escape restores the previous one. */
+/* Return saves the title, Escape restores the previous one. The speaker field
+ * follows the same keys inside its rename editor. */
 - (BOOL)control:(NSControl*)control textView:(NSTextView*)textView doCommandBySelector:(SEL)command {
     (void)textView;
+    if (control == self.speakerField) {
+        if (command == @selector(insertNewline:)) { [self commitSpeakerRename]; return YES; }
+        if (command == @selector(cancelOperation:)) { [self cancelSpeakerRename]; return YES; }
+        return NO;
+    }
     if (control != self.titleField) return NO;
     if (command == @selector(insertNewline:)) { [self commitRename]; return YES; }
     if (command == @selector(cancelOperation:)) { [self cancelRename]; return YES; }
@@ -1561,6 +1558,25 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     return slots;
 }
 
+/* The speaker name is the rename affordance: plain text, but a real button so
+ * a click opens the editor instead of seeking the turn. */
+- (NSButton*)speakerButtonForTurn:(AscoltoCallTurn*)turn index:(NSInteger)index name:(NSString*)name {
+    NSButton* speaker = [NSButton buttonWithTitle:name target:self action:@selector(beginSpeakerRename:)];
+    speaker.tag = index;
+    speaker.bordered = NO;
+    speaker.focusRingType = NSFocusRingTypeNone;
+    speaker.identifier = [@"turnSpeaker:" stringByAppendingString:turn.speakerLabel ?: @""];
+    speaker.toolTip = ASTR(@"Rename");
+    speaker.accessibilityLabel = name;
+    speaker.accessibilityHelp = ASTR(@"Rename speaker");
+    speaker.attributedTitle = [[NSAttributedString alloc] initWithString:name attributes:@{
+        NSFontAttributeName: [AscoltoTheme semiboldFontOfSize:13],
+        NSForegroundColorAttributeName: AscoltoTheme.ink,
+    }];
+    speaker.translatesAutoresizingMaskIntoConstraints = NO;
+    return speaker;
+}
+
 /* A turn: avatar, name and time on one line, the words underneath. The row owns
  * a little padding so the playing turn's fill has room, and a click seeks. Two
  * languages add the translation under the original; a single-language view stays
@@ -1572,7 +1588,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     row.startMS = turn.startMS;
     row.cornerRadius = 10;
     row.identifier = [NSString stringWithFormat:@"turnRow:%ld", (long)index];
-    NSString* name = ascolto_speaker_name(turn.speakerLabel);
+    NSString* name = AscoltoSpeakerName(turn.speakerLabel);
     row.accessibilityLabel = [NSString stringWithFormat:@"%@, %@", name, ascolto_turn_time(turn.startMS)];
     AscoltoFillView* accent = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
     accent.fillColor = AscoltoTheme.accent;
@@ -1583,8 +1599,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [row addSubview:accent];
     NSView* avatar = [self avatarForName:name index:slot];
     avatar.identifier = [@"turnAvatar:" stringByAppendingString:turn.speakerLabel ?: @""];
-    NSTextField* speaker = [AscoltoTheme label:name font:[AscoltoTheme semiboldFontOfSize:13] color:AscoltoTheme.ink];
-    speaker.translatesAutoresizingMaskIntoConstraints = NO;
+    NSButton* speaker = [self speakerButtonForTurn:turn index:index name:name];
     NSTextField* time = [AscoltoTheme label:ascolto_turn_time(turn.startMS)
                                       font:[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular]
                                      color:AscoltoTheme.muted];
@@ -1996,6 +2011,10 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 - (void)turnClicked:(NSClickGestureRecognizer*)gesture {
     if (![gesture.view isKindOfClass:AscoltoTurnView.class] || !self.player) return;
     AscoltoTurnView* row = (AscoltoTurnView*)gesture.view;
+    /* The speaker name is a control inside the row: its click renames. */
+    NSView* hit = [row hitTest:[gesture locationInView:row]];
+    if ([hit.identifier hasPrefix:@"turnSpeaker:"]) return;
+    [self dismissSpeakerEditor];
     [self.player seekTo:row.startMS / 1000.0];
     if (!self.player.playing) [self.player play];
     self.following = YES;
@@ -2136,7 +2155,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     NSArray<NSString*>* labels = self.detail.speakerLabels;
     if (labels.count) {
         for (NSUInteger index = 0; index < labels.count; index++) {
-            NSString* name = ascolto_speaker_name(labels[index]);
+            NSString* name = AscoltoSpeakerName(labels[index]);
             NSView* avatar = [self avatarForName:name index:(NSInteger)index];
             avatar.identifier = [@"detailAvatar:" stringByAppendingString:labels[index]];
             NSTextField* nameLabel = [AscoltoTheme label:name font:[AscoltoTheme mediumFontOfSize:13] color:AscoltoTheme.ink];
@@ -2455,6 +2474,189 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     });
 }
 
+#pragma mark - Speaker rename
+
+/* A speaker name opens a small editor over the transcript, like the board:
+ * the name itself, the calendar's attendees as one-click suggestions and the
+ * keyboard hint. Return saves it for the whole call, Escape leaves the archive
+ * alone. */
+- (void)beginSpeakerRename:(NSButton*)sender {
+    if (self.renaming || !self.detail || !self.detailContainer) return;
+    NSInteger index = sender.tag;
+    if (index < 0 || index >= (NSInteger)self.detail.turns.count) return;
+    AscoltoCallTurn* turn = self.detail.turns[(NSUInteger)index];
+    if (!turn.speakerLabel.length || !turn.channel.length) return;
+    [self dismissSpeakerEditor];
+    self.speakerLabel = turn.speakerLabel;
+    self.speakerChannel = turn.channel;
+    self.actionMessage = nil;
+    [self showSpeakerEditorFrom:sender];
+}
+
+- (void)showSpeakerEditorFrom:(NSButton*)anchor {
+    NSArray<NSString*>* suggestions = self.detail.attendees ?: @[];
+    CGFloat width = 286;
+    NSRect anchorRect = [anchor convertRect:anchor.bounds toView:self.detailContainer];
+    CGFloat height = suggestions.count ? 134 : 86;
+    CGFloat x = MIN(MAX(4, NSMinX(anchorRect) - 5),
+                    MAX(4, NSWidth(self.detailContainer.bounds) - width - 4));
+    CGFloat y = NSMinY(anchorRect) - height - 6;
+    if (y < 4)
+        y = MIN(NSHeight(self.detailContainer.bounds) - height - 4, NSMaxY(anchorRect) + 6);
+
+    AscoltoFillView* card = [[AscoltoFillView alloc] initWithFrame:NSMakeRect(x, y, width, height)];
+    card.identifier = @"speakerRename";
+    card.fillColor = AscoltoTheme.card;
+    card.borderColor = AscoltoTheme.rule;
+    card.borderWidth = 1;
+    card.cornerRadius = 14;
+    card.wantsLayer = YES;
+    card.layer.shadowColor = NSColor.blackColor.CGColor;
+    card.layer.shadowOpacity = 0.14f;
+    card.layer.shadowRadius = 14;
+    card.layer.shadowOffset = NSMakeSize(0, -4);
+    [self.detailContainer addSubview:card];
+    self.speakerEditor = card;
+
+    AscoltoFillView* box = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
+    box.identifier = @"speakerRenameBox";
+    box.fillColor = AscoltoTheme.card;
+    box.borderColor = AscoltoTheme.accent;
+    box.borderWidth = 1.5;
+    box.cornerRadius = 9;
+    box.translatesAutoresizingMaskIntoConstraints = NO;
+    NSTextField* field = [[NSTextField alloc] initWithFrame:NSZeroRect];
+    field.identifier = @"speakerRenameField";
+    field.bordered = NO;
+    field.bezeled = NO;
+    field.drawsBackground = NO;
+    field.focusRingType = NSFocusRingTypeNone;
+    field.editable = YES;
+    field.selectable = YES;
+    field.font = [NSFont systemFontOfSize:14 weight:NSFontWeightRegular];
+    field.textColor = AscoltoTheme.ink;
+    field.stringValue = AscoltoSpeakerName(self.speakerLabel);
+    field.delegate = self;
+    field.accessibilityLabel = ASTR(@"Rename speaker");
+    field.translatesAutoresizingMaskIntoConstraints = NO;
+    [box addSubview:field];
+    [card addSubview:box];
+    NSMutableArray<NSLayoutConstraint*>* constraints = [NSMutableArray arrayWithArray:@[
+        [box.topAnchor constraintEqualToAnchor:card.topAnchor constant:12],
+        [box.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:12],
+        [box.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-12],
+        [box.heightAnchor constraintEqualToConstant:36],
+        [field.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:10],
+        [field.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-10],
+        [field.centerYAnchor constraintEqualToAnchor:box.centerYAnchor],
+    ]];
+    NSView* previous = box;
+    if (suggestions.count) {
+        NSTextField* calendar = [AscoltoTheme label:ASTR(@"From the calendar")
+            font:[NSFont systemFontOfSize:11 weight:NSFontWeightRegular] color:AscoltoTheme.muted];
+        calendar.identifier = @"speakerSuggestionsLabel";
+        calendar.translatesAutoresizingMaskIntoConstraints = NO;
+        [card addSubview:calendar];
+        NSMutableArray<NSView*>* pills = [NSMutableArray array];
+        /* Only the attendees that fit on one line; a long calendar never
+         * breaks the card's layout. */
+        CGFloat available = width - 24;
+        CGFloat used = 0;
+        for (NSString* name in suggestions) {
+            CGFloat pillWidth = MIN(available,
+                ceil([name sizeWithAttributes:@{NSFontAttributeName: [NSFont systemFontOfSize:13 weight:NSFontWeightMedium]}].width) + 24);
+            if (pills.count && used + 6 + pillWidth > available) break;
+            used += (pills.count ? 6 : 0) + pillWidth;
+            AscoltoButton* pill = [AscoltoButton title:name style:AscoltoButtonStylePlain target:self action:@selector(applySpeakerSuggestion:)];
+            pill.identifier = [@"speakerSuggestion:" stringByAppendingString:name];
+            pill.layer.cornerRadius = 14;
+            [pill.widthAnchor constraintGreaterThanOrEqualToConstant:pillWidth].active = YES;
+            [pill.heightAnchor constraintEqualToConstant:28].active = YES;
+            [pills addObject:pill];
+        }
+        NSStackView* row = [NSStackView stackViewWithViews:pills];
+        row.identifier = @"speakerSuggestions";
+        row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        row.alignment = NSLayoutAttributeCenterY;
+        row.spacing = 6;
+        row.translatesAutoresizingMaskIntoConstraints = NO;
+        [card addSubview:row];
+        [constraints addObjectsFromArray:@[
+            [calendar.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:12],
+            [calendar.topAnchor constraintEqualToAnchor:box.bottomAnchor constant:10],
+            [row.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:12],
+            [row.trailingAnchor constraintLessThanOrEqualToAnchor:card.trailingAnchor constant:-12],
+            [row.topAnchor constraintEqualToAnchor:calendar.bottomAnchor constant:6],
+            [row.heightAnchor constraintEqualToConstant:28],
+        ]];
+        previous = row;
+    }
+    NSTextField* hint = [AscoltoTheme label:ASTR(@"Applies to the whole call · Return to save")
+        font:[NSFont systemFontOfSize:11 weight:NSFontWeightRegular] color:AscoltoTheme.muted];
+    hint.identifier = @"speakerRenameHint";
+    hint.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:hint];
+    [constraints addObjectsFromArray:@[
+        [hint.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:12],
+        [hint.trailingAnchor constraintLessThanOrEqualToAnchor:card.trailingAnchor constant:-12],
+        [hint.topAnchor constraintEqualToAnchor:previous.bottomAnchor constant:8],
+    ]];
+    [NSLayoutConstraint activateConstraints:constraints];
+    self.speakerField = field;
+    [self.view.window makeFirstResponder:field];
+    [field selectText:nil];
+}
+
+- (void)applySpeakerSuggestion:(NSButton*)sender {
+    if (!self.speakerField) return;
+    self.speakerField.stringValue = sender.title ?: @"";
+    [self.view.window makeFirstResponder:self.speakerField];
+    [self.speakerField selectText:nil];
+}
+
+- (void)dismissSpeakerEditor {
+    [self.speakerEditor removeFromSuperview];
+    self.speakerEditor = nil;
+    self.speakerField = nil;
+    self.speakerLabel = nil;
+    self.speakerChannel = nil;
+}
+
+- (void)cancelSpeakerRename {
+    [self dismissSpeakerEditor];
+}
+
+- (NSString*)editedSpeakerName {
+    NSText* editor = self.speakerField.currentEditor;
+    NSString* text = editor ? editor.string : self.speakerField.stringValue;
+    return [(text ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+
+/* The name applies to every turn of the speaker in this call. Typing a name
+ * another speaker already shows merges the two, keeping each utterance. */
+- (void)commitSpeakerRename {
+    AscoltoCallRecord* call = self.selected;
+    NSString* label = self.speakerLabel;
+    NSString* channel = self.speakerChannel;
+    NSString* name = [self editedSpeakerName];
+    [self dismissSpeakerEditor];
+    if (!call || !label.length || !channel.length || !name.length) return;
+    if ([name caseInsensitiveCompare:AscoltoSpeakerName(label)] == NSOrderedSame) return;
+    NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
+    self.actionMessage = nil;
+    __weak AscoltoCallsViewController* weakSelf = self;
+    AscoltoRenameSpeaker(config, call.sessionID, channel, label, name, ^(BOOL saved) {
+        AscoltoCallsViewController* strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.selected || strongSelf.selected.sessionID != call.sessionID) return;
+        if (!saved) {
+            strongSelf.actionMessage = ASTR(@"The speaker could not be renamed.");
+            [strongSelf renderDetail];
+            return;
+        }
+        [strongSelf reload];
+    });
+}
+
 - (void)dismissDeleteConfirmation {
     [self.deleteOverlay removeFromSuperview];
     self.deleteOverlay = nil;
@@ -2602,6 +2804,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 
 - (void)selectCall:(AscoltoCallRecord*)record {
     [self dismissDeleteConfirmation];
+    [self dismissSpeakerEditor];
     self.renaming = NO;
     self.titleField = nil;
     self.actionMessage = nil;
@@ -2617,6 +2820,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 }
 
 - (void)renderDetail {
+    [self dismissSpeakerEditor];
     [self teardownTranscript];
     /* Audio never plays from a tab that has no controls on screen. */
     if (self.detailTab != 1) [self.player pause];

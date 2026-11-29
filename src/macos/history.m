@@ -48,6 +48,35 @@ static sqlite3* open_history_database(NSString* config) {
 @implementation AscoltoCallTranslation
 @end
 
+/* Stable archive labels ("ME", "SPEAKER_2") become readable participant names.
+ * Rename compares and stores names through this same reading, so a name the
+ * user typed ("Progetto 2") keeps its own digits instead of reading as a
+ * speaker number. */
+NSString* AscoltoSpeakerName(NSString* label) {
+    if (!label.length) return @"—";
+    /* Imported turns fall back to the capture channel when no speaker row exists. */
+    if ([label isEqual:@"ME"] || [label isEqual:@"MIC"]) return ASTR(@"You");
+    if ([label isEqual:@"SYS"]) return ASTR(@"Others");
+    NSString* prefix = @"SPEAKER_";
+    if (label.length > prefix.length && [label.uppercaseString hasPrefix:prefix]) {
+        NSString* digits = [label substringFromIndex:prefix.length];
+        if ([digits rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location == NSNotFound)
+            return [NSString stringWithFormat:ASTR(@"Speaker %@"), digits];
+    }
+    return label;
+}
+
+/* The session stores the calendar's names as one comma-separated string. */
+static NSArray<NSString*>* speaker_suggestions(NSString* text) {
+    if (!text.length) return @[];
+    NSMutableArray<NSString*>* names = [NSMutableArray array];
+    for (NSString* part in [text componentsSeparatedByString:@","]) {
+        NSString* name = [part stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (name.length && ![names containsObject:name]) [names addObject:name];
+    }
+    return names;
+}
+
 @implementation AscoltoCallRecord
 
 - (NSString*)durationText {
@@ -216,6 +245,8 @@ void AscoltoLoadRecentCalls(NSString* configPath, NSInteger limit, void (^comple
 static void load_detail(NSString* config, int64_t sessionID, void (^completion)(AscoltoCallDetail*)) {
     AscoltoCallDetail* detail = [AscoltoCallDetail new];
     detail.speakerLabels = @[];
+    detail.speakerChannels = @[];
+    detail.attendees = @[];
     detail.turns = @[];
     detail.artifacts = @{};
     detail.language = @"";
@@ -240,7 +271,8 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
             "(SELECT count(*) FROM sessions c JOIN native_transcription_jobs j ON j.session_id=c.id"
             " WHERE CASE WHEN json_valid(c.metadata_json) THEN"
             " json_extract(c.metadata_json,'$.native_transcription_source_session') END=s.id"
-            " AND j.state IN ('recording','queued','running'))"
+            " AND j.state IN ('recording','queued','running')),"
+            "coalesce(json_extract(s.metadata_json,'$.attendees'),'')"
             " FROM sessions s WHERE s.id=?1";
         NSString* sessionState = @"";
         NSString* captureBackend = @"";
@@ -254,6 +286,7 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
                 sessionState = column(statement, 3) ?: @"";
                 captureBackend = column(statement, 4) ?: @"";
                 activeJobs = sqlite3_column_int(statement, 5) + sqlite3_column_int(statement, 6);
+                detail.attendees = speaker_suggestions(column(statement, 7));
             }
             sqlite3_finalize(statement);
         }
@@ -279,15 +312,19 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
             sqlite3_finalize(statement);
         }
         NSMutableArray<NSString*>* labels = [NSMutableArray array];
-        if (sqlite3_prepare_v2(db, "SELECT label FROM speakers WHERE session_id=?1 ORDER BY channel,id", -1, &statement, NULL) == SQLITE_OK) {
+        NSMutableArray<NSString*>* channels = [NSMutableArray array];
+        if (sqlite3_prepare_v2(db, "SELECT label,channel FROM speakers WHERE session_id=?1 ORDER BY channel,id", -1, &statement, NULL) == SQLITE_OK) {
             sqlite3_bind_int64(statement, 1, (sqlite3_int64)sessionID);
             while (sqlite3_step(statement) == SQLITE_ROW) {
                 NSString* label = column(statement, 0);
-                if (label.length) [labels addObject:label];
+                if (!label.length) continue;
+                [labels addObject:label];
+                [channels addObject:column(statement, 1) ?: @""];
             }
             sqlite3_finalize(statement);
         }
         detail.speakerLabels = labels;
+        detail.speakerChannels = channels;
         NSMutableArray<AscoltoCallTurn*>* turns = [NSMutableArray array];
         if (sqlite3_prepare_v2(db,
             "SELECT coalesce(sp.label,u.channel),u.start_ms,u.end_ms,u.text,u.channel"
@@ -299,6 +336,7 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
                 if (!text.length) continue;
                 AscoltoCallTurn* turn = [AscoltoCallTurn new];
                 turn.speakerLabel = column(statement, 0) ?: @"";
+                turn.channel = column(statement, 4) ?: @"";
                 turn.startMS = sqlite3_column_int64(statement, 1);
                 turn.endMS = sqlite3_column_int64(statement, 2);
                 turn.text = text;
@@ -372,6 +410,56 @@ NSString* AscoltoReadPreview(NSString* path, NSUInteger maxCharacters) {
     if (!text) return nil;
     if (text.length > maxCharacters) text = [[text substringToIndex:maxCharacters] stringByAppendingString:@"\n…"];
     return text;
+}
+
+/* A name another speaker on the channel already shows merges the two; the
+ * stored label may differ from what the user sees ("SPEAKER_2" reads as
+ * "Speaker 2"), so both readings count as the same name. */
+void AscoltoRenameSpeaker(NSString* configPath, int64_t sessionID, NSString* channel,
+                          NSString* label, NSString* name,
+                          void (^completion)(BOOL saved)) {
+    if (!completion) return;
+    NSString* trimmed = [(name ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!configPath.length || sessionID <= 0 || !channel.length || !label.length || !trimmed.length) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
+        return;
+    }
+    NSString* config = [configPath copy];
+    NSString* speaker = [label copy];
+    NSString* speakerChannel = [channel copy];
+    dispatch_async(history_queue(), ^{
+        BOOL saved = NO;
+        BOOL unchanged = [AscoltoSpeakerName(speaker) caseInsensitiveCompare:trimmed] == NSOrderedSame ||
+                         [speaker caseInsensitiveCompare:trimmed] == NSOrderedSame;
+        if (unchanged) {
+            saved = YES;
+        } else {
+            NSString* mergeInto = nil;
+            sqlite3* db = open_history_database(config);
+            sqlite3_stmt* statement = NULL;
+            if (db && sqlite3_prepare_v2(db,
+                "SELECT label FROM speakers WHERE session_id=?1 AND channel=?2 ORDER BY id",
+                -1, &statement, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(statement, 1, (sqlite3_int64)sessionID);
+                sqlite3_bind_text(statement, 2, speakerChannel.UTF8String, -1, SQLITE_TRANSIENT);
+                while (sqlite3_step(statement) == SQLITE_ROW) {
+                    NSString* other = column(statement, 0);
+                    if (!other.length || [other isEqual:speaker]) continue;
+                    if ([AscoltoSpeakerName(other) caseInsensitiveCompare:trimmed] != NSOrderedSame &&
+                        [other caseInsensitiveCompare:trimmed] != NSOrderedSame) continue;
+                    mergeInto = other;
+                    break;
+                }
+                sqlite3_finalize(statement);
+            }
+            if (db) sqlite3_close(db);
+            saved = ascolto_storage_speaker_rename(config.UTF8String, sessionID,
+                speakerChannel.UTF8String, speaker.UTF8String,
+                mergeInto.length ? NULL : trimmed.UTF8String,
+                mergeInto.length ? mergeInto.UTF8String : NULL) == SQLITE_OK;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(saved); });
+    });
 }
 
 /* A call folder is the one that holds transcript.md; Data/ and Audio/ sit below

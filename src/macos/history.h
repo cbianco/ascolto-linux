@@ -27,6 +27,8 @@
  * recording, the same timeline the audio bar uses. */
 @interface AscoltoCallTurn : NSObject
 @property (nonatomic, copy) NSString* speakerLabel;
+/* Capture channel of the speaker row; a rename or merge stays inside it. */
+@property (nonatomic, copy) NSString* channel;
 @property (nonatomic, assign) int64_t startMS;
 @property (nonatomic, assign) int64_t endMS;
 @property (nonatomic, copy) NSString* text;
@@ -43,6 +45,11 @@ void AscoltoLoadRecentCalls(NSString* configPath, NSInteger limit, void (^comple
 /* Facts that belong to one call and are read only when its detail opens. */
 @interface AscoltoCallDetail : NSObject
 @property (nonatomic, copy) NSArray<NSString*>* speakerLabels;
+/* Channel of each speaker label, in the same order as speakerLabels. */
+@property (nonatomic, copy) NSArray<NSString*>* speakerChannels;
+/* Calendar attendee names of the call, in the order the calendar returned
+ * them; the speaker rename suggests these. */
+@property (nonatomic, copy) NSArray<NSString*>* attendees;
 /* Language of the committed turns, empty when nothing was transcribed. */
 @property (nonatomic, copy) NSString* language;
 @property (nonatomic, copy) NSString* transcriptionModelID;
@@ -79,3 +86,17 @@ void AscoltoRenameCall(NSString* configPath, int64_t sessionID, NSString* title,
                        void (^completion)(BOOL saved));
 void AscoltoDeleteCall(NSString* configPath, int64_t sessionID,
                        void (^completion)(BOOL deleted, NSArray<NSString*>* trashedPaths));
+
+/* Readable name for an archive speaker label: "ME" reads as You, "SYS" as
+ * Others and "SPEAKER_2" as Speaker 2. The transcript, the details column and
+ * the rename field all use this one reading. */
+NSString* AscoltoSpeakerName(NSString* label);
+
+/* Renames one speaker for the whole call, off the UI thread. A name that
+ * another speaker on the same channel already shows merges the two: every
+ * utterance moves to the kept speaker before the renamed row is removed, so no
+ * turn is lost. Labels stay unique per session and channel, so a label in the
+ * other channel keeps its own row. */
+void AscoltoRenameSpeaker(NSString* configPath, int64_t sessionID, NSString* channel,
+                          NSString* label, NSString* name,
+                          void (^completion)(BOOL saved));

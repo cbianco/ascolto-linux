@@ -510,8 +510,11 @@ static int64_t seed_detail_call(const char *directory, int64_t *files_session) {
   write_text(note.fileSystemRepresentation, "# Cantiere\n\nSopralluogo confermato.\n");
 
   sqlite3 *db = open_database(directory);
+  /* The calendar's attendees are what the speaker rename suggests. */
   int64_t session = insert_session(db, "Design review", local_day_ms(0, 14, 30),
-                                   local_day_ms(0, 14, 54), "{\"local_model\":\"whistle\"}");
+                                   local_day_ms(0, 14, 54),
+                                   "{\"local_model\":\"whistle\","
+                                   "\"attendees\":\"Luca,Sara,Elena\"}");
   int64_t me = insert_speaker(db, session, "ME");
   int64_t luca = insert_speaker(db, session, "SPEAKER_1");
   int64_t elena = insert_speaker(db, session, "SPEAKER_2");
@@ -613,9 +616,12 @@ static void collect_avatars(NSView *view, NSString *prefix,
   for (NSView *child in view.subviews) collect_avatars(child, prefix, labels, colours);
 }
 
-static NSInteger button_count(NSView *view) {
-  NSInteger count = [view isKindOfClass:NSButton.class] ? 1 : 0;
-  for (NSView *child in view.subviews) count += button_count(child);
+/* Audio and cloud controls: speaker names are buttons too, but they belong to
+ * reading a transcript and need no kept audio. */
+static NSInteger action_button_count(NSView *view) {
+  NSInteger count = [view isKindOfClass:NSButton.class] &&
+                    ![view.identifier hasPrefix:@"turnSpeaker:"] ? 1 : 0;
+  for (NSView *child in view.subviews) count += action_button_count(child);
   return count;
 }
 
@@ -668,7 +674,7 @@ static void verify_transcript_tab(AscoltoSettingsWindow *mainWindow,
   NSTextField *status = (NSTextField *)view_with_identifier(detail, @"transcriptAudioStatus");
   assert(status && [status.stringValue isEqual:@"Audio non conservato"]);
   NSView *pane = view_with_identifier(detail, @"transcriptTab");
-  assert(pane && button_count(pane) == 0);
+  assert(pane && action_button_count(pane) == 0);
   write_detail_preview(mainWindow, mainWindow.window, @"call-detail-transcript-no-audio.png", previews);
 
   /* Leave the call the rest of the detail checks continue with open, and check
@@ -2128,6 +2134,236 @@ static void verify_retranscription_and_menu(AscoltoSettingsWindow *mainWindow,
   }];
 }
 
+/* Ticket 14: the speaker name is the rename affordance. It suggests the
+ * calendar's attendees, keeps one colour per speaker and turns a name another
+ * speaker already shows into a merge that keeps every utterance. */
+static NSButton *speaker_button(NSView *detail, NSString *label) {
+  return (NSButton *)view_with_identifier(detail,
+      [@"turnSpeaker:" stringByAppendingString:label]);
+}
+
+static void type_speaker_name(AscoltoCallsViewController *calls, NSWindow *window,
+                              NSString *text) {
+  NSView *detail = [calls valueForKey:@"detailContainer"];
+  NSTextField *field = (NSTextField *)view_with_identifier(detail, @"speakerRenameField");
+  assert(field && field.isEditable);
+  [window makeFirstResponder:field];
+  NSTextView *editor = (NSTextView *)field.currentEditor;
+  assert(editor);
+  [editor selectAll:nil];
+  [editor insertText:text replacementRange:NSMakeRange(NSNotFound, 0)];
+}
+
+static void press_speaker_key(AscoltoCallsViewController *calls, NSWindow *window,
+                              NSString *characters, unsigned short keyCode) {
+  NSView *detail = [calls valueForKey:@"detailContainer"];
+  NSTextField *field = (NSTextField *)view_with_identifier(detail, @"speakerRenameField");
+  assert(field);
+  [window makeFirstResponder:field];
+  NSTextView *editor = (NSTextView *)field.currentEditor;
+  assert(editor);
+  NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                             modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+                              windowNumber:window.windowNumber context:nil
+                               characters:characters charactersIgnoringModifiers:characters
+                                 isARepeat:NO keyCode:keyCode];
+  [editor keyDown:event];
+}
+
+static int speaker_label_rows(const char *directory, int64_t session, NSString *label) {
+  sqlite3 *db = open_database(directory);
+  /* The rename runs on the archive's writer thread; wait, as the app does. */
+  sqlite3_busy_timeout(db, 2000);
+  char query[320];
+  snprintf(query, sizeof(query),
+           "SELECT count(*) FROM speakers WHERE session_id=%lld AND label='%s'",
+           (long long)session, label.UTF8String);
+  int rows = scalar(db, query);
+  sqlite3_close(db);
+  return rows;
+}
+
+static int speaker_utterance_rows(const char *directory, int64_t session,
+                                  NSString *label) {
+  sqlite3 *db = open_database(directory);
+  sqlite3_busy_timeout(db, 2000);
+  char query[420];
+  snprintf(query, sizeof(query),
+           "SELECT count(*) FROM utterances u JOIN speakers sp ON sp.id=u.speaker_id"
+           " WHERE u.session_id=%lld AND sp.label='%s'",
+           (long long)session, label.UTF8String);
+  int rows = scalar(db, query);
+  sqlite3_close(db);
+  return rows;
+}
+
+static void wait_for_speaker_rows(const char *directory, int64_t session,
+                                  NSString *label, int expected) {
+  NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  while (speaker_label_rows(directory, session, label) != expected &&
+         deadline.timeIntervalSinceNow > 0)
+    pump_run_loop(0.05);
+  assert(speaker_label_rows(directory, session, label) == expected);
+}
+
+static void verify_speaker_rename(AscoltoSettingsWindow *mainWindow,
+                                  AscoltoCallsViewController *calls, NSString *previews,
+                                  const char *directory, int64_t session) {
+  NSWindow *window = mainWindow.window;
+  [mainWindow showCalls];
+  pump_run_loop(0.5);
+  /* An earlier check may have left a call open; the list is where a click
+   * starts. */
+  if ([calls valueForKey:@"selected"]) [calls performSelector:@selector(back:) withObject:nil];
+  [calls reload];
+  pump_run_loop(0.6);
+  open_detail_card(calls, session);
+  pump_run_loop(0.6);
+  NSView *detail = [calls valueForKey:@"detailContainer"];
+  click_tab(detail, @"detailTabTranscript");
+  pump_run_loop(0.2);
+
+  /* The board: the clicked name becomes a field, the calendar's attendees are
+   * one-click suggestions and the hint says the name covers the whole call. */
+  NSButton *speaker = speaker_button(detail, @"SPEAKER_1");
+  assert(speaker && speaker.toolTip.length && speaker.accessibilityLabel.length);
+  [speaker performClick:nil];
+  pump_run_loop(0.1);
+  NSTextField *field = (NSTextField *)view_with_identifier(detail, @"speakerRenameField");
+  assert(field && [field.stringValue isEqual:@"Parlante 1"]);
+  assert(view_has_text(detail, @"Dal calendario"));
+  assert(view_has_text(detail, @"Vale per tutta la call · Invio per salvare"));
+  assert(view_with_identifier(detail, @"speakerSuggestion:Luca"));
+  assert(view_with_identifier(detail, @"speakerSuggestion:Sara"));
+  assert(view_with_identifier(detail, @"speakerSuggestion:Elena"));
+  write_detail_preview(mainWindow, window, @"call-detail-speaker-rename.png", previews);
+
+  /* Escape leaves the archive untouched. */
+  press_speaker_key(calls, window, @"\x1b", 53);
+  pump_run_loop(0.2);
+  assert(!view_with_identifier(detail, @"speakerRenameField"));
+  assert(view_has_text(detail, @"Parlante 1"));
+  assert(speaker_label_rows(directory, session, @"SPEAKER_1") == 1);
+
+  /* Rename for the whole call: both turns of the speaker and the details
+   * column read the new name, with one shared colour. */
+  [speaker_button(detail, @"SPEAKER_1") performClick:nil];
+  pump_run_loop(0.1);
+  type_speaker_name(calls, window, @"Luca");
+  press_speaker_key(calls, window, @"\r", 36);
+  wait_for_speaker_rows(directory, session, @"Luca", 1);
+  assert(speaker_label_rows(directory, session, @"SPEAKER_1") == 0);
+  pump_run_loop(0.6);
+  assert(view_has_text(detail, @"Luca"));
+  NSMutableArray<NSString *> *labels = [NSMutableArray array];
+  NSMutableArray<NSString *> *colours = [NSMutableArray array];
+  collect_avatars(detail, @"turnAvatar:", labels, colours);
+  assert(([labels isEqual:@[@"Luca", @"ME", @"SPEAKER_2", @"SPEAKER_3", @"Luca"]]));
+  assert([colours[0] isEqual:colours[4]]);
+  NSMutableArray<NSString *> *columnLabels = [NSMutableArray array];
+  NSMutableArray<NSString *> *columnColours = [NSMutableArray array];
+  collect_avatars(detail, @"detailAvatar:", columnLabels, columnColours);
+  assert(columnLabels.count == 4);
+  assert([columnColours[[columnLabels indexOfObject:@"Luca"]] isEqual:colours[0]]);
+  assert(speaker_utterance_rows(directory, session, @"Luca") == 2);
+
+  /* Giving the speaker another's name merges them: three speakers remain, all
+   * five turns stay, and both rows use the kept speaker's colour. */
+  [speaker_button(detail, @"Luca") performClick:nil];
+  pump_run_loop(0.1);
+  field = (NSTextField *)view_with_identifier(detail, @"speakerRenameField");
+  assert(field && [field.stringValue isEqual:@"Luca"]);
+  type_speaker_name(calls, window, @"Parlante 2");
+  press_speaker_key(calls, window, @"\r", 36);
+  NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  while (speaker_label_rows(directory, session, @"Luca") != 0 && deadline.timeIntervalSinceNow > 0)
+    pump_run_loop(0.05);
+  assert(speaker_label_rows(directory, session, @"Luca") == 0);
+  assert(speaker_label_rows(directory, session, @"SPEAKER_2") == 1);
+  assert(speaker_utterance_rows(directory, session, @"SPEAKER_2") == 3);
+  {
+    sqlite3 *db = open_database(directory);
+    sqlite3_busy_timeout(db, 2000);
+    char query[200];
+    snprintf(query, sizeof(query), "SELECT count(*) FROM utterances WHERE session_id=%lld",
+             (long long)session);
+    assert(scalar(db, query) == 5);
+    snprintf(query, sizeof(query), "SELECT count(*) FROM speakers WHERE session_id=%lld",
+             (long long)session);
+    assert(scalar(db, query) == 3);
+    sqlite3_close(db);
+  }
+  pump_run_loop(0.8);
+  [labels removeAllObjects];
+  [colours removeAllObjects];
+  collect_avatars(detail, @"turnAvatar:", labels, colours);
+  assert(([labels isEqual:@[@"SPEAKER_2", @"ME", @"SPEAKER_2", @"SPEAKER_3", @"SPEAKER_2"]]));
+  assert([colours[0] isEqual:colours[2]] && [colours[0] isEqual:colours[4]]);
+  assert(view_has_text(detail, @"3 partecipanti"));
+  for (NSString *text in @[@"We should ship the beta next week.",
+                           @"I need to test the rollback first.",
+                           @"Let's make a decision by Friday.",
+                           @"I can send the client demo on Tuesday.",
+                           @"Great, let's lock that in."])
+    assert(view_has_text(detail, text));
+  [columnLabels removeAllObjects];
+  [columnColours removeAllObjects];
+  collect_avatars(detail, @"detailAvatar:", columnLabels, columnColours);
+  assert(([columnLabels isEqual:@[@"ME", @"SPEAKER_2", @"SPEAKER_3"]]));
+  assert([columnColours[1] isEqual:colours[0]]);
+  write_detail_preview(mainWindow, window, @"call-detail-speaker-merged.png", previews);
+
+  /* A calendar suggestion fills the field; Return then saves it. */
+  [speaker_button(detail, @"SPEAKER_3") performClick:nil];
+  pump_run_loop(0.1);
+  NSButton *suggested = (NSButton *)view_with_identifier(detail, @"speakerSuggestion:Sara");
+  assert(suggested);
+  [suggested performClick:nil];
+  pump_run_loop(0.1);
+  field = (NSTextField *)view_with_identifier(detail, @"speakerRenameField");
+  assert(field && [field.stringValue isEqual:@"Sara"]);
+  press_speaker_key(calls, window, @"\r", 36);
+  wait_for_speaker_rows(directory, session, @"Sara", 1);
+  assert(speaker_label_rows(directory, session, @"SPEAKER_3") == 0);
+  pump_run_loop(0.6);
+  assert(view_has_text(detail, @"Sara"));
+
+  /* The archive is the only source: closing and reopening the call, and a
+   * fresh history read, both see the merged speakers and all five turns. */
+  [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+  pump_run_loop(0.4);
+  open_detail_card(calls, session);
+  pump_run_loop(0.6);
+  click_tab(detail, @"detailTabTranscript");
+  pump_run_loop(0.2);
+  assert(!view_has_text(detail, @"Parlante 1"));
+  assert(!view_has_text(detail, @"Parlante 3"));
+  assert(!view_has_text(detail, @"Luca"));
+  [labels removeAllObjects];
+  [colours removeAllObjects];
+  collect_avatars(detail, @"turnAvatar:", labels, colours);
+  assert(([labels isEqual:@[@"SPEAKER_2", @"ME", @"SPEAKER_2", @"Sara", @"SPEAKER_2"]]));
+  assert([colours[0] isEqual:colours[2]] && [colours[0] isEqual:colours[4]]);
+  assert(colours.count == 5);
+  __block AscoltoCallDetail *persisted = nil;
+  NSString *configPath = [@(directory) stringByAppendingPathComponent:@"config.json"];
+  __block BOOL loaded = NO;
+  AscoltoLoadCallDetail(configPath, session, ^(AscoltoCallDetail *result) {
+    persisted = result;
+    loaded = YES;
+  });
+  deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  while (!loaded && deadline.timeIntervalSinceNow > 0) pump_run_loop(0.05);
+  assert(loaded && persisted.turns.count == 5);
+  assert(([persisted.speakerLabels isEqual:@[@"ME", @"SPEAKER_2", @"Sara"]]));
+  assert(([persisted.speakerChannels isEqual:@[@"SYS", @"SYS", @"SYS"]]));
+  assert(([persisted.attendees isEqual:@[@"Luca", @"Sara", @"Elena"]]));
+  [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+  pump_run_loop(0.3);
+  /* The merged count reaches the call card as well. */
+  assert([detail_card_for(calls, session).accessibilityValue containsString:@"3 partecipanti"]);
+}
+
 /* The panel is part of the agreed seam: the real app driven through its
  * floating window. Assertions cover what a user sees and the actions that
  * change the session or the settings window. */
@@ -3088,6 +3324,9 @@ int main(int argc, const char **argv) {
           /* Ticket 22: local re-transcription and the header's overflow menu. */
           verify_retranscription_and_menu(mainWindow, calls, previewDirectory, detail_session,
                                           files_session, archiveDirectory, liveApp->local_models);
+          /* Ticket 14: rename and merge speakers through the transcript. */
+          verify_speaker_rename(mainWindow, calls, previewDirectory, archiveDirectory,
+                                detail_session);
         }];
         verify_delete_flat_legacy(directory);
         /* Ticket 06: each runtime records where it sat on the recording. */
@@ -3143,6 +3382,11 @@ int main(int argc, const char **argv) {
          "action PASS; build/history-previews/call-detail-{more-menu,"
          "retranscription,activity-queued,activity-failed,"
          "diagnostics-copied}.png written");
+    puts("Speaker rename: a clicked name opens the calendar's suggestions, "
+         "Return renames it on every turn and in Dettagli with one shared "
+         "colour, and giving another speaker's name merges them while all five "
+         "utterances stay; the archive keeps both changes across a reopen PASS; "
+         "build/history-previews/call-detail-speaker-{rename,merged}.png written");
     puts("Rename and delete: Return saves the title, Escape and an empty title "
          "restore the previous one, delete confirms, drops the call with its "
          "retranscription versions and leaves their files in the Trash, and the "

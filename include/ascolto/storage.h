@@ -22,6 +22,15 @@ int ascolto_storage_session_title(const char *config, int64_t session,
 /* Remove a call and its local retranscription versions from the archive. Their
  * folders belong to the caller, which moves them to the Trash first. */
 int ascolto_storage_session_delete(const char *config, int64_t session);
+/* Rename one speaker, or merge it into another on the same channel: the caller
+ * names the kept speaker in merge_into, every utterance moves there before the
+ * renamed row is removed, and a plain rename passes NULL for merge_into. Labels
+ * stay unique per session and channel, so a duplicate rename fails instead of
+ * leaving the call half-changed. */
+int ascolto_storage_speaker_rename(const char *config, int64_t session,
+                                    const char *channel, const char *label,
+                                    const char *new_label,
+                                    const char *merge_into);
 /* Create one private call folder with Data/ and Audio/ subdirectories. */
 int ascolto_storage_call_directory(const char *root, const char *title,
                                     char *out, size_t capacity);

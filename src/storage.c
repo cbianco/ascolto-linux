@@ -519,6 +519,98 @@ int ascolto_storage_session_title(const char *config, int64_t session,
   ascolto_db_close(db);
   return rc;
 }
+static int64_t speaker_row(sqlite3 *db, int64_t session, const char *channel,
+                           const char *label) {
+  sqlite3_stmt *query = NULL;
+  int64_t id = 0;
+  if (sqlite3_prepare_v2(
+          db, "SELECT id FROM speakers WHERE session_id=?1 AND channel=?2"
+              " AND label=?3",
+          -1, &query, NULL) != SQLITE_OK)
+    return 0;
+  sqlite3_bind_int64(query, 1, session);
+  sqlite3_bind_text(query, 2, channel, -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(query, 3, label, -1, SQLITE_TRANSIENT);
+  if (sqlite3_step(query) == SQLITE_ROW)
+    id = sqlite3_column_int64(query, 0);
+  sqlite3_finalize(query);
+  return id;
+}
+
+int ascolto_storage_speaker_rename(const char *config, int64_t session,
+                                    const char *channel, const char *label,
+                                    const char *new_label,
+                                    const char *merge_into) {
+  if (!session || !channel || !*channel || !label || !*label)
+    return SQLITE_MISUSE;
+  ascolto_db_t *db = NULL;
+  int rc = ascolto_storage_open(config, &db);
+  if (rc)
+    return rc;
+  sqlite3 *sql = ascolto_db_sqlite(db);
+  int64_t source = speaker_row(sql, session, channel, label);
+  if (!source) {
+    ascolto_db_close(db);
+    return SQLITE_NOTFOUND;
+  }
+  rc = ascolto_db_begin(db);
+  sqlite3_stmt *query = NULL;
+  if (!rc && merge_into && *merge_into) {
+    int64_t target = speaker_row(sql, session, channel, merge_into);
+    if (!target)
+      rc = SQLITE_NOTFOUND;
+    else if (target != source) {
+      rc = sqlite3_prepare_v2(
+          sql,
+          "UPDATE utterances SET speaker_id=?1 WHERE speaker_id=?2"
+          " AND session_id=?3 AND channel=?4",
+          -1, &query, NULL);
+      if (!rc) {
+        sqlite3_bind_int64(query, 1, target);
+        sqlite3_bind_int64(query, 2, source);
+        sqlite3_bind_int64(query, 3, session);
+        sqlite3_bind_text(query, 4, channel, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(query) != SQLITE_DONE)
+          rc = sqlite3_errcode(sql);
+      }
+      sqlite3_finalize(query);
+      query = NULL;
+      if (!rc) {
+        rc = sqlite3_prepare_v2(
+            sql, "DELETE FROM speakers WHERE id=?1", -1, &query, NULL);
+        if (!rc) {
+          sqlite3_bind_int64(query, 1, source);
+          if (sqlite3_step(query) != SQLITE_DONE)
+            rc = sqlite3_errcode(sql);
+        }
+        sqlite3_finalize(query);
+        query = NULL;
+      }
+    }
+  } else if (!rc) {
+    if (!new_label || !*new_label)
+      rc = SQLITE_MISUSE;
+    else {
+      rc = sqlite3_prepare_v2(
+          sql, "UPDATE speakers SET label=?2 WHERE id=?1", -1, &query, NULL);
+      if (!rc) {
+        sqlite3_bind_int64(query, 1, source);
+        sqlite3_bind_text(query, 2, new_label, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(query) != SQLITE_DONE)
+          rc = sqlite3_errcode(sql);
+      }
+      sqlite3_finalize(query);
+      query = NULL;
+    }
+  }
+  if (!rc)
+    rc = ascolto_db_commit(db);
+  else
+    ascolto_db_rollback(db);
+  ascolto_db_close(db);
+  return rc;
+}
+
 int ascolto_storage_session_delete(const char *config, int64_t session) {
   if (!session)
     return SQLITE_MISUSE;

@@ -1,6 +1,6 @@
 # 14: Rename and merge speakers
 
-Status: ready-for-agent
+Status: done
 Blocked by: 05
 Spec: ../spec.md
 
