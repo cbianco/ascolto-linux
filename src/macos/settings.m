@@ -4,6 +4,7 @@
 #import "theme.h"
 #import "strings.h"
 #import "calls.h"
+#import "live_panel.h"
 #include "ascolto.h"
 #include "ascolto/ai_settings.h"
 #include "ascolto/local_stt.h"
@@ -128,6 +129,8 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
 @property BOOL modelSheetOpen;
 @property BOOL showExperimental;
 @property NSTextField* currentModelSub;
+@property NSWindow* disconnectSheetWindow;
+@property BOOL disconnectSheetOpen;
 
 - (void)layoutSharedWindow;
 - (ascolto_local_models_t*)localModels;
@@ -136,6 +139,11 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
 - (void)closeModelSheet:(id)sender;
 - (void)toggleExperimentalModels:(id)sender;
 - (void)presentModelSheet;
+- (void)presentDisconnectSheet;
+- (void)selectServicePopup:(NSPopUpButton*)sender;
+- (void)summaryModelChanged:(NSPopUpButton*)sender;
+- (void)summaryLanguageChanged:(NSPopUpButton*)sender;
+- (void)toggleAutomaticSummaries:(NSSwitch*)sender;
 
 @end
 
@@ -147,7 +155,6 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
 - (void)buildPermissions;
 - (void)buildTranscription;
 - (CGFloat)transcriptionRow:(NSString*)title note:(NSString*)note detail:(NSTextField**)detail control:(NSView*)control in:(NSView*)card y:(CGFloat)y;
-- (void)buildRecording;
 - (void)buildAdvanced;
 - (void)buildCloudTranscription;
 - (void)buildAdvancedActivity;
@@ -252,7 +259,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
         /* Two destinations only: Call and Settings. Settings pages are indented
            under the Settings row while one is open. */
         NSArray* topLevel = @[@"Call", @"Settings"];
-        NSArray* pages = @[@"General", @"Permissions", @"AI providers", @"Transcription", @"Live translation", @"Recording", @"Advanced"];
+        NSArray* pages = @[@"General", @"Permissions", @"Transcription", @"Live translation", @"AI summaries", @"Advanced"];
         NSMutableArray* navigation = [NSMutableArray array];
         NSMutableArray* pageButtons = [NSMutableArray array];
         NSStackView* nav = [[NSStackView alloc] initWithFrame:NSZeroRect];
@@ -455,7 +462,10 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
         [calls reload];
         return;
     }
-    if ([_category isEqual:@"AI providers"]) [self buildProviders];
+    if ([_category isEqual:@"AI providers"] || [_category isEqual:@"AI summaries"]) {
+        [self buildProviders];
+        if (_disconnectSheetOpen) [self presentDisconnectSheet];
+    }
     else if ([_category isEqual:@"Live translation"]) [self buildLiveTranslation];
     else if ([_category isEqual:@"General"]) [self buildGeneral];
     else if ([_category isEqual:@"Permissions"]) [self buildPermissions];
@@ -463,10 +473,12 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
         [self buildTranscription];
         if (_modelSheetOpen) [self presentModelSheet];
     }
-    else if ([_category isEqual:@"Recording"]) [self buildRecording];
     else if ([_category isEqual:@"Advanced"]) [self buildAdvanced];
     if (![_category isEqual:@"Transcription"] && _modelSheetOpen) {
         [self closeModelSheet:nil];
+    }
+    if (![_category isEqual:@"AI providers"] && ![_category isEqual:@"AI summaries"] && _disconnectSheetOpen) {
+        [self cancelDisconnectSheet:nil];
     }
     [self refreshNativeValues];
 }
@@ -484,7 +496,10 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
     _pageNavigation.hidden = !settings;
     for (NSButton* button in _navigationButtons) {
         button.title = [button.identifier isEqual:@"Call"] ? ASTR(@"Call") : ASTR(button.identifier);
-        button.state = [button.identifier isEqual:_category] ? NSControlStateValueOn : NSControlStateValueOff;
+        BOOL matches = [button.identifier isEqual:_category];
+        if (!matches && [button.identifier isEqual:@"AI summaries"] && [_category isEqual:@"AI providers"]) matches = YES;
+        if (!matches && [button.identifier isEqual:@"AI providers"] && [_category isEqual:@"AI summaries"]) matches = YES;
+        button.state = matches ? NSControlStateValueOn : NSControlStateValueOff;
         if ([button.identifier isEqual:@"Settings"]) {
             /* Open settings read as the section heading, not as a selected row. */
             button.state = NSControlStateValueOff;
@@ -528,6 +543,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
 - (void)selectCategoryIdentifier:(NSString*)identifier {
     if (getenv("ASCOLTO_UI_DEBUG")) fprintf(stderr, "[ui] select section %s\n", identifier.UTF8String);
     _category = [identifier isEqual:@"Home"] ? @"Call" : identifier;
+    if ([_category isEqual:@"Recording"]) _category = @"Transcription";
     _advancedPage = nil;
     if ([identifier isEqual:@"Activity & diagnostics"]) {
         _category = @"Advanced";
@@ -600,10 +616,12 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
 
 - (void)selectPanelTextSize:(NSSegmentedControl*)sender {
     [NSUserDefaults.standardUserDefaults setInteger:sender.selectedSegment forKey:@"livePanelTextSize"];
+    [[NSNotificationCenter defaultCenter] postNotificationName:AscoltoLivePanelSettingsDidChangeNotification object:nil];
 }
 
 - (void)togglePanelDefaults:(NSButton*)sender {
     [NSUserDefaults.standardUserDefaults setBool:sender.state == NSControlStateValueOn forKey:sender.identifier];
+    [[NSNotificationCenter defaultCenter] postNotificationName:AscoltoLivePanelSettingsDidChangeNotification object:nil];
 }
 
 - (ascolto_local_models_t*)localModels {
@@ -1068,12 +1086,121 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
     [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:[_provider hasPrefix:@"opencode"] ? @"https://opencode.ai/console" : @"https://openrouter.ai/settings/keys"]];
 }
 - (void)manageUsage:(id)sender { (void)sender; [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://chatgpt.com/settings/usage"]]; }
-- (void)disconnectProvider:(id)sender {
+- (void)confirmDisconnect:(id)sender {
     (void)sender;
-    NSAlert* alert = [[NSAlert alloc] init]; alert.messageText = @"Disconnect this provider?";
-    alert.informativeText = @"This removes the local credential and turns off its automatic recaps. Transcripts and audio archives are kept.";
-    [alert addButtonWithTitle:@"Disconnect"]; [alert addButtonWithTitle:@"Cancel"];
-    if ([alert runModal] == NSAlertFirstButtonReturn) [self request:@{@"action": @"disconnect", @"provider": _provider}];
+    _disconnectSheetOpen = YES;
+    [self presentDisconnectSheet];
+}
+
+- (void)cancelDisconnectSheet:(id)sender {
+    (void)sender;
+    _disconnectSheetOpen = NO;
+    if (_disconnectSheetWindow) {
+        if (self.window.attachedSheet == _disconnectSheetWindow) {
+            [self.window endSheet:_disconnectSheetWindow returnCode:NSModalResponseCancel];
+        }
+        [_disconnectSheetWindow orderOut:nil];
+    }
+}
+
+- (void)confirmDisconnectSheet:(id)sender {
+    (void)sender;
+    _disconnectSheetOpen = NO;
+    if (_disconnectSheetWindow) {
+        if (self.window.attachedSheet == _disconnectSheetWindow) {
+            [self.window endSheet:_disconnectSheetWindow returnCode:NSModalResponseOK];
+        }
+        [_disconnectSheetWindow orderOut:nil];
+    }
+    [self request:@{@"action": @"disconnect", @"provider": _provider}];
+}
+
+- (void)presentDisconnectSheet {
+    if (!_disconnectSheetWindow) {
+        NSPanel* panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 410, 190)
+                                                    styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView
+                                                      backing:NSBackingStoreBuffered
+                                                        defer:NO];
+        panel.titleVisibility = NSWindowTitleHidden;
+        panel.titlebarAppearsTransparent = YES;
+        panel.backgroundColor = NSColor.clearColor;
+        panel.opaque = NO;
+        panel.hasShadow = YES;
+        panel.identifier = @"disconnectSheet";
+        _disconnectSheetWindow = panel;
+    }
+
+    AscoltoFillView* content = [[AscoltoFillView alloc] initWithFrame:NSMakeRect(0, 0, 410, 190)];
+    content.fillColor = AscoltoTheme.card;
+    content.borderColor = AscoltoTheme.rule;
+    content.borderWidth = 1.0;
+    content.cornerRadius = 16.0;
+    content.topLeftOrigin = YES;
+    _disconnectSheetWindow.contentView = content;
+
+    NSString* providerName = [_provider hasPrefix:@"opencode"] ? @"OpenCode" : [_provider isEqual:@"openai"] ? @"OpenAI" : @"OpenRouter";
+    NSString* titleText = [NSString stringWithFormat:ASTR(@"Disconnect %@?"), providerName];
+    NSTextField* title = [NSTextField labelWithString:titleText];
+    title.font = [NSFont systemFontOfSize:17 weight:NSFontWeightSemibold];
+    title.textColor = AscoltoTheme.ink;
+    title.frame = NSMakeRect(28, 24, 354, 24);
+    [content addSubview:title];
+
+    NSString* bodyText = ASTR(@"The key is removed and automatic summaries are turned off. Transcripts and summaries already created remain.");
+    NSTextField* body = [NSTextField wrappingLabelWithString:bodyText];
+    body.font = [NSFont systemFontOfSize:13 weight:NSFontWeightRegular];
+    body.textColor = AscoltoTheme.muted;
+    body.frame = NSMakeRect(28, 54, 354, 48);
+    [content addSubview:body];
+
+    CGFloat btnY = 122;
+    AscoltoButton* cancelBtn = [AscoltoButton title:ASTR(@"Cancel") style:AscoltoButtonStylePlain target:self action:@selector(cancelDisconnectSheet:)];
+    cancelBtn.frame = NSMakeRect(95, btnY, 92, 36);
+    cancelBtn.identifier = @"cancelDisconnect";
+    cancelBtn.accessibilityLabel = ASTR(@"Cancel");
+    [content addSubview:cancelBtn];
+
+    AscoltoButton* disconnectBtn = [AscoltoButton title:ASTR(@"Disconnect") style:AscoltoButtonStyleDestructive target:self action:@selector(confirmDisconnectSheet:)];
+    disconnectBtn.frame = NSMakeRect(199, btnY, 116, 36);
+    disconnectBtn.identifier = @"confirmDisconnect";
+    disconnectBtn.accessibilityLabel = ASTR(@"Disconnect");
+    [content addSubview:disconnectBtn];
+
+    if (self.window.attachedSheet != _disconnectSheetWindow) {
+        [self.window beginSheet:_disconnectSheetWindow completionHandler:^(NSModalResponse returnCode) {
+            (void)returnCode;
+        }];
+    }
+}
+
+- (void)selectServicePopup:(NSPopUpButton*)sender {
+    if (_busy) return;
+    NSString* selected = sender.selectedItem.representedObject ?: @"openrouter";
+    _provider = selected;
+    _message = nil;
+    [self buildPage];
+}
+
+- (void)summaryModelChanged:(NSPopUpButton*)sender {
+    if (_busy) return;
+    NSString* modelId = sender.selectedItem.representedObject ?: sender.titleOfSelectedItem;
+    [self request:@{@"action": @"use", @"provider": _provider, @"model": modelId ?: @""}];
+}
+
+- (void)summaryLanguageChanged:(NSPopUpButton*)sender {
+    if (_busy) return;
+    NSString* lang = sender.selectedItem.representedObject ?: sender.titleOfSelectedItem;
+    [self request:@{@"action": @"preferences", @"language": lang ?: @"Italian", @"automatic_recaps": @([_settings[@"automatic_recaps"] boolValue])}];
+}
+
+- (void)toggleAutomaticSummaries:(NSSwitch*)sender {
+    if (_busy) return;
+    BOOL on = sender.state == NSControlStateValueOn;
+    [self request:@{@"action": @"preferences", @"language": _settings[@"language"] ?: @"Italian", @"automatic_recaps": @(on)}];
+}
+
+- (void)disconnectProvider:(id)sender {
+    [self confirmDisconnect:sender];
 }
 
 - (void)request:(NSDictionary*)request {
@@ -1110,7 +1237,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
             strongSelf.worker = nil; strongSelf.busy = NO;
             if ([result[@"ok"] boolValue]) {
                 NSString* openPath=result[@"result"][@"open_path"];if([openPath isKindOfClass:NSString.class])[[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:openPath]];
-                if(!strongSelf.settings && !strongSelf.userNavigated){NSString* saved=result[@"settings"][@"settings_section"];if([@[@"Activity & diagnostics",@"Advanced",@"General",@"Permissions",@"AI providers",@"Transcription",@"Live translation",@"Recording"] containsObject:saved]){strongSelf.category=[saved isEqual:@"Activity & diagnostics"]?@"Advanced":saved;strongSelf.advancedPage=[saved isEqual:@"Activity & diagnostics"]?saved:nil;}}
+                if(!strongSelf.settings && !strongSelf.userNavigated){NSString* saved=result[@"settings"][@"settings_section"];if([@[@"Activity & diagnostics",@"Advanced",@"General",@"Permissions",@"AI providers",@"AI summaries",@"Transcription",@"Live translation",@"Recording"] containsObject:saved]){strongSelf.category=[saved isEqual:@"Activity & diagnostics"]?@"Advanced":([saved isEqual:@"Recording"]?@"Transcription":saved);strongSelf.advancedPage=[saved isEqual:@"Activity & diagnostics"]?saved:nil;}}
                 strongSelf.settings = result[@"settings"];
                 if([result[@"result"][@"session_dir"] isKindOfClass:NSString.class])strongSelf.latestAIOutput=result[@"result"][@"session_dir"];
                 if ([request[@"action"] isEqual:@"use"] || ([request[@"action"] isEqual:@"preferences"] && [request[@"automatic_recaps"] boolValue]))

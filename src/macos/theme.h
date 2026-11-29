@@ -13,7 +13,8 @@ typedef NS_ENUM(NSInteger, AscoltoTone) {
 typedef NS_ENUM(NSInteger, AscoltoButtonStyle) {
     AscoltoButtonStylePrimary = 0, /* filled identity green, white title */
     AscoltoButtonStylePlain,       /* card fill, ink title */
-    AscoltoButtonStyleText         /* no fill, ink title */
+    AscoltoButtonStyleText,        /* no fill, ink title */
+    AscoltoButtonStyleDestructive  /* soft red fill, red title */
 };
 
 /* Rounded fill that resolves its colours at draw time, so dark/light and

@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #import "../src/macos/settings.h"
+#import "../src/macos/live_panel.h"
 #import "../src/macos/theme.h"
 #include <math.h>
 #include "ascolto.h"
@@ -71,7 +72,8 @@ static NSData *windowPNG(AscoltoSettingsWindow *controller) {
         NSRectFillUsingOperation(NSMakeRect(0, 0, size.width, size.height), NSCompositingOperationSourceOver);
         CGFloat sheetX = round((size.width - NSWidth(sheetView.bounds)) / 2.0);
         CGFloat sheetY = size.height - NSHeight(sheetView.bounds) - 72.0;
-        if (sheetY < 20) sheetY = round((size.height - NSHeight(sheetView.bounds)) / 2.0);
+        if (NSHeight(sheetView.bounds) < 300) sheetY = round((size.height - NSHeight(sheetView.bounds)) / 2.0);
+        else if (sheetY < 20) sheetY = round((size.height - NSHeight(sheetView.bounds)) / 2.0);
         [sheetRep drawInRect:NSMakeRect(sheetX, sheetY, NSWidth(sheetView.bounds), NSHeight(sheetView.bounds))
                     fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
     }
@@ -82,6 +84,12 @@ static NSData *windowPNG(AscoltoSettingsWindow *controller) {
 static BOOL containsLabel(NSView *view, NSString *text) {
     if ([view isKindOfClass:NSTextField.class] && [[(NSTextField *)view stringValue] containsString:text]) return YES;
     if ([view isKindOfClass:NSButton.class] && [[(NSButton *)view title] containsString:text]) return YES;
+    if ([view isKindOfClass:NSSegmentedControl.class]) {
+        NSSegmentedControl *seg = (NSSegmentedControl *)view;
+        for (NSInteger i = 0; i < seg.segmentCount; i++) {
+            if ([[seg labelForSegment:i] containsString:text]) return YES;
+        }
+    }
     for (NSView *child in view.subviews) if (containsLabel(child, text)) return YES;
     return NO;
 }
@@ -310,7 +318,7 @@ static void verifyAdvancedSettings(AscoltoSettingsWindow *controller, NSString *
     NSCAssert([windowPNG(controller) writeToFile:activityPNG atomically:YES], @"Italian Activity preview must render");
 
     /* Settings configure only: no page acts on “the latest session”. */
-    for (NSString *category in @[@"General", @"Permissions", @"AI providers", @"Transcription", @"Live translation", @"Recording", @"Advanced"]) {
+    for (NSString *category in @[@"General", @"Permissions", @"AI providers", @"Transcription", @"Live translation", @"Advanced"]) {
         [controller setValue:category forKey:@"category"];
         [controller setValue:nil forKey:@"advancedPage"];
         [controller buildPage];
@@ -613,9 +621,20 @@ static void verifySettingsShell(AscoltoSettingsWindow *controller, NSString *dir
     NSCAssert(fabs(NSMidY(badgeRect) - NSMidY(settingsRect)) < 4,
               @"On Call the permission badge sits on the Settings row");
 
+    /* Verify absence of Recording page and routing fallback */
+    NSArray *pageButtons = [controller valueForKey:@"pageButtons"];
+    for (NSButton *btn in pageButtons) {
+        NSCAssert(![btn.identifier isEqual:@"Recording"], @"Recording page must not exist in sidebar");
+    }
+    [controller showSection:@"Recording"];
+    NSCAssert([[controller valueForKey:@"category"] isEqual:@"Transcription"],
+              @"Requested section 'Recording' must fall back to 'Transcription'");
+    [controller cancelWorker];
+    [controller setValue:@NO forKey:@"busy"];
+
     /* No settings page still exposes the legacy cloud flow. */
     setenv("ASCOLTO_UI_LANGUAGE", "en", 1);
-    for (NSString *category in @[@"General", @"Permissions", @"AI providers", @"Transcription", @"Live translation", @"Recording", @"Advanced"]) {
+    for (NSString *category in @[@"General", @"Permissions", @"AI providers", @"Transcription", @"Live translation", @"Advanced"]) {
         [controller setValue:category forKey:@"category"];
         [controller buildPage];
         NSCAssert(!viewHasLegacyControls([controller valueForKey:@"page"]),
@@ -627,6 +646,241 @@ static void verifySettingsShell(AscoltoSettingsWindow *controller, NSString *dir
                    ASCOLTO_PERMISSION_GRANTED, ASCOLTO_PERMISSION_DENIED);
     [controller setValue:@"General" forKey:@"category"];
     [controller buildPage];
+}
+
+static void verifyTranslationSettings(AscoltoSettingsWindow *controller, NSString *directory) {
+    const char *prevLang = getenv("ASCOLTO_UI_LANGUAGE");
+    setenv("ASCOLTO_UI_LANGUAGE", "it", 1);
+    [controller setValue:@"Live translation" forKey:@"category"];
+
+    /* Save previous stored preferences for clean restoration */
+    id prevTextSize = [NSUserDefaults.standardUserDefaults objectForKey:@"livePanelTextSize"];
+    id prevHideOnShare = [NSUserDefaults.standardUserDefaults objectForKey:@"livePanelHideOnShare"];
+    id prevStayOpen = [NSUserDefaults.standardUserDefaults objectForKey:@"livePanelStayOpen"];
+
+    /* 1. Defaults with no stored preference */
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"livePanelTextSize"];
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"livePanelHideOnShare"];
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"livePanelStayOpen"];
+
+    NSCAssert(AscoltoLivePanelTextSizeIndex() == 1, @"Default text size must be Medio (1)");
+    NSCAssert(AscoltoLivePanelHideOnShare() == YES, @"Default hide on share must be ON (YES)");
+    NSCAssert(AscoltoLivePanelStayOpen() == NO, @"Default stay open must be OFF (NO)");
+
+    [controller buildPage];
+    [controller.window.contentView layoutSubtreeIfNeeded];
+    [controller.window displayIfNeeded];
+
+    NSView *page = [controller valueForKey:@"page"];
+    NSCAssert(containsLabel(page, @"Traduzione live"), @"Page title is Traduzione live");
+    NSCAssert(containsLabel(page, @"Traduzione") &&
+              containsLabel(page, @"Traduci in italiano durante la call") &&
+              containsLabel(page, @"Sul Mac: nessun testo va al cloud"),
+              @"Translation group contains title, row and subtitle");
+    NSCAssert(containsLabel(page, @"Pannello live") &&
+              containsLabel(page, @"Dimensione del testo") &&
+              containsLabel(page, @"Piccolo") && containsLabel(page, @"Medio") && containsLabel(page, @"Grande") &&
+              containsLabel(page, @"Nascondi durante la condivisione schermo") &&
+              containsLabel(page, @"Resta aperto dopo lo stop") &&
+              containsLabel(page, @"Scorciatoia") && containsLabel(page, @"⌥⌘L"),
+              @"Live panel group holds size, sharing, stay open, and shortcut");
+
+    /* Controls reflect the un-stored defaults */
+    NSSegmentedControl *size = (NSSegmentedControl *)viewWithIdentifier(page, @"livePanelTextSize");
+    NSCAssert(size != nil && size.selectedSegment == 1, @"Medio is selected by default with no stored preference");
+    NSSwitch *hideSwitch = (NSSwitch *)viewWithIdentifier(page, @"livePanelHideOnShare");
+    NSCAssert(hideSwitch != nil && hideSwitch.state == NSControlStateValueOn, @"Hide on share starts ON by default with no stored preference");
+    NSSwitch *stayOpenSwitch = (NSSwitch *)viewWithIdentifier(page, @"livePanelStayOpen");
+    NSCAssert(stayOpenSwitch != nil && stayOpenSwitch.state == NSControlStateValueOff, @"Stay open starts OFF by default with no stored preference");
+
+    /* 2. Live application of each option & notification posting */
+    __block NSInteger notificationCount = 0;
+    id observer = [[NSNotificationCenter defaultCenter] addObserverForName:AscoltoLivePanelSettingsDidChangeNotification
+                                                                   object:nil
+                                                                    queue:nil
+                                                               usingBlock:^(NSNotification *note) {
+        (void)note;
+        notificationCount++;
+    }];
+
+    /* Text size change */
+    size.selectedSegment = 2; // Grande
+    [NSApp sendAction:size.action to:size.target from:size];
+    NSCAssert([NSUserDefaults.standardUserDefaults integerForKey:@"livePanelTextSize"] == 2,
+              @"Text size selection persists to NSUserDefaults");
+    NSCAssert(AscoltoLivePanelTextSizeIndex() == 2, @"Shared accessor reads updated text size");
+    NSCAssert(notificationCount == 1, @"Changing text size posts AscoltoLivePanelSettingsDidChangeNotification");
+
+    [controller buildPage];
+    size = (NSSegmentedControl *)viewWithIdentifier([controller valueForKey:@"page"], @"livePanelTextSize");
+    NSCAssert(size && size.selectedSegment == 2, @"Text size selection is preserved on rebuild");
+    // Restore to Medio (1)
+    size.selectedSegment = 1;
+    [NSApp sendAction:size.action to:size.target from:size];
+    NSCAssert(AscoltoLivePanelTextSizeIndex() == 1, @"Shared accessor reads restored text size");
+    NSCAssert(notificationCount == 2, @"Restoring text size posts notification");
+
+    /* Hide on share change */
+    hideSwitch = (NSSwitch *)viewWithIdentifier([controller valueForKey:@"page"], @"livePanelHideOnShare");
+    hideSwitch.state = NSControlStateValueOff;
+    [NSApp sendAction:hideSwitch.action to:hideSwitch.target from:hideSwitch];
+    NSCAssert([NSUserDefaults.standardUserDefaults boolForKey:@"livePanelHideOnShare"] == NO,
+              @"Hide on share persists to NSUserDefaults");
+    NSCAssert(AscoltoLivePanelHideOnShare() == NO, @"Shared accessor reads updated hide on share");
+    NSCAssert(notificationCount == 3, @"Toggling hide on share posts notification");
+
+    [controller buildPage];
+    hideSwitch = (NSSwitch *)viewWithIdentifier([controller valueForKey:@"page"], @"livePanelHideOnShare");
+    NSCAssert(hideSwitch && hideSwitch.state == NSControlStateValueOff, @"Hide on share is preserved on rebuild");
+    // Restore to ON for screenshot
+    hideSwitch.state = NSControlStateValueOn;
+    [NSApp sendAction:hideSwitch.action to:hideSwitch.target from:hideSwitch];
+    NSCAssert(AscoltoLivePanelHideOnShare() == YES, @"Shared accessor reads restored hide on share");
+    NSCAssert(notificationCount == 4, @"Restoring hide on share posts notification");
+
+    /* Stay open change */
+    stayOpenSwitch = (NSSwitch *)viewWithIdentifier([controller valueForKey:@"page"], @"livePanelStayOpen");
+    stayOpenSwitch.state = NSControlStateValueOn;
+    [NSApp sendAction:stayOpenSwitch.action to:stayOpenSwitch.target from:stayOpenSwitch];
+    NSCAssert([NSUserDefaults.standardUserDefaults boolForKey:@"livePanelStayOpen"] == YES,
+              @"Stay open persists to NSUserDefaults");
+    NSCAssert(AscoltoLivePanelStayOpen() == YES, @"Shared accessor reads updated stay open");
+    NSCAssert(notificationCount == 5, @"Toggling stay open posts notification");
+
+    [controller buildPage];
+    stayOpenSwitch = (NSSwitch *)viewWithIdentifier([controller valueForKey:@"page"], @"livePanelStayOpen");
+    NSCAssert(stayOpenSwitch && stayOpenSwitch.state == NSControlStateValueOn, @"Stay open is preserved on rebuild");
+    // Restore to OFF for screenshot
+    stayOpenSwitch.state = NSControlStateValueOff;
+    [NSApp sendAction:stayOpenSwitch.action to:stayOpenSwitch.target from:stayOpenSwitch];
+    NSCAssert(AscoltoLivePanelStayOpen() == NO, @"Shared accessor reads restored stay open");
+    NSCAssert(notificationCount == 6, @"Restoring stay open posts notification");
+
+    [[NSNotificationCenter defaultCenter] removeObserver:observer];
+
+    [controller buildPage];
+    [controller.window.contentView layoutSubtreeIfNeeded];
+    [controller.window displayIfNeeded];
+
+    NSString *pngPath = [directory stringByAppendingPathComponent:@"settings-it-live-translation.png"];
+    NSCAssert([windowPNG(controller) writeToFile:pngPath atomically:YES],
+              @"Italian Live translation preview must render");
+
+    /* Restore original defaults */
+    if (prevTextSize) [NSUserDefaults.standardUserDefaults setObject:prevTextSize forKey:@"livePanelTextSize"];
+    else [NSUserDefaults.standardUserDefaults removeObjectForKey:@"livePanelTextSize"];
+    if (prevHideOnShare) [NSUserDefaults.standardUserDefaults setObject:prevHideOnShare forKey:@"livePanelHideOnShare"];
+    else [NSUserDefaults.standardUserDefaults removeObjectForKey:@"livePanelHideOnShare"];
+    if (prevStayOpen) [NSUserDefaults.standardUserDefaults setObject:prevStayOpen forKey:@"livePanelStayOpen"];
+    else [NSUserDefaults.standardUserDefaults removeObjectForKey:@"livePanelStayOpen"];
+
+    if (prevLang) setenv("ASCOLTO_UI_LANGUAGE", prevLang, 1);
+    else unsetenv("ASCOLTO_UI_LANGUAGE");
+}
+
+static void verifySummariesSettings(AscoltoSettingsWindow *controller, NSString *directory) {
+    setenv("ASCOLTO_UI_LANGUAGE", "it", 1);
+    [controller setValue:@"AI summaries" forKey:@"category"];
+    [controller setValue:@"openrouter" forKey:@"provider"];
+
+    NSDictionary *profile = @{
+        @"connected": @YES,
+        @"model": @"openrouter/auto",
+        @"models": @[@{@"id": @"openrouter/auto", @"name": @"openrouter/auto"}],
+        @"transcription_models": @[@{@"id": @"fixture-stt", @"name": @"Dedicated STT model from OpenRouter"}]
+    };
+    NSDictionary *connectedFixture = @{
+        @"automatic_recaps": @YES,
+        @"selected_provider": @"openrouter",
+        @"language": @"Italian",
+        @"runtime_ready": @YES,
+        @"profiles": @{@"openrouter": profile}
+    };
+    [controller setValue:connectedFixture forKey:@"settings"];
+    [controller buildPage];
+    [controller.window.contentView layoutSubtreeIfNeeded];
+    [controller.window displayIfNeeded];
+
+    NSView *page = [controller valueForKey:@"page"];
+    NSCAssert(containsLabel(page, @"Riassunti AI"), @"Page title is Riassunti AI");
+    NSCAssert(containsLabel(page, @"Provider") &&
+              containsLabel(page, @"Servizio") && containsLabel(page, @"OpenRouter") &&
+              containsLabel(page, @"Collegamento") && containsLabel(page, @"Collegato"),
+              @"Provider group holds service and connected status");
+    NSCAssert(containsLabel(page, @"Riassunto") &&
+              containsLabel(page, @"Modello") && containsLabel(page, @"openrouter/auto") &&
+              containsLabel(page, @"Lingua del riassunto") && containsLabel(page, @"Italiano") &&
+              containsLabel(page, @"Riassumi automaticamente") && containsLabel(page, @"Alla fine di ogni call") &&
+              containsLabel(page, @"Viene inviato solo il testo trascritto. L’audio resta sul Mac."),
+              @"Summary group holds model, language, automatic switch and quiet note");
+
+    NSString *connectedPNG = [directory stringByAppendingPathComponent:@"settings-it-ai-summaries-connected.png"];
+    NSCAssert([windowPNG(controller) writeToFile:connectedPNG atomically:YES],
+              @"AI summaries connected preview must render");
+
+    /* Acceptance Criterion 2: Disconnect confirms and keeps existing transcripts and summaries */
+    NSButton *discBtn = (NSButton *)viewWithIdentifier(page, @"disconnectProvider");
+    NSCAssert(discBtn != nil, @"Disconnect button exists in connected state");
+    [NSApp sendAction:discBtn.action to:discBtn.target from:discBtn];
+
+    NSWindow *sheet = controller.window.attachedSheet;
+    NSCAssert(sheet != nil, @"Disconnect confirmation sheet is attached");
+    NSView *sheetView = sheet.contentView;
+    NSCAssert(containsLabel(sheetView, @"Disconnettere OpenRouter?"), @"Sheet title asks confirmation with provider name");
+    NSCAssert(containsLabel(sheetView, @"La chiave viene rimossa e i riassunti automatici si spengono.") &&
+              containsLabel(sheetView, @"Trascrizioni e riassunti già creati restano."),
+              @"Sheet explains key removal and confirms transcripts/summaries are kept");
+
+    NSString *confirmPNG = [directory stringByAppendingPathComponent:@"settings-it-ai-summaries-disconnect-confirm.png"];
+    NSCAssert([windowPNG(controller) writeToFile:confirmPNG atomically:YES],
+              @"Disconnect confirmation preview must render");
+
+    /* Test Cancel (Annulla): closes sheet and keeps provider connected */
+    NSButton *cancelBtn = (NSButton *)viewWithIdentifier(sheetView, @"cancelDisconnect");
+    NSCAssert(cancelBtn != nil, @"Cancel button exists on disconnect sheet");
+    [NSApp sendAction:cancelBtn.action to:cancelBtn.target from:cancelBtn];
+    NSCAssert(controller.window.attachedSheet == nil, @"Cancel dismisses the confirmation sheet");
+    NSCAssert([profile[@"connected"] boolValue], @"Provider remains connected after cancel");
+
+    /* Test Confirm (Disconnetti): closes sheet and requests disconnect */
+    [NSApp sendAction:discBtn.action to:discBtn.target from:discBtn];
+    sheet = controller.window.attachedSheet;
+    NSCAssert(sheet != nil, @"Sheet reopens on Disconnect click");
+    sheetView = sheet.contentView;
+    NSButton *confirmBtn = (NSButton *)viewWithIdentifier(sheetView, @"confirmDisconnect");
+    NSCAssert(confirmBtn != nil, @"Confirm disconnect button exists");
+    [NSApp sendAction:confirmBtn.action to:confirmBtn.target from:confirmBtn];
+    NSCAssert(controller.window.attachedSheet == nil, @"Confirm dismisses the sheet");
+
+    /* Disconnected state */
+    [controller setValue:@NO forKey:@"busy"];
+    NSDictionary *disconnectedProfile = @{@"connected": @NO};
+    NSDictionary *disconnectedFixture = @{
+        @"automatic_recaps": @NO,
+        @"selected_provider": @"openrouter",
+        @"language": @"Italian",
+        @"runtime_ready": @YES,
+        @"profiles": @{@"openrouter": disconnectedProfile}
+    };
+    [controller setValue:disconnectedFixture forKey:@"settings"];
+    [controller buildPage];
+    [controller.window.contentView layoutSubtreeIfNeeded];
+    [controller.window displayIfNeeded];
+
+    page = [controller valueForKey:@"page"];
+    NSCAssert(containsLabel(page, @"Non collegato"), @"Disconnected state shows Non collegato");
+    NSCAssert(containsLabel(page, @"API key") && containsLabel(page, @"Salvata nel Portachiavi"),
+              @"Disconnected state shows API key label and Keychain subtitle");
+    NSCAssert(containsLabel(page, @"Ottieni una API key ↗") && containsLabel(page, @"Verifica e collega"),
+              @"Disconnected state holds get key link and verify button");
+    NSCAssert(containsLabel(page, @"I riassunti sono facoltativi: senza provider le call vengono comunque trascritte.") &&
+              containsLabel(page, @"Viene inviato solo il testo trascritto. L’audio resta sul Mac."),
+              @"Disconnected state shows full quiet notes");
+
+    NSString *discPNG = [directory stringByAppendingPathComponent:@"settings-it-ai-summaries-disconnected.png"];
+    NSCAssert([windowPNG(controller) writeToFile:discPNG atomically:YES],
+              @"AI summaries disconnected preview must render");
+    setenv("ASCOLTO_UI_LANGUAGE", "en", 1);
 }
 
 int main(int argc, const char **argv) {
@@ -709,7 +963,7 @@ int main(int argc, const char **argv) {
         for (NSString *appearanceName in @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) {
             controller.window.appearance = [NSAppearance appearanceNamed:appearanceName];
             NSString *theme = [appearanceName isEqual:NSAppearanceNameAqua] ? @"light" : @"dark";
-            for (NSString *category in @[@"General", @"Permissions", @"AI providers", @"Transcription", @"Live translation", @"Recording", @"Advanced"]) {
+            for (NSString *category in @[@"General", @"Permissions", @"AI providers", @"Transcription", @"Live translation", @"Advanced"]) {
                 NSArray *providers = [category isEqual:@"AI providers"] ? @[@"opencode-zen", @"opencode-go", @"openrouter", @"openai"] : @[@"opencode-zen"];
                 for (NSString *provider in providers) {
                     [controller setValue:category forKey:@"category"]; [controller setValue:provider forKey:@"provider"];
@@ -824,7 +1078,8 @@ int main(int argc, const char **argv) {
         }
         NSArray *navigation = [controller valueForKey:@"navigationButtons"];
         NSArray *identifiers = [navigation valueForKey:@"identifier"];
-        NSCAssert(navigation.count == 9, @"Sidebar holds Call, Settings and the seven settings pages");
+        NSCAssert(navigation.count == 8, @"Sidebar holds Call, Settings and the six settings pages");
+        NSCAssert(![identifiers containsObject:@"Recording"], @"Recording page is absent from sidebar");
         NSCAssert(![identifiers containsObject:@"Home"], @"There is no Home destination");
         NSCAssert([identifiers containsObject:@"Call"] && [identifiers containsObject:@"Settings"], @"Call and Settings are the top level");
         NSCAssert([[controller valueForKey:@"category"] isEqual:@"Call"], @"The window opens on Call");
@@ -878,6 +1133,8 @@ int main(int argc, const char **argv) {
             ^(NSDictionary *queue) { localQueueFixture = queue; },
             ^NSString* { return localQueueActionCalled; },
             ^NSInteger { return localQueueJob; });
+        verifyTranslationSettings(controller, directory);
+        verifySummariesSettings(controller, directory);
 
         [controller setValue:@"General" forKey:@"category"];
         [controller buildPage];

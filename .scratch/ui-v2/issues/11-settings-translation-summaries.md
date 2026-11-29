@@ -1,6 +1,6 @@
 # 11: Live translation and AI summaries settings
 
-Status: ready-for-agent
+Status: done
 Blocked by: 09
 Spec: ../spec.md
 
@@ -10,7 +10,7 @@ Live translation page with panel options; AI summaries page with connected and n
 
 ## Acceptance criteria
 
-- [ ] Panel options persist
-- [ ] Disconnect confirms and keeps existing transcripts and summaries
+- [x] Panel options persist
+- [x] Disconnect confirms and keeps existing transcripts and summaries
 
 ## Comments

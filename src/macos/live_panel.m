@@ -401,6 +401,7 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
 @property (nonatomic, assign) BOOL following;
 @property (nonatomic, assign) BOOL followingBeforeSearch;
 @property (nonatomic, assign) BOOL stopConfirming;
+@property (nonatomic, assign) BOOL wasRecording;
 @property (nonatomic, assign) BOOL adjustingScroll;
 @property (nonatomic, assign) BOOL positioned;
 @property (nonatomic, assign) CGFloat textSize;
@@ -424,9 +425,7 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
 }
 
 - (NSInteger)storedTextSizeIndex {
-    id stored = [NSUserDefaults.standardUserDefaults objectForKey:@"livePanelTextSize"];
-    if (!stored) return 1;
-    return MIN(MAX([stored integerValue], 0), 2);
+    return AscoltoLivePanelTextSizeIndex();
 }
 
 - (instancetype)initWithApp:(ascolto_live_app_t*)app {
@@ -436,6 +435,7 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     _textSize = [self textSizeForIndex:[self storedTextSizeIndex]];
     _renderedTurns = -1;
     _following = YES;
+    _wasRecording = NO;
 
     _panel = [[AscoltoLivePanelWindow alloc] initWithContentRect:NSMakeRect(0, 0, 420, 560)
                                         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
@@ -455,8 +455,12 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     _panel.releasedWhenClosed = NO;
     _panel.delegate = self;
     _panel.contentMinSize = NSMakeSize(360, 420);
-    _panel.sharingType = [NSUserDefaults.standardUserDefaults boolForKey:@"livePanelHideOnShare"]
+    _panel.sharingType = AscoltoLivePanelHideOnShare()
         ? NSWindowSharingNone : NSWindowSharingReadOnly;
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(livePanelSettingsDidChange:)
+                                                 name:AscoltoLivePanelSettingsDidChangeNotification
+                                               object:nil];
     for (NSNumber* kind in @[@(NSWindowCloseButton), @(NSWindowMiniaturizeButton), @(NSWindowZoomButton)])
         [_panel standardWindowButton:(NSWindowButton)kind.integerValue].hidden = YES;
 
@@ -690,7 +694,7 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     _stopButton.identifier = @"liveStop";
     [footer addSubview:_stopButton];
 
-    _footerStatus = [AscoltoTheme label:ASTR(@"Excluded from screen sharing when possible")
+    _footerStatus = [AscoltoTheme label:@""
                                    font:[NSFont systemFontOfSize:11] color:AscoltoTheme.muted];
     _footerStatus.alignment = NSTextAlignmentRight;
     _footerStatus.maximumNumberOfLines = 2;
@@ -828,6 +832,13 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     }
     _following = YES;
     _stopConfirming = NO;
+    if (_app) {
+        ascolto_live_snapshot_t snapshot;
+        ascolto_live_app_read_snapshot(_app, &snapshot);
+        _wasRecording = (snapshot.state == ASCOLTO_STATE_RECORDING ||
+                         snapshot.state == ASCOLTO_STATE_STOPPING ||
+                         snapshot.state == ASCOLTO_STATE_PAUSED);
+    }
     [self resetSearch];
     /* orderFrontRegardless never makes the panel key: the call app keeps focus. */
     [_panel orderFrontRegardless];
@@ -836,6 +847,7 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
 }
 
 - (void)hide {
+    _wasRecording = NO;
     _stopConfirming = NO;
     [self resetSearch];
     [self resignSearchFocus];
@@ -994,10 +1006,28 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     return NO;
 }
 
+- (void)livePanelSettingsDidChange:(NSNotification*)notification {
+    (void)notification;
+    [self applySettings];
+}
+
+- (void)applySettings {
+    _panel.sharingType = AscoltoLivePanelHideOnShare()
+        ? NSWindowSharingNone : NSWindowSharingReadOnly;
+    CGFloat newSize = [self textSizeForIndex:AscoltoLivePanelTextSizeIndex()];
+    if (fabs(_textSize - newSize) > 0.01) {
+        _textSize = newSize;
+        _renderedTurns = -1;
+    }
+    [self updateFooter];
+    [self refresh];
+}
+
 - (void)cycleTextSize:(id)sender {
     (void)sender;
     NSInteger index = ([self storedTextSizeIndex] + 1) % 3;
     [NSUserDefaults.standardUserDefaults setInteger:index forKey:@"livePanelTextSize"];
+    [[NSNotificationCenter defaultCenter] postNotificationName:AscoltoLivePanelSettingsDidChangeNotification object:nil];
     _textSize = [self textSizeForIndex:index];
     _renderedTurns = -1;
     [self refresh];
@@ -1033,8 +1063,13 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
 }
 
 - (void)updateFooter {
-    _footerStatus.stringValue = _stopConfirming ? ASTR(@"Click to confirm")
-        : ASTR(@"Excluded from screen sharing when possible");
+    if (_stopConfirming) {
+        _footerStatus.stringValue = ASTR(@"Click to confirm");
+    } else if (AscoltoLivePanelHideOnShare()) {
+        _footerStatus.stringValue = ASTR(@"Excluded from screen sharing when possible");
+    } else {
+        _footerStatus.stringValue = @"";
+    }
     [_footerStatus setAccessibilityLabel:_footerStatus.stringValue];
     if (_stopConfirming) {
         _stopWidth.constant = 102;
@@ -1213,6 +1248,21 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     ascolto_live_app_copy_live_state(_app, text, sizeof(text), NULL, 0, NULL, &languageMissing);
     ascolto_live_snapshot_t snapshot;
     ascolto_live_app_read_snapshot(_app, &snapshot);
+
+    BOOL isRecordingState = (snapshot.state == ASCOLTO_STATE_RECORDING ||
+                             snapshot.state == ASCOLTO_STATE_STOPPING ||
+                             snapshot.state == ASCOLTO_STATE_PAUSED);
+    BOOL stopped = _wasRecording && (snapshot.state == ASCOLTO_STATE_IDLE);
+    if (isRecordingState) {
+        _wasRecording = YES;
+    } else if (snapshot.state == ASCOLTO_STATE_IDLE) {
+        _wasRecording = NO;
+    }
+
+    if (stopped && !AscoltoLivePanelStayOpen() && _panel.isVisible) {
+        [self hide];
+        return;
+    }
 
     _languageMissing = languageMissing;
     NSArray<AscoltoLiveTurn*>* turns = ascolto_parse_live_turns(text[0] ? [NSString stringWithUTF8String:text] : nil);

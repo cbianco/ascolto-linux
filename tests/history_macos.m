@@ -1716,13 +1716,22 @@ static void verify_live_panel(AscoltoMenuController *controller,
   app->session_start_epoch_s = (double)now.tv_sec + (double)now.tv_nsec / 1e9 - 8.0;
   ascolto_live_app_publish_snapshot(app);
 
-  /* The panel opens at the medium text size from the design. */
+  /* Save user defaults for clean restoration */
+  id prevTextSize = [NSUserDefaults.standardUserDefaults objectForKey:@"livePanelTextSize"];
+  id prevHideOnShare = [NSUserDefaults.standardUserDefaults objectForKey:@"livePanelHideOnShare"];
+  id prevStayOpen = [NSUserDefaults.standardUserDefaults objectForKey:@"livePanelStayOpen"];
+
+  /* Defaults with no stored preference: Medium text size, hide on share ON, stay open OFF. */
   [NSUserDefaults.standardUserDefaults removeObjectForKey:@"livePanelTextSize"];
+  [NSUserDefaults.standardUserDefaults removeObjectForKey:@"livePanelHideOnShare"];
+  [NSUserDefaults.standardUserDefaults removeObjectForKey:@"livePanelStayOpen"];
   assert(NSApp.activationPolicy == NSApplicationActivationPolicyAccessory);
   assert([NSApp sendAction:showPanel.action to:showPanel.target from:showPanel]);
   AscoltoLivePanel *live = [controller valueForKey:@"livePanel"];
   NSPanel *panel = live.panel;
   assert(panel.visible);
+  assert(panel.sharingType == NSWindowSharingNone);
+  assert(live.textSize == 16);
   /* The panel never takes focus by itself. */
   assert((panel.styleMask & NSWindowStyleMaskNonactivatingPanel) != 0);
   assert(panel.becomesKeyOnlyIfNeeded);
@@ -1838,10 +1847,43 @@ static void verify_live_panel(AscoltoMenuController *controller,
   assert(pause.superview == footer && stop.superview == footer && close.superview == header);
   assert(pause.toolTip.length && pause.accessibilityLabel.length);
   assert(close.toolTip.length && close.accessibilityLabel.length);
+
+  NSTextField *footerText = (NSTextField *)view_with_identifier(content, @"liveFooter");
+  assert(footerText && [footerText.stringValue isEqual:@"Escluso dalla condivisione quando possibile"]);
+
+  /* Live application of hide on share to already created panel */
+  [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"livePanelHideOnShare"];
+  [[NSNotificationCenter defaultCenter] postNotificationName:AscoltoLivePanelSettingsDidChangeNotification object:nil];
+  assert(panel.sharingType == NSWindowSharingReadOnly);
+  assert([footerText.stringValue isEqual:@""]); /* Defect 2: footer note hidden when option is off */
+
+  [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"livePanelHideOnShare"];
+  [[NSNotificationCenter defaultCenter] postNotificationName:AscoltoLivePanelSettingsDidChangeNotification object:nil];
+  assert(panel.sharingType == NSWindowSharingNone);
+  assert([footerText.stringValue isEqual:@"Escluso dalla condivisione quando possibile"]);
+
+  /* Live application of font size to already created panel */
+  [NSUserDefaults.standardUserDefaults setInteger:2 forKey:@"livePanelTextSize"];
+  [[NSNotificationCenter defaultCenter] postNotificationName:AscoltoLivePanelSettingsDidChangeNotification object:nil];
+  assert(live.textSize == 18);
+  NSTextField *pri = (NSTextField *)view_with_identifier(content, @"livePrimary");
+  assert(pri && pri.font.pointSize == 18);
+
+  [NSUserDefaults.standardUserDefaults setInteger:0 forKey:@"livePanelTextSize"];
+  [[NSNotificationCenter defaultCenter] postNotificationName:AscoltoLivePanelSettingsDidChangeNotification object:nil];
+  assert(live.textSize == 14);
+  pri = (NSTextField *)view_with_identifier(content, @"livePrimary");
+  assert(pri && pri.font.pointSize == 14);
+
+  [NSUserDefaults.standardUserDefaults setInteger:1 forKey:@"livePanelTextSize"];
+  [[NSNotificationCenter defaultCenter] postNotificationName:AscoltoLivePanelSettingsDidChangeNotification object:nil];
+  assert(live.textSize == 16);
+  pri = (NSTextField *)view_with_identifier(content, @"livePrimary");
+  assert(pri && pri.font.pointSize == 16);
+
   [stop performClick:nil];
   assert([stop.attributedTitle.string containsString:@"Termina?"]);
   assert(!panel.isKeyWindow && NSApp.activationPolicy == NSApplicationActivationPolicyAccessory);
-  NSTextField *footerText = (NSTextField *)view_with_identifier(content, @"liveFooter");
   assert(footerText && [footerText.stringValue isEqual:@"Clic per confermare"]);
   assert(app->state == ASCOLTO_STATE_RECORDING);
   write_panel_preview(live, previews, @"stop-confirmation.png");
@@ -1849,6 +1891,62 @@ static void verify_live_panel(AscoltoMenuController *controller,
   assert(!panel.visible);
   /* Closing never ends the recording. */
   assert(app->state == ASCOLTO_STATE_RECORDING);
+
+  /* Defect 3: Close / stay-open on stop */
+  /* Case A: livePanelStayOpen is OFF (default): panel closes on stop, but not on pause or mere refresh */
+  [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"livePanelStayOpen"];
+  [live show];
+  assert(panel.visible);
+  app->state = ASCOLTO_STATE_RECORDING;
+  ascolto_live_app_publish_snapshot(app);
+  [live refresh];
+  assert(panel.visible);
+  /* Pausing does not close the panel */
+  app->state = ASCOLTO_STATE_PAUSED;
+  ascolto_live_app_publish_snapshot(app);
+  [live refresh];
+  assert(panel.visible);
+  /* Resume */
+  app->state = ASCOLTO_STATE_RECORDING;
+  ascolto_live_app_publish_snapshot(app);
+  [live refresh];
+  assert(panel.visible);
+  /* Stopping closes the panel */
+  app->state = ASCOLTO_STATE_IDLE;
+  ascolto_live_app_publish_snapshot(app);
+  [live refresh];
+  assert(!panel.visible);
+  /* Mere refresh while idle does not close an opened panel */
+  [live show];
+  assert(panel.visible);
+  [live refresh];
+  assert(panel.visible);
+  [live hide];
+
+  /* Case B: livePanelStayOpen is ON: panel stays open after stop */
+  [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"livePanelStayOpen"];
+  [live show];
+  assert(panel.visible);
+  app->state = ASCOLTO_STATE_RECORDING;
+  ascolto_live_app_publish_snapshot(app);
+  [live refresh];
+  assert(panel.visible);
+  /* Stopping keeps panel open */
+  app->state = ASCOLTO_STATE_IDLE;
+  ascolto_live_app_publish_snapshot(app);
+  [live refresh];
+  assert(panel.visible);
+  [live hide];
+  [NSUserDefaults.standardUserDefaults removeObjectForKey:@"livePanelStayOpen"];
+
+  /* Restore user defaults */
+  if (prevTextSize) [NSUserDefaults.standardUserDefaults setObject:prevTextSize forKey:@"livePanelTextSize"];
+  else [NSUserDefaults.standardUserDefaults removeObjectForKey:@"livePanelTextSize"];
+  if (prevHideOnShare) [NSUserDefaults.standardUserDefaults setObject:prevHideOnShare forKey:@"livePanelHideOnShare"];
+  else [NSUserDefaults.standardUserDefaults removeObjectForKey:@"livePanelHideOnShare"];
+  if (prevStayOpen) [NSUserDefaults.standardUserDefaults setObject:prevStayOpen forKey:@"livePanelStayOpen"];
+  else [NSUserDefaults.standardUserDefaults removeObjectForKey:@"livePanelStayOpen"];
+
   panel.appearance = nil;
   app->state = ASCOLTO_STATE_IDLE;
   ascolto_live_app_publish_snapshot(app);

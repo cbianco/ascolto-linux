@@ -300,73 +300,71 @@ static const CGFloat MainWidth = 468, SideWidth = 256, CardPad = 20;
 
 - (void)buildLiveTranslation {
     NSView* root = [self beginPage:@"Live translation"];
-    CGFloat side = PageMargin + MainWidth + ColumnGap, top = 100;
+    CGFloat top = 98;
 
-    NSView* engine = [self card:root x:PageMargin y:top width:MainWidth];
-    CGFloat y = [self title:ASTR(@"Engine") in:engine y:CardPad];
-    y = NSMaxY([self text:@"Apple Translation" in:engine x:CardPad y:y width:MainWidth - 2 * CardPad size:18 weight:NSFontWeightMedium color:AscoltoTheme.ink].frame) + 4;
-    y = [self note:ASTR(@"On device · macOS 26 · no text to the cloud") in:engine y:y];
-    y = [self note:ASTR(@"Target language") in:engine y:y + 6] - 6;
-    y = NSMaxY([self text:ASTR(@"Italian") in:engine x:CardPad y:y width:MainWidth - 2 * CardPad size:14 weight:NSFontWeightRegular color:AscoltoTheme.ink].frame) + 8;
-    CGFloat left = [self closeCard:engine at:y] + ColumnGap;
+    NSTextField* transLabel = [self text:ASTR(@"Translation") in:root x:PageMargin y:top width:PageWidth size:12 weight:NSFontWeightMedium color:AscoltoTheme.muted];
+    top = NSMaxY(transLabel.frame) + 8;
 
-    NSView* sources = [self card:root x:PageMargin y:left width:MainWidth];
-    y = [self title:ASTR(@"Source languages") in:sources y:CardPad];
-    y = [self note:ASTR(@"Auto-detect picks the language of each turn. Language packs are managed by macOS.") in:sources y:y];
-    y = [self note:ASTR(@"Missing languages do not block the original. No downloads during the call.") in:sources y:y];
-    left = [self closeCard:sources at:y] + ColumnGap;
-    NSTextField* privacy = [self text:ASTR(@"Only sentence text is translated. Audio never leaves the Mac.") in:root x:PageMargin y:left width:MainWidth size:11.5 weight:NSFontWeightRegular color:[AscoltoTheme toneInk:AscoltoToneSuccess]];
+    NSView* card1 = [self card:root x:PageMargin y:top width:PageWidth];
+    CGFloat y = 0;
 
-    NSView* toggle = [self card:root x:side y:top width:SideWidth];
-    y = CardPad;
-    [self switchRow:ASTR(@"Live translation") in:toggle y:&y target:_actionTarget action:@selector(onToggleLiveTranslation:) on:[_options()[@"liveEnabled"] boolValue]];
-    CGFloat right = [self closeCard:toggle at:y] + ColumnGap;
+    NSSwitch* liveSwitch = [[NSSwitch alloc] initWithFrame:NSZeroRect];
+    liveSwitch.state = [_options()[@"liveEnabled"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+    liveSwitch.target = _actionTarget;
+    liveSwitch.action = @selector(onToggleLiveTranslation:);
+    liveSwitch.identifier = @"liveTranslationToggle";
+    liveSwitch.accessibilityLabel = ASTR(@"Translate in Italian during the call");
+    [liveSwitch sizeToFit];
 
-    NSView* panel = [self card:root x:side y:right width:SideWidth];
-    y = [self title:ASTR(@"Live panel") in:panel y:CardPad];
-    y = [self note:ASTR(@"Text size") in:panel y:y] - 4;
+    y = [self transcriptionRow:ASTR(@"Translate in Italian during the call") note:ASTR(@"On Mac: no text goes to the cloud") detail:NULL control:liveSwitch in:card1 y:y];
+    top = [self closeCard:card1 at:y] + 20;
+
+    NSTextField* panelLabel = [self text:ASTR(@"Live panel") in:root x:PageMargin y:top width:PageWidth size:12 weight:NSFontWeightMedium color:AscoltoTheme.muted];
+    top = NSMaxY(panelLabel.frame) + 8;
+
+    NSView* card2 = [self card:root x:PageMargin y:top width:PageWidth];
+    y = 0;
+
     NSSegmentedControl* size = [NSSegmentedControl segmentedControlWithLabels:@[ASTR(@"Small"), ASTR(@"Medium"), ASTR(@"Large")] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(selectPanelTextSize:)];
-    size.frame = NSMakeRect(CardPad, y, SideWidth - 2 * CardPad, 28);
+    size.frame = NSMakeRect(0, 0, 204, 28);
     size.segmentDistribution = NSSegmentDistributionFillEqually;
-    size.selectedSegment = MAX(0, MIN(2, (NSInteger)[NSUserDefaults.standardUserDefaults integerForKey:@"livePanelTextSize"]));
-    [panel addSubview:size];
-    y += 42;
-    [self switchRow:ASTR(@"Hide while sharing") in:panel y:&y target:self action:@selector(togglePanelDefaults:) on:[NSUserDefaults.standardUserDefaults boolForKey:@"livePanelHideOnShare"]].identifier = @"livePanelHideOnShare";
-    [self switchRow:ASTR(@"Stay open after stop") in:panel y:&y target:self action:@selector(togglePanelDefaults:) on:[NSUserDefaults.standardUserDefaults boolForKey:@"livePanelStayOpen"]].identifier = @"livePanelStayOpen";
-    [self text:ASTR(@"Shortcut") in:panel x:CardPad y:y width:150 size:13 weight:NSFontWeightRegular color:AscoltoTheme.ink];
-    [self text:@"⌥⌘L" in:panel x:SideWidth - CardPad - 44 y:y width:44 size:13 weight:NSFontWeightRegular color:AscoltoTheme.muted];
-    y = [self note:ASTR(@"The panel does not steal focus from the call.") in:panel y:y + 28];
-    right = [self closeCard:panel at:y];
-    [self endPage:root bottom:MAX(NSMaxY(privacy.frame), right)];
-}
+    size.selectedSegment = AscoltoLivePanelTextSizeIndex();
+    size.identifier = @"livePanelTextSize";
+    size.accessibilityLabel = ASTR(@"Text size");
+    y = [self transcriptionRow:ASTR(@"Text size") note:nil detail:NULL control:size in:card2 y:y];
+    [self rowRuleIn:card2 y:y];
 
-- (void)buildRecording {
-    NSDictionary* values = _options();
-    NSView* root = [self beginPage:@"Recording"];
-    CGFloat side = PageMargin + MainWidth + ColumnGap, top = 100;
+    NSSwitch* hideSwitch = [[NSSwitch alloc] initWithFrame:NSZeroRect];
+    hideSwitch.state = AscoltoLivePanelHideOnShare() ? NSControlStateValueOn : NSControlStateValueOff;
+    hideSwitch.target = self;
+    hideSwitch.action = @selector(togglePanelDefaults:);
+    hideSwitch.identifier = @"livePanelHideOnShare";
+    hideSwitch.accessibilityLabel = ASTR(@"Hide during screen sharing");
+    [hideSwitch sizeToFit];
+    y = [self transcriptionRow:ASTR(@"Hide during screen sharing") note:nil detail:NULL control:hideSwitch in:card2 y:y];
+    [self rowRuleIn:card2 y:y];
 
-    NSView* audio = [self card:root x:PageMargin y:top width:MainWidth];
-    CGFloat y = [self title:ASTR(@"Call audio") in:audio y:CardPad];
-    y = [self note:ASTR(@"Keeps a stereo copy of each call. The transcript stays even without audio.") in:audio y:y];
-    _saveAudio = [self switchRow:ASTR(@"Keep call audio after transcription") in:audio y:&y target:_actionTarget action:@selector(onToggleSaveAudio:) on:[values[@"saveAudio"] boolValue]];
-    y = [self note:ASTR(@"M4A · left is the microphone, right is the call · about 21 MB/hour.") in:audio y:y];
-    y = [self note:ASTR(@"Temporary local audio uses about 461 MB/hour until transcription finishes. Failed or cancelled jobs retain audio for retry.") in:audio y:y];
-    CGFloat left = [self closeCard:audio at:y] + ColumnGap;
+    NSSwitch* stayOpenSwitch = [[NSSwitch alloc] initWithFrame:NSZeroRect];
+    stayOpenSwitch.state = AscoltoLivePanelStayOpen() ? NSControlStateValueOn : NSControlStateValueOff;
+    stayOpenSwitch.target = self;
+    stayOpenSwitch.action = @selector(togglePanelDefaults:);
+    stayOpenSwitch.identifier = @"livePanelStayOpen";
+    stayOpenSwitch.accessibilityLabel = ASTR(@"Stay open after stop");
+    [stayOpenSwitch sizeToFit];
+    y = [self transcriptionRow:ASTR(@"Stay open after stop") note:nil detail:NULL control:stayOpenSwitch in:card2 y:y];
+    [self rowRuleIn:card2 y:y];
 
-    NSView* devices = [self card:root x:PageMargin y:left width:MainWidth];
-    y = [self title:ASTR(@"Audio sources") in:devices y:CardPad];
-    [self devicePopup:ASTR(@"Microphone") key:@"micMenu" in:devices y:&y];
-    [self devicePopup:ASTR(@"Call audio") key:@"sysMenu" in:devices y:&y];
-    y = [self note:ASTR(@"Changes apply to the next session.") in:devices y:y];
-    left = [self closeCard:devices at:y] + ColumnGap;
+    NSTextField* shortcutLabel = [NSTextField labelWithString:@"⌥⌘L"];
+    shortcutLabel.font = [NSFont systemFontOfSize:14 weight:NSFontWeightRegular];
+    shortcutLabel.textColor = AscoltoTheme.ink;
+    shortcutLabel.alignment = NSTextAlignmentRight;
+    [shortcutLabel sizeToFit];
+    shortcutLabel.frame = NSMakeRect(0, 0, shortcutLabel.frame.size.width + 4, shortcutLabel.frame.size.height);
+    shortcutLabel.identifier = @"livePanelShortcutLabel";
+    y = [self transcriptionRow:ASTR(@"Shortcut") note:nil detail:NULL control:shortcutLabel in:card2 y:y];
 
-    NSView* diagnostics = [self card:root x:side y:top width:SideWidth];
-    y = [self title:ASTR(@"Diagnostics") in:diagnostics y:CardPad];
-    y = [self note:ASTR(@"Transcription, recap and translation status. No audio or text in the log.") in:diagnostics y:y];
-    [self pageButton:ASTR(@"Open Activity") style:AscoltoButtonStylePlain target:_actionTarget action:@selector(onActivity:) in:diagnostics frame:NSMakeRect(CardPad, y, 150, 30)];
-    CGFloat right = [self closeCard:diagnostics at:y + 38];
-
-    [self endPage:root bottom:MAX(left, right)];
+    top = [self closeCard:card2 at:y];
+    [self endPage:root bottom:MAX(top + 20, 620)];
 }
 
 /* Advanced: keywords plus two rare subpages. All rows configure; recovery
@@ -702,37 +700,15 @@ static const CGFloat MainWidth = 468, SideWidth = 256, CardPad = 20;
 }
 
 - (void)buildProviders {
-    NSView* root = [self beginPage:@"AI providers"];
-    CGFloat width = PageWidth - 2 * CardPad;
+    NSView* root = [self beginPage:@"AI summaries"];
     NSDictionary* profile = _settings[@"profiles"][_provider] ?: @{};
-    BOOL openai = [_provider isEqual:@"openai"], opencode = [_provider hasPrefix:@"opencode"];
+    BOOL openai = [_provider isEqual:@"openai"];
     BOOL connected = [profile[@"connected"] boolValue];
 
-    NSView* chooser = [self card:root x:PageMargin y:100 width:PageWidth];
-    CGFloat y = [self note:ASTR(@"Only transcript text is sent. Audio stays on the Mac.") in:chooser y:CardPad];
-    NSArray* names = @[@"OpenCode\nZen / Go · API key", @"OpenRouter\nAPI key", @"OpenAI\nYour ChatGPT plan"];
-    NSArray* ids = @[@"opencode", @"openrouter", @"openai"];
-    CGFloat column = (width - 16) / 3;
-    for (NSUInteger index = 0; index < 3; index++) {
-        NSString* key = ids[index];
-        BOOL selected = [_settings[@"selected_provider"] hasPrefix:key];
-        BOOL linked = [key isEqual:@"opencode"] ? ([_settings[@"profiles"][@"opencode-zen"][@"connected"] boolValue] || [_settings[@"profiles"][@"opencode-go"][@"connected"] boolValue]) : [_settings[@"profiles"][key][@"connected"] boolValue];
-        NSString* title = [ASTR(names[index]) stringByAppendingFormat:@"\n%@", selected ? ASTR(@"✓ Selected for recaps") : linked ? ASTR(@"Connected") : ASTR(@"Not connected")];
-        AscoltoButtonStyle style = [_provider hasPrefix:key] ? AscoltoButtonStylePrimary : AscoltoButtonStylePlain;
-        [self pageButton:title style:style target:self action:@selector(selectProvider:) in:chooser frame:NSMakeRect(CardPad + index * (column + 8), y, column, 70)].identifier = key;
-    }
-    CGFloat top = [self closeCard:chooser at:y + 78] + ColumnGap;
-
-    NSView* account = [self card:root x:PageMargin y:top width:PageWidth];
-    y = [self title:ASTR(openai ? @"Connect OpenAI" : opencode ? @"Connect OpenCode" : @"Connect OpenRouter") in:account y:CardPad] + 4;
-    AscoltoButton* disconnect = [self pageButton:ASTR(@"Disconnect…") style:AscoltoButtonStylePlain target:self action:@selector(disconnectProvider:) in:account frame:NSMakeRect(PageWidth - CardPad - 140, CardPad - 6, 140, 28)];
-    disconnect.enabled = connected && !_busy;
-    if (opencode) {
-        NSSegmentedControl* plan = [NSSegmentedControl segmentedControlWithLabels:@[ASTR(@"Zen · pay as you go"), ASTR(@"Go · subscription")] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(selectPlan:)];
-        plan.frame = NSMakeRect(CardPad, y, 420, 28); plan.selectedSegment = [_provider isEqual:@"opencode-go"] ? 1 : 0; plan.enabled = !_busy; [account addSubview:plan];
-        y += 40;
-    }
     if (openai) {
+        CGFloat width = PageWidth - 2 * CardPad;
+        NSView* account = [self card:root x:PageMargin y:100 width:PageWidth];
+        CGFloat y = [self title:ASTR(@"Connect OpenAI") in:account y:CardPad] + 4;
         _account = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(CardPad, y, width, 28) pullsDown:NO];
         [_account addItemWithTitle:ASTR(@"Add another ChatGPT account")];
         _account.lastItem.representedObject = @"";
@@ -757,56 +733,167 @@ static const CGFloat MainWidth = 468, SideWidth = 256, CardPad = 20;
         [self pageButton:ASTR(@"Manage usage ↗") style:AscoltoButtonStylePlain target:self action:@selector(manageUsage:) in:account frame:NSMakeRect(PageWidth - CardPad - 200, y, 200, 32)];
         y += 44;
         y = [self note:connected ? [ASTR(@"Using ChatGPT plan · ") stringByAppendingString:profile[@"account_label"] ?: @""] : ASTR(@"Use an eligible personal ChatGPT plan (Plus / Pro). Your browser opens for secure sign-in.") in:account y:y];
-    } else {
-        _secureKey = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(CardPad, y + 2, width - 280, 26)];
-        _plainKey = [[NSTextField alloc] initWithFrame:_secureKey.frame];
-        _secureKey.placeholderString = ASTR(connected ? @"Enter a replacement API key" : @"Paste your API key");
-        _plainKey.placeholderString = _secureKey.placeholderString; _plainKey.hidden = YES;
-        [account addSubview:_secureKey]; [account addSubview:_plainKey];
-        NSButton* reveal = [NSButton checkboxWithTitle:ASTR(@"Show") target:self action:@selector(revealKey:)];
-        reveal.frame = NSMakeRect(CardPad + width - 270, y + 3, 80, 24); [account addSubview:reveal];
-        _connect = [self pageButton:ASTR(connected ? @"Verify replacement" : @"Verify & connect") style:AscoltoButtonStylePlain target:self action:@selector(connectKey:) in:account frame:NSMakeRect(PageWidth - CardPad - 180, y, 180, 30)];
-        y += 40;
-        [self pageButton:ASTR(@"Get an API key ↗") style:AscoltoButtonStylePlain target:self action:@selector(getAPIKey:) in:account frame:NSMakeRect(CardPad, y, 190, 30)];
-        y += 40;
-        y = [self note:ASTR(connected ? @"Connected · Key stored in Keychain. An invalid replacement keeps the existing connection." : @"Your key is masked and stored in the system credential manager.") in:account y:y];
-        if ([_provider isEqual:@"opencode-go"]) y = [self note:ASTR(@"Go is intended for coding agents. Confirm provider support before using it for call recaps.") in:account y:y];
+        _connect.enabled = !_busy;
+        CGFloat top = [self closeCard:account at:y] + ColumnGap;
+        [self endPage:root bottom:MAX(top + 20, 620)];
+        return;
     }
-    _connect.enabled = !_busy;
-    top = [self closeCard:account at:y] + ColumnGap;
 
-    NSView* recaps = [self card:root x:PageMargin y:top width:PageWidth];
-    y = [self title:ASTR(@"Recap preferences") in:recaps y:CardPad] + 4;
-    _model = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(CardPad, y, width - 270, 28) pullsDown:NO];
-    [_model addItemWithTitle:ASTR(connected ? @"Choose a model" : @"Connect a provider to load models")];
-    _model.lastItem.representedObject = @"";
-    for (NSDictionary* model in profile[@"models"]) {
-        [_model addItemWithTitle:model[@"name"]]; _model.lastItem.representedObject = model[@"id"];
-        if ([model[@"id"] isEqual:profile[@"model"]]) [_model selectItem:_model.lastItem];
+    CGFloat top = 98;
+    NSTextField* provLabel = [self text:ASTR(@"Provider") in:root x:PageMargin y:top width:PageWidth size:12 weight:NSFontWeightMedium color:AscoltoTheme.muted];
+    top = NSMaxY(provLabel.frame) + 8;
+
+    NSView* card1 = [self card:root x:PageMargin y:top width:PageWidth];
+    CGFloat y = 0;
+
+    NSPopUpButton* servicePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 204, 28) pullsDown:NO];
+    [servicePopup addItemWithTitle:@"OpenRouter"];
+    servicePopup.lastItem.representedObject = @"openrouter";
+    [servicePopup addItemWithTitle:@"OpenCode"];
+    servicePopup.lastItem.representedObject = @"opencode-zen";
+    [servicePopup addItemWithTitle:@"OpenAI"];
+    servicePopup.lastItem.representedObject = @"openai";
+    if ([_provider hasPrefix:@"opencode"]) [servicePopup selectItemWithTitle:@"OpenCode"];
+    else if ([_provider isEqual:@"openai"]) [servicePopup selectItemWithTitle:@"OpenAI"];
+    else [servicePopup selectItemWithTitle:@"OpenRouter"];
+    servicePopup.target = self;
+    servicePopup.action = @selector(selectServicePopup:);
+    servicePopup.identifier = @"servicePopup";
+    servicePopup.accessibilityLabel = ASTR(@"Service");
+    servicePopup.enabled = !_busy;
+    y = [self transcriptionRow:ASTR(@"Service") note:nil detail:NULL control:servicePopup in:card1 y:y];
+    [self rowRuleIn:card1 y:y];
+
+    if (connected) {
+        NSView* statusContainer = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 220, 32)];
+        NSImageView* check = [[NSImageView alloc] initWithFrame:NSMakeRect(0, 8, 16, 16)];
+        check.image = [AscoltoTheme symbolNamed:@"checkmark.circle.fill" pointSize:15 weight:NSFontWeightSemibold];
+        check.contentTintColor = [AscoltoTheme toneInk:AscoltoToneSuccess];
+        [statusContainer addSubview:check];
+
+        NSTextField* connLabel = [self text:ASTR(@"Connected") in:statusContainer x:22 y:8 width:85 size:14 weight:NSFontWeightMedium color:[AscoltoTheme toneInk:AscoltoToneSuccess]];
+        (void)connLabel;
+
+        AscoltoButton* discBtn = [AscoltoButton title:ASTR(@"Disconnect") style:AscoltoButtonStylePlain target:self action:@selector(confirmDisconnect:)];
+        discBtn.frame = NSMakeRect(114, 0, 96, 32);
+        discBtn.identifier = @"disconnectProvider";
+        discBtn.accessibilityLabel = ASTR(@"Disconnect");
+        discBtn.enabled = !_busy;
+        [statusContainer addSubview:discBtn];
+
+        y = [self transcriptionRow:ASTR(@"Connection") note:nil detail:NULL control:statusContainer in:card1 y:y];
+        top = [self closeCard:card1 at:y] + 20;
+
+        NSTextField* summaryLabel = [self text:ASTR(@"Recap") in:root x:PageMargin y:top width:PageWidth size:12 weight:NSFontWeightMedium color:AscoltoTheme.muted];
+        top = NSMaxY(summaryLabel.frame) + 8;
+
+        NSView* card2 = [self card:root x:PageMargin y:top width:PageWidth];
+        CGFloat y2 = 0;
+
+        NSPopUpButton* modelPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 204, 28) pullsDown:NO];
+        _model = modelPopup;
+        NSArray* models = profile[@"models"];
+        if (models.count > 0) {
+            for (NSDictionary* m in models) {
+                [modelPopup addItemWithTitle:m[@"name"] ?: m[@"id"]];
+                modelPopup.lastItem.representedObject = m[@"id"];
+                if ([m[@"id"] isEqual:profile[@"model"]]) [modelPopup selectItem:modelPopup.lastItem];
+            }
+        } else {
+            NSString* mName = profile[@"model"] ?: @"openrouter/auto";
+            [modelPopup addItemWithTitle:mName];
+            modelPopup.lastItem.representedObject = mName;
+        }
+        modelPopup.identifier = @"summaryModelPopup";
+        modelPopup.accessibilityLabel = ASTR(@"Model");
+        modelPopup.target = self;
+        modelPopup.action = @selector(summaryModelChanged:);
+        modelPopup.enabled = !_busy;
+        y2 = [self transcriptionRow:ASTR(@"Model") note:nil detail:NULL control:modelPopup in:card2 y:y2];
+        [self rowRuleIn:card2 y:y2];
+
+        NSPopUpButton* langPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 204, 28) pullsDown:NO];
+        _language = langPopup;
+        NSArray* langs = @[@[@"Italian", @"Italiano"], @[@"English", @"Inglese"], @[@"German", @"Tedesco"], @[@"French", @"Francese"], @[@"Spanish", @"Spagnolo"]];
+        NSString* currentLang = _settings[@"language"] ?: @"Italian";
+        for (NSArray* pair in langs) {
+            NSString* title = AscoltoUILanguage() && [AscoltoUILanguage() isEqual:@"it"] ? pair[1] : pair[0];
+            [langPopup addItemWithTitle:title];
+            langPopup.lastItem.representedObject = pair[0];
+            if ([pair[0] isEqual:currentLang]) [langPopup selectItem:langPopup.lastItem];
+        }
+        langPopup.identifier = @"summaryLanguagePopup";
+        langPopup.accessibilityLabel = ASTR(@"Summary language");
+        langPopup.target = self;
+        langPopup.action = @selector(summaryLanguageChanged:);
+        langPopup.enabled = !_busy;
+        y2 = [self transcriptionRow:ASTR(@"Summary language") note:nil detail:NULL control:langPopup in:card2 y:y2];
+        [self rowRuleIn:card2 y:y2];
+
+        NSSwitch* autoSwitch = [[NSSwitch alloc] initWithFrame:NSZeroRect];
+        _automatic = (NSButton*)autoSwitch;
+        autoSwitch.state = [_settings[@"automatic_recaps"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+        autoSwitch.target = self;
+        autoSwitch.action = @selector(toggleAutomaticSummaries:);
+        autoSwitch.identifier = @"automaticSummariesSwitch";
+        autoSwitch.accessibilityLabel = ASTR(@"Summarize automatically");
+        autoSwitch.enabled = !_busy;
+        [autoSwitch sizeToFit];
+        y2 = [self transcriptionRow:ASTR(@"Summarize automatically") note:ASTR(@"At the end of every call") detail:NULL control:autoSwitch in:card2 y:y2];
+
+        top = [self closeCard:card2 at:y2] + 16;
+
+        NSTextField* quietNote = [self text:ASTR(@"Only transcript text is sent. Audio stays on the Mac.") in:root x:PageMargin y:top width:PageWidth size:12.5 weight:NSFontWeightRegular color:AscoltoTheme.muted];
+        top = NSMaxY(quietNote.frame) + 16;
+        [self endPage:root bottom:MAX(top, 620)];
+    } else {
+        NSView* statusContainer = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 160, 32)];
+        NSImageView* minus = [[NSImageView alloc] initWithFrame:NSMakeRect(0, 8, 16, 16)];
+        minus.image = [AscoltoTheme symbolNamed:@"minus.circle.fill" pointSize:15 weight:NSFontWeightSemibold];
+        minus.contentTintColor = [AscoltoTheme toneInk:AscoltoToneOptional];
+        [statusContainer addSubview:minus];
+
+        NSTextField* connLabel = [self text:ASTR(@"Not connected") in:statusContainer x:22 y:8 width:130 size:14 weight:NSFontWeightMedium color:[AscoltoTheme toneInk:AscoltoToneOptional]];
+        (void)connLabel;
+
+        y = [self transcriptionRow:ASTR(@"Connection") note:nil detail:NULL control:statusContainer in:card1 y:y];
+        [self rowRuleIn:card1 y:y];
+
+        _secureKey = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 330, 32)];
+        _plainKey = [[NSTextField alloc] initWithFrame:_secureKey.frame];
+        _secureKey.placeholderString = ASTR(@"Paste your API key");
+        _plainKey.placeholderString = _secureKey.placeholderString;
+        _plainKey.hidden = YES;
+        _secureKey.identifier = @"providerApiKeyField";
+        _secureKey.accessibilityLabel = ASTR(@"API key");
+        _secureKey.enabled = !_busy;
+        y = [self transcriptionRow:ASTR(@"API key") note:ASTR(@"Saved in Keychain") detail:NULL control:_secureKey in:card1 y:y];
+
+        CGFloat btnY = y + 16;
+        AscoltoButton* getKey = [AscoltoButton title:ASTR(@"Get an API key ↗") style:AscoltoButtonStyleText target:self action:@selector(getAPIKey:)];
+        getKey.frame = NSMakeRect(CardPad, btnY + 2, 180, 32);
+        getKey.identifier = @"getApiKeyButton";
+        getKey.accessibilityLabel = ASTR(@"Get an API key ↗");
+        getKey.alignment = NSTextAlignmentLeft;
+        [card1 addSubview:getKey];
+
+        AscoltoButton* verifyBtn = [AscoltoButton title:ASTR(@"Verify and connect") style:AscoltoButtonStylePrimary target:self action:@selector(connectKey:)];
+        _connect = verifyBtn;
+        verifyBtn.frame = NSMakeRect(card1.frame.size.width - CardPad - 156, btnY, 156, 36);
+        verifyBtn.identifier = @"verifyAndConnectButton";
+        verifyBtn.accessibilityLabel = ASTR(@"Verify and connect");
+        verifyBtn.enabled = !_busy;
+        [card1 addSubview:verifyBtn];
+
+        top = [self closeCard:card1 at:btnY + 36 + 20] + 16;
+
+        NSString* quietText = [NSString stringWithFormat:@"%@\n%@",
+            ASTR(@"Summaries are optional: without a provider, calls are still transcribed."),
+            ASTR(@"Only transcript text is sent. Audio stays on the Mac.")];
+        NSTextField* quietNote = [self text:quietText in:root x:PageMargin y:top width:PageWidth size:12.5 weight:NSFontWeightRegular color:AscoltoTheme.muted];
+        top = NSMaxY(quietNote.frame) + 16;
+        [self endPage:root bottom:MAX(top, 620)];
     }
-    _model.enabled = connected && !_busy; _model.target = self; _model.action = @selector(modelChanged:); [recaps addSubview:_model];
-    [self pageButton:ASTR(@"Refresh") style:AscoltoButtonStylePlain target:self action:@selector(refreshModels:) in:recaps frame:NSMakeRect(CardPad + width - 260, y - 1, 90, 30)].enabled = connected && !_busy;
-    /* Item titles are the stored recap language values and stay in English. */
-    _language = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(CardPad + width - 160, y, 160, 28) pullsDown:NO];
-    [_language addItemsWithTitles:@[@"Italian", @"English", @"German", @"French", @"Spanish", @"Dutch", @"Polish"]];
-    [_language selectItemWithTitle:_settings[@"language"] ?: @"Italian"];
-    _language.target = self; _language.action = @selector(updatePreferences:); _language.enabled = !_busy; [recaps addSubview:_language];
-    y += 40;
-    _useProvider = [self pageButton:ASTR(@"Use for recaps") style:AscoltoButtonStylePrimary target:self action:@selector(useForRecaps:) in:recaps frame:NSMakeRect(CardPad, y, 200, 30)];
-    _useProvider.enabled = connected && !_busy && [_model.selectedItem.representedObject length];
-    y += 40;
-    NSString* selected = _settings[@"selected_provider"] ?: @"";
-    y = [self note:[selected isEqual:_provider] ? ASTR(@"Selected for recaps") : selected.length ? [ASTR(@"Current recap provider: ") stringByAppendingString:selected] : ASTR(@"No provider selected. Recaps are off by default.") in:recaps y:y];
-    _automatic = [self switchRow:ASTR(@"Generate a recap after each session") in:recaps y:&y target:self action:@selector(updatePreferences:) on:[_settings[@"automatic_recaps"] boolValue]];
-    _automatic.enabled = selected.length && !_busy;
-    NSString* help = ASTR([_settings[@"runtime_ready"] boolValue] ? @"Only transcript text is sent. On-device transcription and audio archives are unchanged." : @"AI dependencies are missing. Run make recap-deps and rebuild the app bundle.");
-    _notice = [self text:_message ?: _settings[@"secure_store_message"] ?: help in:recaps x:CardPad y:y width:width size:11.5 weight:NSFontWeightRegular color:[AscoltoTheme toneInk:AscoltoToneOptional]];
-    y = NSMaxY(_notice.frame) + 8;
-    if (_busy) {
-        [self pageButton:ASTR(@"Cancel") style:AscoltoButtonStylePlain target:self action:@selector(cancelRequest:) in:recaps frame:NSMakeRect(CardPad, y, 100, 30)];
-        y += 38;
-    }
-    [self endPage:root bottom:[self closeCard:recaps at:y]];
 }
 
 @end

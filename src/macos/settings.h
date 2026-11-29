@@ -14,4 +14,7 @@
 - (void)performAITask:(NSString*)action;
 - (void)openModelSheet:(id)sender;
 - (void)closeModelSheet:(id)sender;
+- (void)confirmDisconnect:(id)sender;
+- (void)cancelDisconnectSheet:(id)sender;
+- (void)confirmDisconnectSheet:(id)sender;
 @end

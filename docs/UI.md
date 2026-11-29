@@ -188,6 +188,30 @@ Settings commit failures retain the previous config. GTK persists settings outsi
 the core mutex; menu callbacks and copied snapshots remain responsive with a
 busy SQLite writer. AppKit continues to read only its separate copied snapshot.
 
+## Settings: Live translation and AI summaries (macOS v2)
+
+The **Live translation** settings page provides:
+- A Translation section with a toggle to translate into Italian during calls and
+  an explicit note that processing stays on the Mac with no cloud egress.
+- A Live panel section with preferences that persist across sessions: segmented
+  text size selection (Small / Medium / Large), a toggle to hide the panel while
+  screen sharing, a toggle to keep the panel open when the call ends, and a hint
+  for the global shortcut (⌥⌘L).
+
+The **AI summaries** settings page provides:
+- Service selection and two distinct connection states:
+  - **Connected**: displays the service, an active connected indicator badge, a
+    destructive Disconnect button, and a Summary configuration card (model popup,
+    summary language popup, and an automatic summaries toggle).
+  - **Disconnected**: displays the service, a not-connected indicator badge, a
+    secure API key entry field saved in Keychain, an outbound documentation link
+    to obtain an API key, and a Verify and connect action button.
+- A confirmation modal sheet when disconnecting: explicitly warns the user that the
+  stored key will be removed and automatic summaries disabled, while all existing
+  transcripts and summaries remain preserved on disk. Confirming disconnect clears the
+  credential and updates the view to the disconnected state; cancelling dismisses the
+  sheet without changes.
+
 Archive menu shortcuts use the newest readable ready local transcript from SQLite
 on startup, including imported history and archives outside the current output
 directory. Restoring these paths does not restore live recording counters. The

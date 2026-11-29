@@ -125,13 +125,21 @@ static NSColor* tone(NSInteger light, NSInteger dark) {
     return button;
 }
 - (void)applyStyle {
-    NSColor* ink = self.style == AscoltoButtonStylePrimary ? NSColor.whiteColor : AscoltoTheme.ink;
+    BOOL isDark = [self.effectiveAppearance.name containsString:@"Dark"];
+    NSColor* destructiveFill = isDark ? [NSColor colorWithRed:0.35 green:0.12 blue:0.12 alpha:1.0] : [NSColor colorWithRed:0.98 green:0.89 blue:0.89 alpha:1.0];
+    NSColor* destructiveInk = isDark ? [NSColor colorWithRed:1.0 green:0.55 blue:0.55 alpha:1.0] : [NSColor colorWithRed:0.75 green:0.15 blue:0.15 alpha:1.0];
+    NSColor* ink = self.style == AscoltoButtonStylePrimary ? NSColor.whiteColor
+                 : self.style == AscoltoButtonStyleDestructive ? destructiveInk
+                 : self.style == AscoltoButtonStyleText ? AscoltoTheme.primary
+                 : AscoltoTheme.ink;
     NSFont* font = [NSFont systemFontOfSize:13 weight:self.style == AscoltoButtonStylePrimary ? NSFontWeightSemibold : NSFontWeightMedium];
     NSMutableParagraphStyle* centred = [[NSMutableParagraphStyle alloc] init];
     centred.alignment = NSTextAlignmentCenter;
     self.attributedTitle = [[NSAttributedString alloc] initWithString:self.title attributes:@{NSForegroundColorAttributeName: ink, NSFontAttributeName: font, NSParagraphStyleAttributeName: centred}];
     NSColor* fill = self.style == AscoltoButtonStylePrimary ? AscoltoTheme.primaryButton
-                   : self.style == AscoltoButtonStylePlain ? AscoltoTheme.controlFill : NSColor.clearColor;
+                   : self.style == AscoltoButtonStylePlain ? AscoltoTheme.controlFill
+                   : self.style == AscoltoButtonStyleDestructive ? destructiveFill
+                   : NSColor.clearColor;
     [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
         self.layer.backgroundColor = fill.CGColor;
         self.layer.borderWidth = self.style == AscoltoButtonStylePlain ? 1 : 0;
