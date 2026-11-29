@@ -1575,6 +1575,58 @@ static void verify_delete_restores_on_failure(const char *directory) {
   puts("Failed delete restores the files it already moved... PASS");
 }
 
+/* A caption at the end of a large live file must still reach its turn: the old
+ * reader cut the file at 4 MiB and silently dropped everything after it. */
+static void verify_long_live_file(const char *directory) {
+  NSFileManager *files = NSFileManager.defaultManager;
+  NSString *folder = [@(directory) stringByAppendingPathComponent:@"long-live-call"];
+  NSString *audio = [folder stringByAppendingPathComponent:@"Audio/recording.m4a"];
+  NSString *transcript = [folder stringByAppendingPathComponent:@"transcript.md"];
+  NSString *live = [folder stringByAppendingPathComponent:@"Live-translation/live-translation.jsonl"];
+  assert([files createDirectoryAtPath:[folder stringByAppendingPathComponent:@"Audio"]
+          withIntermediateDirectories:YES attributes:nil error:NULL]);
+  assert([files createDirectoryAtPath:[folder stringByAppendingPathComponent:@"Live-translation"]
+          withIntermediateDirectories:YES attributes:nil error:NULL]);
+  write_m4a_fixture(audio.fileSystemRepresentation);
+  write_text(transcript.fileSystemRepresentation, "# Trascrizione\n\n[05:00] Altri: The final decision.\n");
+  NSMutableString *body = [NSMutableString string];
+  [body appendString:translation_start_line(0.0)];
+  for (int index = 0; index < 60000; index++)
+    [body appendFormat:@"{\"event\":\"live_translation\",\"provisional\":true,\"channel\":\"SYS\","
+        "\"speaker\":\"Altri\",\"start_s\":%.3f,\"end_s\":%.3f,\"text\":\"filler\","
+        "\"language\":\"en\",\"translation\":{\"target_language\":\"it\","
+        "\"text\":\"riempitivo\",\"status\":\"ok\"}}\n", index * 0.001, index * 0.001 + 0.001];
+  [body appendString:translation_segment_line(300.0, 305.0, @"The final decision.", @"La decisione finale.")];
+  assert([body writeToFile:live atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+  assert([files attributesOfItemAtPath:live error:NULL].fileSize > 4 * 1024 * 1024);
+
+  sqlite3 *db = open_database(directory);
+  int64_t session = insert_session(db, "Chiamata lunga", local_day_ms(-6, 9, 0),
+                                   local_day_ms(-6, 9, 6), "{}");
+  int64_t others = insert_speaker(db, session, "SPEAKER_1");
+  insert_utterance(db, session, others, 300000, 305000, "The final decision.");
+  insert_artifact(db, session, "transcript_md", transcript.fileSystemRepresentation, "ready");
+  insert_artifact(db, session, "audio_m4a", audio.fileSystemRepresentation, "ready");
+  sqlite3_close(db);
+
+  __block AscoltoCallDetail *detail = nil;
+  __block BOOL done = NO;
+  NSString *config = [@(directory) stringByAppendingPathComponent:@"config.json"];
+  AscoltoLoadCallDetail(config, session, ^(AscoltoCallDetail *loaded) {
+    detail = loaded;
+    done = YES;
+  });
+  NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:30];
+  while (!done && limit.timeIntervalSinceNow > 0) pump_run_loop(0.05);
+  assert(done && detail);
+  assert(detail.translated && !detail.translationTruncated);
+  NSString *paired = nil;
+  for (AscoltoCallTurn *turn in detail.turns)
+    if (turn.startMS == 300000) paired = turn.translation;
+  assert([paired isEqual:@"La decisione finale."]);
+  puts("Long live file: the last caption still reaches its turn... PASS");
+}
+
 static void verify_rename_and_delete(AscoltoSettingsWindow *mainWindow,
                                      AscoltoCallsViewController *calls, NSString *previews,
                                      ascolto_live_app_t *app, const char *directory,
@@ -4473,6 +4525,7 @@ int main(int argc, const char **argv) {
         verify_delete_flat_legacy(directory);
         verify_delete_shared_root(directory);
         verify_delete_restores_on_failure(directory);
+        verify_long_live_file(directory);
         /* Ticket 06: each runtime records where it sat on the recording. */
         verify_live_translation_offset(&app, directory);
       }

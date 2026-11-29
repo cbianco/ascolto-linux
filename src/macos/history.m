@@ -96,57 +96,76 @@ static NSArray<NSString*>* speaker_suggestions(NSString* text) {
 
 /* The live translation file is appended to for the whole call, so the detail
  * reads a bounded prefix and drops a trailing partial line. */
-static NSString* read_bounded_text(NSString* path, NSUInteger cap) {
-    NSData* data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:NULL];
-    if (!data.length) return nil;
-    if (data.length > cap) {
-        NSData* prefix = [data subdataWithRange:NSMakeRange(0, cap)];
-        const char* bytes = prefix.bytes;
-        NSUInteger length = cap;
-        while (length > 0 && bytes[length - 1] != '\n') length--;
-        if (!length) return nil;
-        data = [prefix subdataWithRange:NSMakeRange(0, length)];
+/* Streams a JSONL file line by line. A prefix cut hides the end of a long call's
+ * artifact, which is exactly where the later turns and their captions are. */
+static void for_each_json_line(NSString* path, BOOL (^block)(NSDictionary* entry)) {
+    NSFileHandle* handle = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!handle) return;
+    NSMutableData* pending = [NSMutableData data];
+    BOOL stop = NO;
+    while (!stop) {
+        @autoreleasepool {
+            NSData* chunk = [handle readDataOfLength:64 * 1024];
+            if (!chunk.length) break;
+            [pending appendData:chunk];
+            const uint8_t* bytes = pending.bytes;
+            NSUInteger start = 0;
+            for (NSUInteger index = 0; index < pending.length && !stop; index++) {
+                if (bytes[index] != '\n') continue;
+                NSData* line = [pending subdataWithRange:NSMakeRange(start, index - start)];
+                start = index + 1;
+                if (!line.length) continue;
+                id object = [NSJSONSerialization JSONObjectWithData:line options:0 error:NULL];
+                if ([object isKindOfClass:NSDictionary.class]) stop = !block((NSDictionary*)object);
+            }
+            if (start) [pending replaceBytesInRange:NSMakeRange(0, start) withBytes:NULL length:0];
+            /* One unterminated line must not grow without bound. */
+            if (pending.length > 8 * 1024 * 1024) [pending setLength:0];
+        }
     }
-    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (pending.length && !stop) {
+        id object = [NSJSONSerialization JSONObjectWithData:pending options:0 error:NULL];
+        if ([object isKindOfClass:NSDictionary.class]) block((NSDictionary*)object);
+    }
+    [handle closeFile];
 }
 
 /* Segment times count from the live runtime's own start. Each start event says
  * where that runtime sat on the recording, so turning translation on mid-call
  * (or off and on again) still lands on the right turns. Events written before
  * the field existed read as the recording's beginning. */
-static NSArray<AscoltoCallTranslation*>* load_translations(NSString* path) {
+static NSArray<AscoltoCallTranslation*>* load_translations(NSString* path, BOOL* truncated) {
     NSMutableArray<AscoltoCallTranslation*>* segments = [NSMutableArray array];
-    NSString* text = read_bounded_text(path, 4 * 1024 * 1024);
-    if (!text.length) return segments;
-    double offsetMS = 0;
-    for (NSString* line in [text componentsSeparatedByString:@"\n"]) {
-        NSData* data = [line dataUsingEncoding:NSUTF8StringEncoding];
-        if (!data.length) continue;
-        id object = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-        if (![object isKindOfClass:NSDictionary.class]) continue;
-        NSDictionary* entry = object;
+    if (truncated) *truncated = NO;
+    __block double offsetMS = 0;
+    for_each_json_line(path, ^BOOL(NSDictionary* entry) {
         NSString* event = [entry[@"event"] isKindOfClass:NSString.class] ? entry[@"event"] : nil;
         if ([event isEqual:@"live_translation_start"]) {
             id start = entry[@"start_offset_s"];
             offsetMS = [start isKindOfClass:NSNumber.class] ? [start doubleValue] * 1000.0 : 0.0;
-            continue;
+            return YES;
         }
-        if (![event isEqual:@"live_translation"]) continue;
+        if (![event isEqual:@"live_translation"]) return YES;
         id translation = entry[@"translation"];
-        if (![translation isKindOfClass:NSDictionary.class]) continue;
+        if (![translation isKindOfClass:NSDictionary.class]) return YES;
         id italian = ((NSDictionary*)translation)[@"text"];
-        if (![italian isKindOfClass:NSString.class]) continue;
+        if (![italian isKindOfClass:NSString.class]) return YES;
         NSString* body = [(NSString*)italian stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         id start = entry[@"start_s"], end = entry[@"end_s"];
-        if (!body.length || ![start isKindOfClass:NSNumber.class] || ![end isKindOfClass:NSNumber.class]) continue;
+        if (!body.length || ![start isKindOfClass:NSNumber.class] || ![end isKindOfClass:NSNumber.class]) return YES;
         AscoltoCallTranslation* segment = [AscoltoCallTranslation new];
         segment.startMS = (int64_t)llround([start doubleValue] * 1000.0 + offsetMS);
         segment.endMS = (int64_t)llround([end doubleValue] * 1000.0 + offsetMS);
         segment.text = body;
         [segments addObject:segment];
-        /* A very long call cannot make the detail unbounded. */
-        if (segments.count >= 20000) break;
-    }
+        /* A generous bound: a normal long call is never cut, and a pathological
+           file reports that the detail stopped instead of hiding the rest. */
+        if (segments.count >= 200000) {
+            if (truncated) *truncated = YES;
+            return NO;
+        }
+        return YES;
+    });
     return segments;
 }
 
@@ -154,11 +173,22 @@ static NSArray<AscoltoCallTranslation*>* load_translations(NSString* path) {
  * overlaps most. A segment that overlaps none stays in the artifact only. */
 static void pair_translations(NSArray<AscoltoCallTurn*>* turns,
                               NSArray<AscoltoCallTranslation*>* segments) {
+    NSMutableArray<AscoltoCallTurn*>* ordered = [NSMutableArray array];
+    for (AscoltoCallTurn* turn in turns) if (turn.others) [ordered addObject:turn];
+    [ordered sortUsingComparator:^NSComparisonResult(AscoltoCallTurn* left, AscoltoCallTurn* right) {
+        return left.startMS == right.startMS ? NSOrderedSame
+             : left.startMS < right.startMS ? NSOrderedAscending : NSOrderedDescending;
+    }];
+    /* Both lists are in time order, so each turn is visited once: a long call
+       no longer costs a full scan per caption. */
+    NSUInteger low = 0;
     for (AscoltoCallTranslation* segment in segments) {
+        while (low < ordered.count && ordered[low].endMS <= segment.startMS) low++;
         AscoltoCallTurn* best = nil;
         int64_t bestOverlap = 0;
-        for (AscoltoCallTurn* turn in turns) {
-            if (!turn.others) continue;
+        for (NSUInteger index = low; index < ordered.count; index++) {
+            AscoltoCallTurn* turn = ordered[index];
+            if (turn.startMS >= segment.endMS) break;
             int64_t overlap = MIN(turn.endMS, segment.endMS) - MAX(turn.startMS, segment.startMS);
             if (overlap <= 0 || overlap <= bestOverlap) continue;
             best = turn;
@@ -180,20 +210,14 @@ static NSString* column(sqlite3_stmt* statement, int index) {
  * second reading of the recording instead of a new call. */
 static NSArray<AscoltoCallTurn*>* load_cloud_turns(NSString* path, NSString** model) {
     NSMutableArray<AscoltoCallTurn*>* turns = [NSMutableArray array];
-    NSString* text = read_bounded_text(path, 4 * 1024 * 1024);
-    if (!text.length) return turns;
-    for (NSString* line in [text componentsSeparatedByString:@"\n"]) {
-        NSData* data = [line dataUsingEncoding:NSUTF8StringEncoding];
-        if (!data.length) continue;
-        id object = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-        if (![object isKindOfClass:NSDictionary.class]) continue;
-        NSDictionary* entry = object;
+    __block NSString* foundModel = *model;
+    for_each_json_line(path, ^BOOL(NSDictionary* entry) {
         NSString* event = [entry[@"event"] isKindOfClass:NSString.class] ? entry[@"event"] : nil;
-        if (![event isEqual:@"cloud_transcription"]) continue;
+        if (![event isEqual:@"cloud_transcription"]) return YES;
         NSString* body = [entry[@"text"] isKindOfClass:NSString.class]
             ? [(NSString*)entry[@"text"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : nil;
         id start = entry[@"start_s"], end = entry[@"end_s"];
-        if (!body.length || ![start isKindOfClass:NSNumber.class] || ![end isKindOfClass:NSNumber.class]) continue;
+        if (!body.length || ![start isKindOfClass:NSNumber.class] || ![end isKindOfClass:NSNumber.class]) return YES;
         AscoltoCallTurn* turn = [AscoltoCallTurn new];
         turn.channel = [entry[@"channel"] isKindOfClass:NSString.class] ? entry[@"channel"] : @"";
         NSString* speaker = [entry[@"speaker"] isKindOfClass:NSString.class] ? entry[@"speaker"] : @"";
@@ -202,11 +226,12 @@ static NSArray<AscoltoCallTurn*>* load_cloud_turns(NSString* path, NSString** mo
         turn.startMS = (int64_t)llround([start doubleValue] * 1000.0);
         turn.endMS = (int64_t)llround([end doubleValue] * 1000.0);
         turn.text = body;
-        if (!(*model).length && [entry[@"model"] isKindOfClass:NSString.class]) *model = entry[@"model"];
+        if (!foundModel.length && [entry[@"model"] isKindOfClass:NSString.class]) foundModel = entry[@"model"];
         [turns addObject:turn];
-        /* A very long call cannot make the detail unbounded. */
-        if (turns.count >= 20000) break;
-    }
+        /* The detail stays bounded; a silent stop would hide the rest. */
+        return turns.count < 40000;
+    });
+    if (model) *model = foundModel;
     return turns;
 }
 
@@ -457,7 +482,9 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
         }
         NSString* translation = folder.length ? [folder stringByAppendingPathComponent:@"Live-translation/live-translation.jsonl"] : nil;
         if (translation.length && [NSFileManager.defaultManager fileExistsAtPath:translation]) {
-            pair_translations(turns, load_translations(translation));
+            BOOL translationTruncated = NO;
+            pair_translations(turns, load_translations(translation, &translationTruncated));
+            detail.translationTruncated = translationTruncated;
             for (AscoltoCallTurn* turn in turns)
                 if (turn.translation.length) { detail.translated = YES; break; }
         }

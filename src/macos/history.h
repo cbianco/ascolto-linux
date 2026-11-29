@@ -85,6 +85,8 @@ void AscoltoLoadRecentCalls(NSString* configPath, NSInteger limit, void (^comple
 /* Turns of the newest completed cloud transcription, attached to this same
  * call; empty when none ran. The canonical turns stay the reference. */
 @property (nonatomic, copy) NSArray<AscoltoCallTurn*>* cloudTurns;
+/* The detail renders a bounded number of captions and says when it stopped. */
+@property (nonatomic, assign) BOOL translationTruncated;
 @property (nonatomic, copy) NSString* cloudResultModel;
 @end
 
