@@ -10,6 +10,9 @@
 
 static NSString* display_path(NSString* path);
 
+/* Settings subpages under Advanced keep the same title band as the first-level pages. */
+static const CGFloat AscoltoAdvancedHeaderHeight = 100;
+
 /* Explicit foreground drawing keeps the branded button readable in key and
  * inactive windows, independently of AppKit's bezel/tint rendering. */
 @interface AscoltoChatGPTButton : NSButton
@@ -64,6 +67,16 @@ static NSString* display_path(NSString* path);
 @property BOOL nativeMenuTracking;
 @property NSMutableArray<NSPopUpButton*>* nativePopups;
 @property NSString* category;
+/* Advanced is one settings page with a Cloud transcription and an Activity
+   subpage; both keep Avanzate selected in the sidebar. */
+@property NSString* advancedPage;
+@property NSView* advancedHeader;
+@property NSView* advancedQueue;
+@property CGFloat advancedActivityInset;
+@property NSTextField* localQueueNote;
+@property NSButton* localQueueResume;
+@property NSButton* localQueueCancel;
+@property NSString* localQueueSignature;
 @property NSString* provider;
 @property NSDictionary* settings;
 @property NSTextField* notice;
@@ -126,7 +139,15 @@ static NSString* display_path(NSString* path);
 - (void)buildPermissions;
 - (void)buildTranscription;
 - (void)buildRecording;
-- (void)buildStorage;
+- (void)buildAdvanced;
+- (void)buildCloudTranscription;
+- (void)buildAdvancedActivity;
+- (void)advancedHeader:(NSString*)title;
+- (NSView*)beginSubpage:(NSString*)title;
+- (NSDictionary*)transcriptionPreferences;
+- (NSDictionary*)localQueueSnapshot;
+- (NSString*)localQueueSignature:(NSDictionary*)queue;
+- (void)buildLocalQueuePanel:(NSDictionary*)queue;
 @end
 
 /* Sidebar row from the redesign: quiet by default, card pill when selected. */
@@ -222,7 +243,7 @@ static NSString* display_path(NSString* path);
         /* Two destinations only: Call and Settings. Settings pages are indented
            under the Settings row while one is open. */
         NSArray* topLevel = @[@"Call", @"Settings"];
-        NSArray* pages = @[@"General", @"Permissions", @"AI providers", @"Transcription", @"Live translation", @"Recording", @"Storage"];
+        NSArray* pages = @[@"General", @"Permissions", @"AI providers", @"Transcription", @"Live translation", @"Recording", @"Advanced"];
         NSMutableArray* navigation = [NSMutableArray array];
         NSMutableArray* pageButtons = [NSMutableArray array];
         NSStackView* nav = [[NSStackView alloc] initWithFrame:NSZeroRect];
@@ -345,16 +366,27 @@ static NSString* display_path(NSString* path);
     return [_category isEqual:@"Call"];
 }
 
+- (BOOL)advancedActivity {
+    return [_category isEqual:@"Advanced"] && [_advancedPage isEqual:@"Activity & diagnostics"];
+}
+
 - (void)layoutSharedWindow {
     NSSize available = _pageScroll.contentView.bounds.size;
-    BOOL activity = [_category isEqual:@"Activity & diagnostics"];
+    BOOL activity = [self advancedActivity];
     BOOL calls = [self callsCategory];
     NSSize pageSize = calls ? NSMakeSize(MAX(680, available.width), MAX(420, available.height))
                      : NSMakeSize(MAX(activity ? 680 : 800, available.width),
                                   activity ? MAX(400,available.height) : MAX(_contentHeight, available.height));
     _canvas.frame = NSMakeRect(0,0,pageSize.width,MAX(pageSize.height,available.height));
     _page.frame = NSMakeRect(0,0,pageSize.width,pageSize.height);
-    if (activity) _activity.view.frame = _page.bounds;
+    if (_advancedHeader)
+        _advancedHeader.frame = NSMakeRect(0, pageSize.height - AscoltoAdvancedHeaderHeight, pageSize.width, AscoltoAdvancedHeaderHeight);
+    if (_advancedQueue)
+        _advancedQueue.frame = NSMakeRect(0, pageSize.height - AscoltoAdvancedHeaderHeight - _advancedActivityInset,
+            pageSize.width, _advancedActivityInset);
+    if (activity)
+        _activity.view.frame = NSMakeRect(0, 0, pageSize.width,
+            MAX(200, pageSize.height - AscoltoAdvancedHeaderHeight - _advancedActivityInset));
     if (calls) {
         _calls.view.frame = _page.bounds;
     }
@@ -376,6 +408,7 @@ static NSString* display_path(NSString* path);
 
 - (void)selectCategory:(NSButton*)sender {
     _category = [sender.identifier isEqual:@"Settings"] ? @"General" : sender.identifier;
+    _advancedPage = nil;
     _userNavigated = YES;
 
     [self buildPage];
@@ -390,6 +423,10 @@ static NSString* display_path(NSString* path);
     [self.page setNeedsDisplay:YES];
     [self updateSidebar];
     _localRows = nil;
+    _advancedHeader = nil;
+    _advancedQueue = nil; _advancedActivityInset = 0;
+    _localQueueNote = nil; _localQueueResume = nil; _localQueueCancel = nil;
+    _transcriptionModel = nil; _audioConsent = nil; _autoTranscription = nil; _keywords = nil;
     _notice = nil; _archiveLocation = nil; _monitoring = nil; _saveAudio = nil;
     _microphonePermissionButton = nil; _audioPermissionButton = nil;
     _accessibilityPermissionButton = nil; _calendarPermissionButton = nil;
@@ -400,12 +437,6 @@ static NSString* display_path(NSString* path);
         [_pageScroll.contentView scrollToPoint:NSZeroPoint];
         [_pageScroll reflectScrolledClipView:_pageScroll.contentView];
         _builtCategory = _category;
-    }
-    if ([_category isEqual:@"Activity & diagnostics"]) {
-        _activity.view.frame = _page.bounds;
-        _activity.view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        [_page addSubview:_activity.view];
-        return;
     }
     if ([_category isEqual:@"Call"]) {
         AscoltoCallsViewController* calls = [self callsController];
@@ -421,7 +452,7 @@ static NSString* display_path(NSString* path);
     else if ([_category isEqual:@"Permissions"]) [self buildPermissions];
     else if ([_category isEqual:@"Transcription"]) [self buildTranscription];
     else if ([_category isEqual:@"Recording"]) [self buildRecording];
-    else if ([_category isEqual:@"Storage"]) [self buildStorage];
+    else if ([_category isEqual:@"Advanced"]) [self buildAdvanced];
     [self refreshNativeValues];
 }
 
@@ -482,6 +513,11 @@ static NSString* display_path(NSString* path);
 - (void)selectCategoryIdentifier:(NSString*)identifier {
     if (getenv("ASCOLTO_UI_DEBUG")) fprintf(stderr, "[ui] select section %s\n", identifier.UTF8String);
     _category = [identifier isEqual:@"Home"] ? @"Call" : identifier;
+    _advancedPage = nil;
+    if ([identifier isEqual:@"Activity & diagnostics"]) {
+        _category = @"Advanced";
+        _advancedPage = @"Activity & diagnostics";
+    }
     _userNavigated = YES;
     [self buildPage];
     if (!_busy) [self request:@{@"action": @"section", @"section":_category}];
@@ -737,7 +773,7 @@ static NSString* display_path(NSString* path);
             strongSelf.worker = nil; strongSelf.busy = NO;
             if ([result[@"ok"] boolValue]) {
                 NSString* openPath=result[@"result"][@"open_path"];if([openPath isKindOfClass:NSString.class])[[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:openPath]];
-                if(!strongSelf.settings && !strongSelf.userNavigated){NSString* saved=result[@"settings"][@"settings_section"];if([@[@"Activity & diagnostics",@"General",@"Permissions",@"AI providers",@"Transcription",@"Live translation",@"Recording",@"Storage"] containsObject:saved])strongSelf.category=saved;}
+                if(!strongSelf.settings && !strongSelf.userNavigated){NSString* saved=result[@"settings"][@"settings_section"];if([@[@"Activity & diagnostics",@"Advanced",@"General",@"Permissions",@"AI providers",@"Transcription",@"Live translation",@"Recording"] containsObject:saved]){strongSelf.category=[saved isEqual:@"Activity & diagnostics"]?@"Advanced":saved;strongSelf.advancedPage=[saved isEqual:@"Activity & diagnostics"]?saved:nil;}}
                 strongSelf.settings = result[@"settings"];
                 if([result[@"result"][@"session_dir"] isKindOfClass:NSString.class])strongSelf.latestAIOutput=result[@"result"][@"session_dir"];
                 if ([request[@"action"] isEqual:@"use"] || ([request[@"action"] isEqual:@"preferences"] && [request[@"automatic_recaps"] boolValue]))
@@ -759,16 +795,36 @@ static NSString* display_path(NSString* path);
 - (void)openAIOutput:(id)sender { (void)sender; if(_latestAIOutput)[[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:_latestAIOutput]]; }
 - (void)saveKeywords:(id)sender { (void)sender; [self request:@{@"action":@"keywords",@"text":_keywords.stringValue ?: @""}]; }
 - (void)refreshTranscription:(id)sender { (void)sender; [self request:@{@"action":@"refresh_transcription_models"}]; }
-- (void)saveTranscription:(id)sender { (void)sender; [self request:@{@"action":@"transcription_preferences",@"provider":@"openrouter",@"model":_transcriptionModel.selectedItem.representedObject ?: @"",@"cloud_audio_opt_in":@(_audioConsent.state==NSControlStateValueOn),@"enabled":@(_autoTranscription.state==NSControlStateValueOn)}]; }
-- (void)planTranscription:(id)sender { (void)sender; [self request:@{@"action":@"plan_transcription"}]; }
-- (void)runTranscription:(id)sender { (void)sender; [self request:@{@"action":@"transcription"}]; }
-- (void)runProvisional:(id)sender { (void)sender; [self request:@{@"action":@"provisional_recap"}]; }
-- (void)runFinal:(id)sender { (void)sender; [self request:@{@"action":@"recap"}]; }
-- (void)refreshJobStatus:(id)sender { (void)sender; [self request:@{@"action":@"status"}]; }
+/* No Settings action works on “the latest session”: cloud preferences only
+   configure the next calls, and the Activity subpage owns recovery. */
+- (void)saveCloudPreferences {
+    if (_busy) return;
+    NSString* model = _transcriptionModel.selectedItem.representedObject ?: @"";
+    BOOL consent = _audioConsent.state == NSControlStateValueOn;
+    BOOL automatic = model.length && consent && _autoTranscription.state == NSControlStateValueOn;
+    [self request:@{@"action":@"transcription_preferences", @"provider":@"openrouter", @"model":model,
+        @"cloud_audio_opt_in":@(consent), @"enabled":@(automatic)}];
+}
+- (void)selectCloudTranscriptionModel:(NSPopUpButton*)sender { (void)sender; [self saveCloudPreferences]; }
+- (void)toggleCloudAudioConsent:(NSButton*)sender { (void)sender; [self saveCloudPreferences]; }
+- (void)toggleAutomaticCloudTranscription:(NSButton*)sender { (void)sender; [self saveCloudPreferences]; }
+- (void)openAdvancedPage:(NSButton*)sender {
+    if (_busy) return;
+    _advancedPage = [sender.identifier isEqual:@"advancedActivity"] ? @"Activity & diagnostics" : @"Cloud transcription";
+    if ([_advancedPage isEqual:@"Activity & diagnostics"]) [self configureActivity];
+    [self buildPage];
+    if ([_advancedPage isEqual:@"Activity & diagnostics"]) [_activity showActivity];
+}
+- (void)localQueueAction:(NSButton*)sender {
+    void (^perform)(NSString*, NSNumber*) = _options()[@"localQueueAction"];
+    if (!perform) return;
+    perform([sender.identifier isEqual:@"localQueueResume"] ? @"resume" : @"cancel", @(sender.tag));
+    [self buildPage];
+}
 - (void)openArchiveItem:(NSButton*)sender { [self request:@{@"action":@"archive_path",@"kind":sender.identifier}]; }
 
 - (void)performAITask:(NSString*)action {
-    _closing=NO; _category=@"Storage";
+    _closing=NO; _category=@"Advanced"; _advancedPage=@"Activity & diagnostics";
     [self presentMainWindow];
     if(_busy){_pendingTask=action;[self buildPage];}else [self request:@{@"action":action}];
 }
@@ -835,7 +891,8 @@ static NSString* display_path(NSString* path);
     if (!_settings && !_busy) [self request:@{@"action": @"status"}];
 }
 - (void)showActivity {
-    _closing=NO; _userNavigated=YES; _category=@"Activity & diagnostics";
+    _closing=NO; _userNavigated=YES; _category=@"Advanced";
+    _advancedPage=@"Activity & diagnostics";
     [self configureActivity];
     [self buildPage];
     [self presentMainWindow];
@@ -857,6 +914,11 @@ static NSString* display_path(NSString* path);
 - (void)menuDidClose:(NSMenu*)menu { (void)menu; _nativeMenuTracking = NO; }
 - (void)refreshNativeValues {
     NSDictionary* values = _options();
+    if ([self advancedActivity]) {
+        NSDictionary* queue = [self localQueueSnapshot];
+        NSString* signature = [self localQueueSignature:queue];
+        if (![signature isEqual:_localQueueSignature]) { [self buildPage]; return; }
+    }
     if (_localRows) {
         ascolto_local_models_snapshot_t snapshot; ascolto_local_models_snapshot([self localModels], &snapshot);
         if (snapshot.revision != _localRevision || _lastLocalBusy != [values[@"busy"] boolValue]) [self renderLocalModels];

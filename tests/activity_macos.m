@@ -197,7 +197,7 @@ int main(int argc, const char** argv) {
         [controller setValue:nil forKey:@"control"];
         [controller setValue:@45 forKey:@"selectedID"];
         [host setValue:@{} forKey:@"settings"];
-        [host setValue:@"Storage" forKey:@"category"]; [host showSettings];
+        [host setValue:@"Advanced" forKey:@"category"]; [host setValue:nil forKey:@"advancedPage"]; [host showSettings];
         [host showActivity];
         NSCAssert(host.window==originalWindow && visibleTopLevelWindows()==originalWindowCount,@"Navigation must reuse the same top-level window");
         NSCAssert([[controller valueForKey:@"selectedID"] isEqual:@45],@"Navigation must preserve the selected call");
@@ -215,12 +215,12 @@ int main(int argc, const char** argv) {
         [host.window.contentView layoutSubtreeIfNeeded];
         NSScrollView* viewport=[host valueForKey:@"pageScroll"];
         NSCAssert(fabs(NSWidth(viewport.frame)-(NSWidth(host.window.contentView.bounds)-220))<2,@"The content viewport must grow with the window");
-        NSCAssert(NSWidth(controller.view.bounds)>1000 && fabs(NSHeight(controller.view.bounds)-NSHeight(viewport.contentView.bounds))<2,@"Activity must fill the available enlarged viewport");
+        NSCAssert(NSWidth(controller.view.bounds)>1000 && fabs(NSHeight(controller.view.bounds)-(NSHeight(viewport.contentView.bounds)-100))<2, @"Activity must fill the available subpage below the Advanced breadcrumb");
         NSCAssert([controller valueForKey:@"selectedID"]!=nil,@"Resizing must retain the selected call");
         [host setValue:@"Transcription" forKey:@"category"]; [host performSelector:@selector(buildPage)];
         [host.window setContentSize:NSMakeSize(900,540)];
         [host.window.contentView layoutSubtreeIfNeeded];
-        NSCAssert(NSHeight(viewport.documentView.bounds)>=780 && viewport.hasVerticalScroller,@"Compact windows must keep the full settings form scrollable");
+        NSCAssert(NSHeight(viewport.documentView.bounds)>NSHeight(viewport.contentView.bounds)+100 && viewport.hasVerticalScroller,@"Compact windows must keep the full settings form scrollable");
         [host showActivity];
         NSCAssert(host.window==originalWindow,@"Resize and navigation must retain the same window");
         [host.window resignKeyWindow];

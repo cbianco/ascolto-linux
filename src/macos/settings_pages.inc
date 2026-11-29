@@ -34,6 +34,39 @@ static const CGFloat MainWidth = 468, SideWidth = 256, CardPad = 20;
     return root;
 }
 
+/* Breadcrumbs exist only on the two Advanced subpages. The header keeps the
+   first-level title band so these pages line up with the rest of Settings. */
+- (void)advancedHeader:(NSString*)title {
+    NSView* header = [[AscoltoSettingsRoot alloc] initWithFrame:NSMakeRect(0, _page.bounds.size.height - AscoltoAdvancedHeaderHeight,
+        _page.bounds.size.width, AscoltoAdvancedHeaderHeight)];
+    _advancedHeader = header;
+    [_page addSubview:header];
+    NSString* parent = ASTR(@"Advanced");
+    NSString* current = ASTR(title);
+    NSString* trail = [NSString stringWithFormat:@"%@ › %@", parent, current];
+    NSMutableAttributedString* crumb = [[NSMutableAttributedString alloc] initWithString:trail attributes:@{
+        NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName: AscoltoTheme.muted}];
+    [crumb addAttribute:NSForegroundColorAttributeName value:AscoltoTheme.ink
+        range:NSMakeRange(parent.length + 3, current.length)];
+    NSTextField* crumbLabel = [NSTextField labelWithString:trail];
+    crumbLabel.attributedStringValue = crumb;
+    crumbLabel.accessibilityLabel = trail;
+    crumbLabel.frame = NSMakeRect(PageMargin, 16, PageWidth, 16);
+    [header addSubview:crumbLabel];
+    [self text:current in:header x:PageMargin y:38 width:PageWidth size:24 weight:NSFontWeightSemibold color:AscoltoTheme.ink];
+    NSView* rule = [AscoltoTheme ruleView];
+    rule.frame = NSMakeRect(PageMargin, 78, PageWidth, 1);
+    [header addSubview:rule];
+}
+
+- (NSView*)beginSubpage:(NSString*)title {
+    NSView* root = [[AscoltoSettingsRoot alloc] initWithFrame:_page.bounds];
+    [_page addSubview:root];
+    [self advancedHeader:title];
+    return root;
+}
+
 - (void)endPage:(NSView*)root bottom:(CGFloat)bottom {
     _contentHeight = bottom + PageMargin;
     [self layoutSharedWindow];
@@ -336,124 +369,255 @@ static const CGFloat MainWidth = 468, SideWidth = 256, CardPad = 20;
     [self endPage:root bottom:MAX(left, right)];
 }
 
-- (void)buildStorage {
-    NSDictionary* values = _options();
-    NSView* root = [self beginPage:@"Storage"];
-
-    NSView* folder = [self card:root x:PageMargin y:100 width:PageWidth];
-    CGFloat y = [self title:ASTR(@"Archive folder") in:folder y:CardPad];
-    _archiveLocation = [self text:values[@"output"] in:folder x:CardPad y:y width:PageWidth - 2 * CardPad size:13 weight:NSFontWeightRegular color:AscoltoTheme.ink];
-    _archiveLocation.selectable = YES;
-    y = NSMaxY(_archiveLocation.frame) + 8;
-    y = [self note:ASTR(@"Each call keeps transcript.md and recap.md together, with Audio, Data and Recap-history folders. Folder changes apply to new calls; existing files keep their paths.") in:folder y:y];
-    [self pageButton:ASTR(@"Open folder…") style:AscoltoButtonStylePlain target:_actionTarget action:@selector(onOpenOutputFolder:) in:folder frame:NSMakeRect(CardPad, y, 150, 30)];
-    [self pageButton:ASTR(@"Change folder…") style:AscoltoButtonStylePlain target:_actionTarget action:@selector(onChangeOutputFolder:) in:folder frame:NSMakeRect(CardPad + 160, y, 170, 30)];
-    CGFloat top = [self closeCard:folder at:y + 38] + ColumnGap;
-
-    NSView* latest = [self card:root x:PageMargin y:top width:PageWidth];
-    y = [self title:ASTR(@"Latest call") in:latest y:CardPad] + 4;
-    NSArray* kinds = @[@"call_directory", @"transcript", @"recap"];
-    NSArray* titles = @[@"Open latest call", @"Open transcript", @"Open recap"];
-    for (NSUInteger i = 0; i < kinds.count; i++) {
-        AscoltoButton* open = [self pageButton:ASTR(titles[i]) style:AscoltoButtonStylePlain target:self action:@selector(openArchiveItem:) in:latest frame:NSMakeRect(CardPad + i * 234, y, 224, 30)];
-        open.identifier = kinds[i]; open.enabled = !_busy;
+/* Advanced: keywords plus two rare subpages. All rows configure; recovery
+   actions stay in the Activity subpage and the call detail. */
+- (NSButton*)advancedRow:(NSString*)title note:(NSString*)note status:(NSString*)status subpage:(NSString*)subpage in:(NSView*)card y:(CGFloat)y {
+    CGFloat width = card.frame.size.width - 2 * CardPad;
+    NSTextField* heading = [self text:title in:card x:CardPad y:y + 12 width:width - 150 size:15 weight:NSFontWeightSemibold color:AscoltoTheme.ink];
+    [self text:note in:card x:CardPad y:NSMaxY(heading.frame) + 3 width:width - 150 size:12 weight:NSFontWeightRegular color:AscoltoTheme.muted];
+    if (status.length) {
+        NSTextField* label = [NSTextField labelWithString:status];
+        label.font = [NSFont systemFontOfSize:12 weight:NSFontWeightRegular];
+        label.textColor = AscoltoTheme.muted;
+        [label sizeToFit];
+        label.frame = NSMakeRect(card.frame.size.width - CardPad - 26 - NSWidth(label.frame), y + 24, NSWidth(label.frame), NSHeight(label.frame));
+        [card addSubview:label];
     }
-    y += 40;
-    [self pageButton:ASTR(@"Provisional recap so far") style:AscoltoButtonStylePlain target:self action:@selector(runProvisional:) in:latest frame:NSMakeRect(CardPad, y, 224, 30)].enabled = !_busy;
-    [self pageButton:ASTR(@"Generate final recap") style:AscoltoButtonStylePrimary target:self action:@selector(runFinal:) in:latest frame:NSMakeRect(CardPad + 234, y, 224, 30)].enabled = !_busy;
-    if (_latestAIOutput) [self pageButton:ASTR(@"Open latest AI output…") style:AscoltoButtonStylePlain target:self action:@selector(openAIOutput:) in:latest frame:NSMakeRect(CardPad + 468, y, 224, 30)];
-    y += 38;
-    top = [self closeCard:latest at:y] + ColumnGap;
+    NSImageView* chevron = [[NSImageView alloc] initWithFrame:NSMakeRect(card.frame.size.width - CardPad - 12, y + 25, 12, 14)];
+    chevron.image = [AscoltoTheme symbolNamed:@"chevron.right" pointSize:12 weight:NSFontWeightSemibold];
+    chevron.contentTintColor = AscoltoTheme.muted;
+    chevron.accessibilityElement = NO;
+    [card addSubview:chevron];
+    /* The whole row opens the subpage; the transparent button carries the
+       title for VoiceOver and for the tooltip. */
+    NSButton* hit = [NSButton buttonWithTitle:@"" target:self action:@selector(openAdvancedPage:)];
+    hit.identifier = subpage;
+    hit.bordered = NO; hit.transparent = YES;
+    hit.frame = NSMakeRect(0, y, card.frame.size.width, 64);
+    hit.accessibilityLabel = title;
+    hit.toolTip = title;
+    [card addSubview:hit];
+    return hit;
+}
 
-    NSView* jobs = [self card:root x:PageMargin y:top width:PageWidth];
-    y = [self title:ASTR(@"AI jobs") in:jobs y:CardPad];
-    NSDictionary* job = [_settings[@"jobs"] firstObject];
-    NSString* jobText = job ? [NSString stringWithFormat:@"%@ · %@ · %@%@", job[@"task"], job[@"status"], job[@"model_label_snapshot"], job[@"error_code"] != NSNull.null ? [@" · " stringByAppendingString:job[@"error_code"] ?: @""] : @""] : ASTR(@"No AI jobs yet.");
-    y = [self note:_message ?: jobText in:jobs y:y];
-    [self pageButton:ASTR(@"Refresh job status") style:AscoltoButtonStylePlain target:self action:@selector(refreshJobStatus:) in:jobs frame:NSMakeRect(CardPad, y, 190, 30)].enabled = !_busy;
-    [self pageButton:ASTR(@"View activity…") style:AscoltoButtonStylePlain target:_actionTarget action:@selector(onActivity:) in:jobs frame:NSMakeRect(CardPad + 200, y, 170, 30)];
-    if (_busy) [self pageButton:ASTR(@"Cancel") style:AscoltoButtonStylePlain target:self action:@selector(cancelRequest:) in:jobs frame:NSMakeRect(PageWidth - CardPad - 100, y, 100, 30)];
-    [self endPage:root bottom:[self closeCard:jobs at:y + 38]];
+- (NSSwitch*)cloudSwitch:(SEL)action label:(NSString*)label on:(BOOL)on in:(NSView*)card {
+    NSSwitch* control = [[NSSwitch alloc] initWithFrame:NSZeroRect];
+    control.target = self; control.action = action;
+    control.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+    control.accessibilityLabel = label;
+    [control sizeToFit];
+    [card addSubview:control];
+    return control;
+}
+
+- (NSDictionary*)transcriptionPreferences {
+    return [_settings[@"transcription"] isKindOfClass:NSDictionary.class] ? _settings[@"transcription"] : @{};
+}
+
+- (void)buildAdvanced {
+    if ([_advancedPage isEqual:@"Cloud transcription"]) { [self buildCloudTranscription]; return; }
+    if ([_advancedPage isEqual:@"Activity & diagnostics"]) { [self buildAdvancedActivity]; return; }
+
+    NSView* root = [self beginPage:@"Advanced"];
+    NSView* card = [self card:root x:PageMargin y:100 width:PageWidth];
+    CGFloat width = PageWidth - 2 * CardPad;
+    CGFloat y = 8;
+
+    NSTextField* heading = [self text:ASTR(@"Keywords") in:card x:CardPad y:y + 12 width:width - 380 size:15 weight:NSFontWeightSemibold color:AscoltoTheme.ink];
+    [self text:ASTR(@"Names and terms to recognise better") in:card x:CardPad y:NSMaxY(heading.frame) + 3 width:width - 380 size:12 weight:NSFontWeightRegular color:AscoltoTheme.muted];
+    AscoltoButton* save = [self pageButton:ASTR(@"Save") style:AscoltoButtonStylePlain target:self action:@selector(saveKeywords:) in:card
+        frame:NSMakeRect(card.frame.size.width - CardPad - 76, y + 16, 76, 32)];
+    save.identifier = @"saveKeywords";
+    save.accessibilityLabel = ASTR(@"Save keywords");
+    _keywords = [NSTextField textFieldWithString:_settings[@"keywords"] ?: @""];
+    _keywords.frame = NSMakeRect(NSMinX(save.frame) - 12 - 270, y + 18, 270, 28);
+    _keywords.placeholderString = ASTR(@"e.g. Ascolto, rollback, Whistle");
+    _keywords.identifier = @"keywords";
+    _keywords.accessibilityLabel = ASTR(@"Keywords");
+    [card addSubview:_keywords];
+    y += 66;
+    [self rowRuleIn:card y:y];
+    y += 1;
+
+    BOOL cloud = [[self transcriptionPreferences][@"enabled"] boolValue];
+    [self advancedRow:ASTR(@"Cloud transcription") note:ASTR(@"Optional: uploads saved audio to OpenRouter")
+        status:ASTR(cloud ? @"Enabled" : @"Disabled") subpage:@"advancedCloud" in:card y:y];
+    y += 64;
+    [self rowRuleIn:card y:y];
+    y += 1;
+    [self advancedRow:ASTR(@"Activity & diagnostics") note:ASTR(@"Status of transcriptions, summaries and translations")
+        status:nil subpage:@"advancedActivity" in:card y:y];
+    y += 64;
+    [self endPage:root bottom:[self closeCard:card at:y]];
+}
+
+- (void)buildCloudTranscription {
+    NSView* root = [self beginSubpage:@"Cloud transcription"];
+    NSDictionary* preference = [self transcriptionPreferences];
+    NSString* savedModel = [preference[@"model"] isKindOfClass:NSString.class] ? preference[@"model"] : @"";
+    BOOL consentOn = [preference[@"cloud_audio_opt_in"] boolValue];
+    NSArray* models = _settings[@"profiles"][@"openrouter"][@"transcription_models"];
+
+    NSView* card = [self card:root x:PageMargin y:100 width:PageWidth];
+    CGFloat width = PageWidth - 2 * CardPad;
+    CGFloat y = 8;
+
+    NSTextField* heading = [self text:ASTR(@"Transcription model") in:card x:CardPad y:y + 12 width:width - 280 size:15 weight:NSFontWeightSemibold color:AscoltoTheme.ink];
+    [self text:ASTR(@"OpenRouter models only") in:card x:CardPad y:NSMaxY(heading.frame) + 3 width:width - 280 size:12 weight:NSFontWeightRegular color:AscoltoTheme.muted];
+    _transcriptionModel = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(card.frame.size.width - CardPad - 243, y + 17, 243, 28) pullsDown:NO];
+    [_transcriptionModel addItemWithTitle:ASTR(@"None")];
+    _transcriptionModel.lastItem.representedObject = @"";
+    BOOL foundSaved = savedModel.length == 0;
+    for (NSDictionary* model in models) {
+        [_transcriptionModel addItemWithTitle:model[@"name"] ?: model[@"id"] ?: @""];
+        _transcriptionModel.lastItem.representedObject = model[@"id"] ?: @"";
+        if ([model[@"id"] isEqual:savedModel]) { [_transcriptionModel selectItem:_transcriptionModel.lastItem]; foundSaved = YES; }
+    }
+    /* A saved model that vanished from the catalog must not read as None while
+       its automatic switch stays available. */
+    if (!foundSaved) {
+        [_transcriptionModel addItemWithTitle:savedModel];
+        _transcriptionModel.lastItem.representedObject = savedModel;
+        [_transcriptionModel selectItem:_transcriptionModel.lastItem];
+    }
+    _transcriptionModel.target = self;
+    _transcriptionModel.action = @selector(selectCloudTranscriptionModel:);
+    _transcriptionModel.identifier = @"cloudTranscriptionModel";
+    _transcriptionModel.accessibilityLabel = ASTR(@"Transcription model");
+    _transcriptionModel.enabled = !_busy;
+    [card addSubview:_transcriptionModel];
+    y += 66;
+    [self rowRuleIn:card y:y];
+    y += 1;
+
+    NSTextField* consentHeading = [self text:ASTR(@"Allow audio upload") in:card x:CardPad y:y + 12 width:width - 90 size:15 weight:NSFontWeightSemibold color:AscoltoTheme.ink];
+    [self text:ASTR(@"Saved microphone and call audio is sent") in:card x:CardPad y:NSMaxY(consentHeading.frame) + 3 width:width - 90 size:12 weight:NSFontWeightRegular color:AscoltoTheme.muted];
+    _audioConsent = (NSButton*)[self cloudSwitch:@selector(toggleCloudAudioConsent:) label:ASTR(@"Allow audio upload") on:consentOn in:card];
+    _audioConsent.frame = NSMakeRect(card.frame.size.width - CardPad - NSWidth(_audioConsent.frame), y + 26, NSWidth(_audioConsent.frame), NSHeight(_audioConsent.frame));
+    _audioConsent.enabled = !_busy;
+    y += 66;
+
+    BOOL automaticAvailable = savedModel.length > 0 && consentOn;
+    if (automaticAvailable) {
+        [self rowRuleIn:card y:y];
+        y += 1;
+        NSTextField* automaticHeading = [self text:ASTR(@"Automatic transcription") in:card x:CardPad y:y + 12 width:width - 90 size:15 weight:NSFontWeightSemibold color:AscoltoTheme.ink];
+        [self text:ASTR(@"After each call, saved audio is uploaded") in:card x:CardPad y:NSMaxY(automaticHeading.frame) + 3 width:width - 90 size:12 weight:NSFontWeightRegular color:AscoltoTheme.muted];
+        _autoTranscription = (NSButton*)[self cloudSwitch:@selector(toggleAutomaticCloudTranscription:) label:ASTR(@"Automatic transcription") on:[preference[@"enabled"] boolValue] in:card];
+        _autoTranscription.frame = NSMakeRect(card.frame.size.width - CardPad - NSWidth(_autoTranscription.frame), y + 26, NSWidth(_autoTranscription.frame), NSHeight(_autoTranscription.frame));
+        _autoTranscription.enabled = !_busy;
+        y += 66;
+    }
+
+    CGFloat note = [self closeCard:card at:y] + 12;
+    if (!models.count) {
+        note = NSMaxY([self text:ASTR(@"Connect OpenRouter in AI summaries and refresh its models to choose one.") in:root x:PageMargin y:note
+            width:PageWidth size:11.5 weight:NSFontWeightRegular color:AscoltoTheme.muted].frame) + 4;
+    }
+    note = NSMaxY([self text:_message ?: ASTR(@"Automatic transcription appears after choosing a model and allowing upload.") in:root
+        x:PageMargin y:note width:PageWidth size:11.5 weight:NSFontWeightRegular color:AscoltoTheme.muted].frame) + 4;
+    note = NSMaxY([self text:ASTR(@"Off by default. When it is on, saved audio leaves the Mac.") in:root
+        x:PageMargin y:note width:PageWidth size:11.5 weight:NSFontWeightRegular color:AscoltoTheme.muted].frame);
+    [self endPage:root bottom:note];
+}
+
+- (void)buildAdvancedActivity {
+    NSDictionary* queue = [self localQueueSnapshot];
+    BOOL showQueue = [queue[@"processing"] boolValue] || [queue[@"queued"] integerValue] > 0 ||
+                     [queue[@"retry"] integerValue] > 0;
+    _advancedActivityInset = showQueue ? 84 : 0;
+    _localQueueSignature = [self localQueueSignature:queue];
+    [_page addSubview:_activity.view];
+    if (showQueue) [self buildLocalQueuePanel:queue];
+    [self advancedHeader:@"Activity & diagnostics"];
+    [self layoutSharedWindow];
+}
+
+/* The local transcription queue loses its menu entry: its state and the two
+   recovery actions live beside the activity of all calls. */
+- (NSDictionary*)localQueueSnapshot {
+    NSDictionary* (^queue)(void) = _options()[@"localQueue"];
+    NSDictionary* snapshot = queue ? queue() : nil;
+    return [snapshot isKindOfClass:NSDictionary.class] ? snapshot : nil;
+}
+
+- (NSString*)localQueueSignature:(NSDictionary*)queue {
+    if (!queue) return @"";
+    return [NSString stringWithFormat:@"%@/%@/%@/%@/%@", queue[@"processing"], queue[@"queued"], queue[@"retry"],
+        queue[@"cancel"], queue[@"model"]];
+}
+
+- (void)buildLocalQueuePanel:(NSDictionary*)queue {
+    NSView* strip = [[AscoltoSettingsRoot alloc] initWithFrame:NSMakeRect(0,
+        _page.bounds.size.height - AscoltoAdvancedHeaderHeight - _advancedActivityInset, _page.bounds.size.width, _advancedActivityInset)];
+    _advancedQueue = strip;
+    [_page addSubview:strip];
+    NSView* card = [[AscoltoSettingsCard alloc] initWithFrame:NSMakeRect(PageMargin, 4, PageWidth, _advancedActivityInset - 12)];
+    [strip addSubview:card];
+    CGFloat width = PageWidth - 2 * CardPad;
+    NSString* model = [queue[@"model"] isKindOfClass:NSString.class] ? queue[@"model"] : @"";
+    NSTextField* heading = [self text:ASTR(@"Local transcription") in:card x:CardPad y:14 width:width - 240 size:15 weight:NSFontWeightSemibold color:AscoltoTheme.ink];
+    NSString* note;
+    if ([queue[@"processing"] boolValue])
+        note = [NSString stringWithFormat:ASTR(@"Running · %.0f%% · %@"), [queue[@"progress"] doubleValue], model];
+    else if ([queue[@"queued"] integerValue] > 0)
+        note = [NSString stringWithFormat:ASTR(@"%d queued · %d failed"), [queue[@"queued"] intValue], [queue[@"failed"] intValue]];
+    else
+        note = ASTR(@"A local transcription failed. Resume or cancel it.");
+    NSString* error = [queue[@"error"] isKindOfClass:NSString.class] ? queue[@"error"] : @"";
+    if (error.length) note = [note stringByAppendingFormat:@" · %@", [error stringByReplacingOccurrencesOfString:@"_" withString:@" "]];
+    _localQueueNote = [self text:note in:card x:CardPad y:NSMaxY(heading.frame) + 3 width:width - 240 size:12 weight:NSFontWeightRegular color:AscoltoTheme.muted];
+    _localQueueCancel = [self pageButton:ASTR(@"Cancel") style:AscoltoButtonStylePlain target:self action:@selector(localQueueAction:) in:card
+        frame:NSMakeRect(PageWidth - CardPad - 184, 20, 88, 30)];
+    _localQueueCancel.identifier = @"localQueueCancel";
+    _localQueueCancel.tag = [queue[@"cancel"] integerValue];
+    _localQueueCancel.enabled = [queue[@"cancel"] integerValue] > 0;
+    _localQueueCancel.accessibilityLabel = ASTR(@"Cancel local transcription");
+    _localQueueResume = [self pageButton:ASTR(@"Resume") style:AscoltoButtonStylePrimary target:self action:@selector(localQueueAction:) in:card
+        frame:NSMakeRect(PageWidth - CardPad - 88, 20, 88, 30)];
+    _localQueueResume.identifier = @"localQueueResume";
+    _localQueueResume.tag = [queue[@"retry"] integerValue];
+    _localQueueResume.enabled = [queue[@"retry"] integerValue] > 0;
+    _localQueueResume.accessibilityLabel = ASTR(@"Resume local transcription");
+    _localQueueCancel.hidden = YES; /* Cancel is offered once a job is running. */
+    if ([queue[@"cancel"] integerValue] > 0) _localQueueCancel.hidden = NO;
 }
 
 - (void)buildTranscription {
     NSDictionary* values = _options();
     NSView* root = [self beginPage:@"Transcription"];
-    NSSegmentedControl* tabs = [NSSegmentedControl segmentedControlWithLabels:@[ASTR(@"On device"), ASTR(@"Cloud after calls")] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(selectTranscriptionTab:)];
-    tabs.frame = NSMakeRect(PageMargin, 96, 360, 28);
-    tabs.segmentDistribution = NSSegmentDistributionFillEqually;
-    tabs.selectedSegment = _transcriptionTab;
-    [root addSubview:tabs];
-    CGFloat top = 140, width = PageWidth - 2 * CardPad;
+    CGFloat top = 100, width = PageWidth - 2 * CardPad;
 
-    if (_transcriptionTab == 0) {
-        NSView* models = [self card:root x:PageMargin y:top width:PageWidth];
-        CGFloat y = [self note:ASTR(@"The local model used for the next call. Models download only on request.") in:models y:CardPad];
-        NSScrollView* catalog = [[NSScrollView alloc] initWithFrame:NSMakeRect(CardPad, y, width, 370)];
-        catalog.hasVerticalScroller = YES;
-        catalog.drawsBackground = NO;
-        _localRows = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width - 18, 42 + 88 * (ASCOLTO_LOCAL_MODEL_COUNT - 1) + 42)];
-        catalog.documentView = _localRows;
-        [models addSubview:catalog];
-        [self renderLocalModels];
-        [catalog.contentView scrollToPoint:NSMakePoint(0, _localRows.frame.size.height - catalog.contentSize.height)];
-        [catalog reflectScrolledClipView:catalog.contentView];
-        y += 380;
-        [self pageButton:ASTR(@"View comparison…") style:AscoltoButtonStylePlain target:self action:@selector(showLocalComparison:) in:models frame:NSMakeRect(PageWidth - CardPad - 160, y, 160, 30)];
-        [self text:ASTR(@"Small Italian sample, automatic reference; not certified accuracy. Whisper shares the reference model family.") in:models x:CardPad y:y width:width - 176 size:11 weight:NSFontWeightRegular color:AscoltoTheme.muted];
-        top = [self closeCard:models at:y + 40] + ColumnGap;
+    NSView* models = [self card:root x:PageMargin y:top width:PageWidth];
+    CGFloat y = [self note:ASTR(@"The local model used for the next call. Models download only on request.") in:models y:CardPad];
+    NSScrollView* catalog = [[NSScrollView alloc] initWithFrame:NSMakeRect(CardPad, y, width, 370)];
+    catalog.hasVerticalScroller = YES;
+    catalog.drawsBackground = NO;
+    _localRows = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width - 18, 42 + 88 * (ASCOLTO_LOCAL_MODEL_COUNT - 1) + 42)];
+    catalog.documentView = _localRows;
+    [models addSubview:catalog];
+    [self renderLocalModels];
+    [catalog.contentView scrollToPoint:NSMakePoint(0, _localRows.frame.size.height - catalog.contentSize.height)];
+    [catalog reflectScrolledClipView:catalog.contentView];
+    y += 380;
+    [self pageButton:ASTR(@"View comparison…") style:AscoltoButtonStylePlain target:self action:@selector(showLocalComparison:) in:models frame:NSMakeRect(PageWidth - CardPad - 160, y, 160, 30)];
+    [self text:ASTR(@"Small Italian sample, automatic reference; not certified accuracy. Whisper shares the reference model family.") in:models x:CardPad y:y width:width - 176 size:11 weight:NSFontWeightRegular color:AscoltoTheme.muted];
+    top = [self closeCard:models at:y + 40] + ColumnGap;
 
-        NSView* options = [self card:root x:PageMargin y:top width:PageWidth];
-        CGFloat column = (width - 16) / 2;
-        [self text:ASTR(@"Transcription language") in:options x:CardPad y:CardPad width:column size:11.5 weight:NSFontWeightRegular color:AscoltoTheme.muted];
-        [self text:ASTR(@"Speaker recognition") in:options x:CardPad + column + 16 y:CardPad width:column size:11.5 weight:NSFontWeightRegular color:AscoltoTheme.muted];
-        NSArray* keys = @[@"languageMenu", @"speakersMenu"];
-        for (NSUInteger i = 0; i < keys.count; i++) {
-            NSPopUpButton* popup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(CardPad + i * (column + 16), CardPad + 20, column, 28) pullsDown:NO];
-            popup.menu = [values[keys[i]] copy]; popup.menu.delegate = self; popup.identifier = keys[i];
-            for (NSMenuItem* item in popup.itemArray) if (item.state == NSControlStateValueOn) [popup selectItem:item];
-            [_nativePopups addObject:popup]; [options addSubview:popup];
-        }
-        y = [self note:ASTR(@"Custom keywords (comma separated)") in:options y:CardPad + 60] - 6;
-        _keywords = [NSTextField textFieldWithString:_settings[@"keywords"] ?: @""];
-        _keywords.frame = NSMakeRect(CardPad, y, width - 170, 26);
-        [options addSubview:_keywords];
-        [self pageButton:ASTR(@"Save keywords") style:AscoltoButtonStylePlain target:self action:@selector(saveKeywords:) in:options frame:NSMakeRect(PageWidth - CardPad - 160, y - 2, 160, 30)];
-        y += 40;
-        _notice = [self text:_message ?: ASTR(@"Downloads and recognition stay on this device. Choosing a model does not enable cloud audio upload.") in:options x:CardPad y:y width:width size:11.5 weight:NSFontWeightRegular color:AscoltoTheme.muted];
-        [self endPage:root bottom:[self closeCard:options at:NSMaxY(_notice.frame) + 8]];
-        return;
+    NSView* options = [self card:root x:PageMargin y:top width:PageWidth];
+    CGFloat column = (width - 16) / 2;
+    [self text:ASTR(@"Transcription language") in:options x:CardPad y:CardPad width:column size:11.5 weight:NSFontWeightRegular color:AscoltoTheme.muted];
+    [self text:ASTR(@"Speaker recognition") in:options x:CardPad + column + 16 y:CardPad width:column size:11.5 weight:NSFontWeightRegular color:AscoltoTheme.muted];
+    NSArray* keys = @[@"languageMenu", @"speakersMenu"];
+    for (NSUInteger i = 0; i < keys.count; i++) {
+        NSPopUpButton* popup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(CardPad + i * (column + 16), CardPad + 20, column, 28) pullsDown:NO];
+        popup.menu = [values[keys[i]] copy]; popup.menu.delegate = self; popup.identifier = keys[i];
+        for (NSMenuItem* item in popup.itemArray) if (item.state == NSControlStateValueOn) [popup selectItem:item];
+        [_nativePopups addObject:popup]; [options addSubview:popup];
     }
-
-    NSView* cloud = [self card:root x:PageMargin y:top width:PageWidth];
-    CGFloat y = [self title:ASTR(@"Optional post-call cloud transcription") in:cloud y:CardPad];
-    y = [self note:ASTR(@"OpenRouter transcription models only. ChatGPT sign-in supports text recaps. Save audio in Recording to upload the complete MIC/SYS timeline.") in:cloud y:y];
-    NSDictionary* preference = _settings[@"transcription"];
-    _transcriptionModel = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(CardPad, y, width - 250, 28) pullsDown:NO];
-    [_transcriptionModel addItemWithTitle:ASTR(@"Local transcription only")]; _transcriptionModel.lastItem.representedObject = @"";
-    for (NSDictionary* model in _settings[@"profiles"][@"openrouter"][@"transcription_models"]) {
-        [_transcriptionModel addItemWithTitle:model[@"name"] ?: model[@"id"]]; _transcriptionModel.lastItem.representedObject = model[@"id"];
-        if ([model[@"id"] isEqual:preference[@"model"]]) [_transcriptionModel selectItem:_transcriptionModel.lastItem];
-    }
-    _transcriptionModel.enabled = !_busy; [cloud addSubview:_transcriptionModel];
-    [self pageButton:ASTR(@"Refresh transcription models") style:AscoltoButtonStylePlain target:self action:@selector(refreshTranscription:) in:cloud frame:NSMakeRect(PageWidth - CardPad - 240, y - 1, 240, 30)].enabled = !_busy;
-    y += 42;
-    _audioConsent = [NSButton checkboxWithTitle:ASTR(@"Allow uploading saved MIC and SYS audio to the selected OpenRouter model") target:nil action:nil];
-    _audioConsent.frame = NSMakeRect(CardPad, y, width, 24); _audioConsent.state = [preference[@"cloud_audio_opt_in"] boolValue]; [cloud addSubview:_audioConsent];
-    _autoTranscription = [NSButton checkboxWithTitle:ASTR(@"Transcribe complete saved audio automatically after each session") target:nil action:nil];
-    _autoTranscription.frame = NSMakeRect(CardPad, y + 30, width, 24); _autoTranscription.state = [preference[@"enabled"] boolValue]; [cloud addSubview:_autoTranscription];
-    y += 68;
-    [self pageButton:ASTR(@"Save cloud preferences") style:AscoltoButtonStylePrimary target:self action:@selector(saveTranscription:) in:cloud frame:NSMakeRect(CardPad, y, 220, 30)].enabled = !_busy;
-    [self pageButton:ASTR(@"Preview latest audio upload") style:AscoltoButtonStylePlain target:self action:@selector(planTranscription:) in:cloud frame:NSMakeRect(CardPad, y + 40, 260, 30)].enabled = !_busy;
-    [self pageButton:ASTR(@"Transcribe latest saved session") style:AscoltoButtonStylePlain target:self action:@selector(runTranscription:) in:cloud frame:NSMakeRect(CardPad + 270, y + 40, 280, 30)].enabled = !_busy;
-    y += 82;
-    _notice = [self text:_message ?: ASTR(@"Cloud transcription is off by default; remote speaker identity stays UNKNOWN without local evidence.") in:cloud x:CardPad y:y width:width size:11.5 weight:NSFontWeightRegular color:AscoltoTheme.muted];
-    y = NSMaxY(_notice.frame) + 8;
-    if (_busy) {
-        [self pageButton:ASTR(@"Cancel") style:AscoltoButtonStylePlain target:self action:@selector(cancelRequest:) in:cloud frame:NSMakeRect(CardPad, y, 100, 30)];
-        y += 38;
-    }
-    [self endPage:root bottom:[self closeCard:cloud at:y]];
+    y = CardPad + 60;
+    _notice = [self text:_message ?: ASTR(@"Downloads and recognition stay on this device. Choosing a model does not enable cloud audio upload.") in:options x:CardPad y:y width:width size:11.5 weight:NSFontWeightRegular color:AscoltoTheme.muted];
+    [self endPage:root bottom:[self closeCard:options at:NSMaxY(_notice.frame) + 8]];
 }
 
 - (void)buildProviders {

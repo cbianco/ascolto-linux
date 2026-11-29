@@ -129,6 +129,188 @@ static NSInteger badgePermissionCount(AscoltoSettingsWindow *controller) {
     return badge.hidden ? 0 : count.integerValue;
 }
 
+static BOOL viewMentionsLatestSession(NSView *root) {
+    for (NSView *view in allViews(root)) {
+        NSString *text = nil;
+        if ([view isKindOfClass:NSTextField.class]) text = [(NSTextField *)view stringValue];
+        if ([view isKindOfClass:NSButton.class]) text = [(NSButton *)view title];
+        NSString *lower = text.lowercaseString;
+        if ([lower containsString:@"latest"] || [lower containsString:@"ultim"]) return YES;
+    }
+    return NO;
+}
+
+/* Advanced holds keywords and two rare pages. Cloud transcription only offers
+ * the automatic switch once a model is chosen and upload is allowed; every
+ * Settings page configures instead of acting on the latest session. */
+static void verifyAdvancedSettings(AscoltoSettingsWindow *controller, NSString *directory,
+                                   void (^setQueue)(NSDictionary*), NSString* (^lastAction)(void),
+                                   NSInteger (^lastJob)(void)) {
+    NSDictionary *fixture = [controller valueForKey:@"settings"];
+    NSArray *navigation = [controller valueForKey:@"navigationButtons"];
+    NSView *page = [controller valueForKey:@"page"];
+    NSStackView *pageNavigation = [controller valueForKey:@"pageNavigation"];
+
+    controller.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    setenv("ASCOLTO_UI_LANGUAGE", "it", 1);
+    AscoltoSetUILanguagePreference(@"system");
+    NSMutableDictionary *withKeywords = [fixture mutableCopy];
+    withKeywords[@"keywords"] = @"rollback, Whistle";
+    [controller setValue:withKeywords forKey:@"settings"];
+    [controller setValue:@"Advanced" forKey:@"category"];
+    [controller setValue:nil forKey:@"advancedPage"];
+    [controller buildPage];
+    [controller.window makeKeyAndOrderFront:nil];
+    [controller.window.contentView layoutSubtreeIfNeeded];
+    [controller.window displayIfNeeded];
+
+    NSCAssert([[[navigation lastObject] identifier] isEqual:@"Advanced"], @"Advanced is the last settings page");
+    NSCAssert(!pageNavigation.hidden, @"Advanced stays a settings page indented under Settings");
+    NSCAssert(!viewHasBackLink(page), @"Advanced has no back link");
+    NSCAssert(containsLabel(page, @"Avanzate") && containsLabel(page, @"Parole chiave") &&
+              containsLabel(page, @"Trascrizione cloud") && containsLabel(page, @"Attività e diagnostica"),
+              @"Advanced holds keywords and the two subpages");
+    NSTextField *keywords = (NSTextField *)viewWithIdentifier(page, @"keywords");
+    NSCAssert([keywords.stringValue isEqual:@"rollback, Whistle"], @"Advanced shows the saved keywords");
+    NSCAssert([keywords.placeholderString isEqual:@"Es. Ascolto, rollback, Whistle"], @"Keywords explain their format");
+    NSButton *save = (NSButton *)viewWithIdentifier(page, @"saveKeywords");
+    NSCAssert(save && save.action == NSSelectorFromString(@"saveKeywords:") && save.accessibilityLabel.length,
+              @"Keywords can be saved from Advanced");
+    NSButton *cloudRow = (NSButton *)viewWithIdentifier(page, @"advancedCloud");
+    NSButton *activityRow = (NSButton *)viewWithIdentifier(page, @"advancedActivity");
+    NSCAssert(cloudRow && activityRow, @"Both Advanced rows open a subpage");
+    NSCAssert(cloudRow.toolTip.length && cloudRow.accessibilityLabel.length &&
+              activityRow.toolTip.length && activityRow.accessibilityLabel.length,
+              @"The whole-row controls are labelled for VoiceOver");
+    NSString *advancedPNG = [directory stringByAppendingPathComponent:@"settings-it-advanced.png"];
+    NSCAssert([windowPNG(controller) writeToFile:advancedPNG atomically:YES], @"Italian Advanced preview must render");
+
+    /* The cloud row opens a breadcrumbed subpage while Avanzate stays selected. */
+    [cloudRow performClick:nil];
+    NSCAssert([[controller valueForKey:@"advancedPage"] isEqual:@"Cloud transcription"], @"The cloud row opens Cloud transcription");
+    NSCAssert([[controller valueForKey:@"category"] isEqual:@"Advanced"], @"Subpages keep Advanced selected in the sidebar");
+    NSCAssert(containsLabel(page, @"Avanzate › Trascrizione cloud"), @"Cloud transcription has a breadcrumb");
+    NSCAssert(!viewHasBackLink(page), @"Subpages use breadcrumbs, not a back link");
+    NSPopUpButton *model = (NSPopUpButton *)viewWithIdentifier(page, @"cloudTranscriptionModel");
+    NSCAssert(model.numberOfItems == 2 && [model.itemArray.firstObject.title isEqual:@"Nessuno"],
+              @"A missing model reads as none");
+    NSButton *automatic = (NSButton *)[controller valueForKey:@"autoTranscription"];
+    NSCAssert(automatic && automatic.state == NSControlStateValueOff,
+              @"A model and upload consent reveal the automatic switch, still off");
+    NSString *cloudPNG = [directory stringByAppendingPathComponent:@"settings-it-advanced-cloud.png"];
+    NSCAssert([windowPNG(controller) writeToFile:cloudPNG atomically:YES], @"Italian Cloud transcription preview must render");
+
+    /* Neither a missing model nor a missing upload consent shows the switch. */
+    for (NSDictionary *state in @[@{@"model": @"", @"enabled": @NO, @"cloud_audio_opt_in": @YES},
+                                  @{@"model": @"fixture-stt", @"enabled": @YES, @"cloud_audio_opt_in": @NO}]) {
+        NSMutableDictionary *copy = [withKeywords mutableCopy];
+        copy[@"transcription"] = state;
+        [controller setValue:copy forKey:@"settings"];
+        [controller setValue:@"Advanced" forKey:@"category"];
+        [controller setValue:@"Cloud transcription" forKey:@"advancedPage"];
+        [controller buildPage];
+        NSCAssert([controller valueForKey:@"autoTranscription"] == nil,
+                  @"Automatic cloud transcription appears only after a model and upload consent");
+        NSCAssert(!containsLabel(page, @"Trascrizione automatica"), @"The automatic row is removed, not greyed out");
+    }
+
+    /* With both in place the saved automatic choice is shown as on. */
+    NSMutableDictionary *enabled = [withKeywords mutableCopy];
+    enabled[@"transcription"] = @{@"model": @"fixture-stt", @"enabled": @YES, @"cloud_audio_opt_in": @YES};
+    [controller setValue:enabled forKey:@"settings"];
+    [controller setValue:@"Advanced" forKey:@"category"];
+    [controller setValue:nil forKey:@"advancedPage"];
+    [controller buildPage];
+    NSCAssert(containsLabel(page, @"Attiva"), @"Advanced shows the cloud state: active");
+    [controller setValue:@"Cloud transcription" forKey:@"advancedPage"];
+    [controller buildPage];
+    automatic = (NSButton *)[controller valueForKey:@"autoTranscription"];
+    NSCAssert(automatic && automatic.state == NSControlStateValueOn,
+              @"The saved automatic transcription choice is shown only when it can run");
+
+    /* Activity and diagnostics for all calls lives in the second subpage. */
+    [controller setValue:@"Advanced" forKey:@"category"];
+    [controller setValue:@"Activity & diagnostics" forKey:@"advancedPage"];
+    setQueue(@{@"processing": @YES, @"queued": @0, @"failed": @1, @"model": @"whisper-turbo", @"error": @"",
+        @"cancel": @12, @"retry": @0, @"progress": @42.0});
+    [controller buildPage];
+    [controller.window.contentView layoutSubtreeIfNeeded];
+    [controller.window displayIfNeeded];
+    NSCAssert(containsLabel(page, @"Avanzate › Attività e diagnostica"), @"Activity has a breadcrumb");
+    /* The local queue loses its menu entry, so its recovery lives here. */
+    NSCAssert(containsLabel(page, @"Trascrizione locale") && containsLabel(page, @"In corso · 42% · whisper-turbo"),
+              @"Advanced shows the local transcription state and progress");
+    NSButton *cancelQueue = (NSButton *)viewWithIdentifier(page, @"localQueueCancel");
+    NSButton *resumeQueue = (NSButton *)viewWithIdentifier(page, @"localQueueResume");
+    NSCAssert(cancelQueue && cancelQueue.enabled && cancelQueue.accessibilityLabel.length,
+              @"A running local transcription can be cancelled here");
+    NSCAssert(resumeQueue && !resumeQueue.enabled, @"Resume waits for a failed job");
+    [cancelQueue performClick:nil];
+    NSCAssert([lastAction() isEqual:@"cancel"] && lastJob() == 12,
+              @"Cancel carries the running job id to the local queue");
+    setQueue(@{@"processing": @NO, @"queued": @0, @"failed": @1, @"model": @"whisper-turbo", @"error": @"model_missing",
+        @"cancel": @0, @"retry": @21, @"progress": @0});
+    [controller buildPage];
+    NSCAssert(containsLabel(page, @"Una trascrizione locale non è riuscita") && containsLabel(page, @"model missing"),
+              @"A failed local transcription explains itself");
+    resumeQueue = (NSButton *)viewWithIdentifier(page, @"localQueueResume");
+    NSCAssert(resumeQueue && resumeQueue.enabled, @"A failed local transcription can be resumed here");
+    [controller.window.contentView layoutSubtreeIfNeeded];
+    [controller.window displayIfNeeded];
+    NSString *queuePNG = [directory stringByAppendingPathComponent:@"settings-it-advanced-queue.png"];
+    NSCAssert([windowPNG(controller) writeToFile:queuePNG atomically:YES], @"Local queue recovery preview must render");
+    [resumeQueue performClick:nil];
+    NSCAssert([lastAction() isEqual:@"resume"] && lastJob() == 21,
+              @"Resume carries the failed job id to the local queue");
+    setQueue(nil);
+    [controller buildPage];
+    NSCAssert(!containsLabel(page, @"Trascrizione locale"), @"An idle local queue stays out of the way");
+
+    id activity = [controller valueForKey:@"activity"];
+    NSView *activityView = [activity view];
+    NSCAssert(activityView.superview == page, @"Activity and diagnostics is embedded in the same subpage");
+    NSCAssert(NSMaxY(activityView.frame) > NSHeight(page.bounds) - 110 && NSMaxY(activityView.frame) < NSHeight(page.bounds) - 90,
+              @"The activity view starts below the breadcrumb band");
+    NSDictionary *call = @{@"id": @7, @"label": @"Design review", @"started_at_ms": @1792146065444, @"state": @"completed",
+        @"status": @"needs_attention", @"outcome": @"Recap needs attention", @"reason": @"A generated citation did not match.",
+        @"turn_count": @12, @"needs_attention": @YES, @"operations": @[], @"artifacts": @[],
+        @"attempts": @[], @"retry_request": @{@"action": @"recap", @"session_id": @7},
+        @"retry_reason": @"Review the recorded failure and retry.", @"safe_report": @"Session 7\nNo captured content.",
+        @"local_transcription": @{@"can_retranscribe": @NO, @"reason": @"Saved audio is missing.", @"language": @"it", @"versions": @[]}};
+    [activity setValue:@{@"summary": @{@"total_calls": @1, @"needs_attention": @1, @"running": @0}, @"calls": @[call]} forKey:@"snapshot"];
+    [activity setValue:@7 forKey:@"selectedID"];
+    [activity performSelector:@selector(render)];
+    [controller.window.contentView layoutSubtreeIfNeeded];
+    [controller.window displayIfNeeded];
+    NSCAssert(containsLabel(activityView, @"Design review") && containsLabel(activityView, @"Needs attention"),
+              @"Activity lists all calls, including the ones that need attention");
+    NSCAssert(containsLabel(activityView, @"Generate / retry recap"), @"Recovery by retrying has its home in Advanced");
+    NSCAssert(containsLabel(activityView, @"Copy diagnostics…"), @"Diagnostics recovery has its home in Advanced");
+    NSString *activityPNG = [directory stringByAppendingPathComponent:@"settings-it-advanced-activity.png"];
+    NSCAssert([windowPNG(controller) writeToFile:activityPNG atomically:YES], @"Italian Activity preview must render");
+
+    /* Settings configure only: no page acts on “the latest session”. */
+    for (NSString *category in @[@"General", @"Permissions", @"AI providers", @"Transcription", @"Live translation", @"Recording", @"Advanced"]) {
+        [controller setValue:category forKey:@"category"];
+        [controller setValue:nil forKey:@"advancedPage"];
+        [controller buildPage];
+        NSCAssert(!viewMentionsLatestSession([controller valueForKey:@"page"]),
+                  @"Settings offers no action on the latest session");
+        if ([category isEqual:@"Advanced"]) {
+            [controller setValue:@"Cloud transcription" forKey:@"advancedPage"];
+            [controller buildPage];
+            NSCAssert(!viewMentionsLatestSession([controller valueForKey:@"page"]),
+                      @"Cloud transcription configures the next calls, not the latest session");
+            NSCAssert(!containsLabel([controller valueForKey:@"page"], @"Anteprima ultimo invio") &&
+                      !containsLabel([controller valueForKey:@"page"], @"Trascrivi ultima sessione salvata"),
+                      @"The latest-session cloud actions are gone");
+        }
+    }
+    [controller setValue:fixture forKey:@"settings"];
+    [controller setValue:nil forKey:@"advancedPage"];
+    setenv("ASCOLTO_UI_LANGUAGE", "en", 1);
+}
+
 static void verifySettingsShell(AscoltoSettingsWindow *controller, NSString *directory,
                                 void (^setPermissions)(NSInteger, NSInteger, NSInteger, NSInteger)) {
     NSArray *navigation = [controller valueForKey:@"navigationButtons"];
@@ -274,7 +456,7 @@ static void verifySettingsShell(AscoltoSettingsWindow *controller, NSString *dir
 
     /* No settings page still exposes the legacy cloud flow. */
     setenv("ASCOLTO_UI_LANGUAGE", "en", 1);
-    for (NSString *category in @[@"General", @"Permissions", @"AI providers", @"Transcription", @"Live translation", @"Recording", @"Storage"]) {
+    for (NSString *category in @[@"General", @"Permissions", @"AI providers", @"Transcription", @"Live translation", @"Recording", @"Advanced"]) {
         [controller setValue:category forKey:@"category"];
         [controller buildPage];
         NSCAssert(!viewHasLegacyControls([controller valueForKey:@"page"]),
@@ -318,10 +500,15 @@ int main(int argc, const char **argv) {
         __block NSInteger audioPermission = ASCOLTO_PERMISSION_NOT_DETERMINED;
         __block NSInteger accessibilityPermission = ASCOLTO_PERMISSION_GRANTED;
         __block NSInteger calendarPermission = ASCOLTO_PERMISSION_DENIED;
+        __block NSDictionary *localQueueFixture = nil;
+        __block NSString *localQueueActionCalled = nil;
+        __block NSInteger localQueueJob = 0;
         AscoltoSettingsWindow *controller = [[AscoltoSettingsWindow alloc] initWithOptions:^NSDictionary* {
             return @{@"localModelsFixture":[NSData dataWithBytes:&localModels length:sizeof(localModels)], @"config": @"/tmp/ascolto-settings-preview/config.json", @"output": @"~/Documents/Ascolto", @"automatic": @YES, @"saveAudio": @YES, @"cloudRecap": @NO, @"tts": @NO, @"busy": @NO,
                      @"microphonePermission": @(microphonePermission), @"audioCapturePermission": @(audioPermission),
                      @"accessibilityPermission": @(accessibilityPermission), @"calendarPermission": @(calendarPermission),
+                     @"localQueue": ^NSDictionary* { return localQueueFixture ?: @{}; },
+                     @"localQueueAction": ^(NSString* action, NSNumber* job) { localQueueActionCalled = action; localQueueJob = job.integerValue; },
                      @"languageMenu": menu(@"Language"), @"speakersMenu": menu(@"Speakers"), @"micMenu": menu(@"Microphone"), @"sysMenu": menu(@"Call audio")};
         } target:target];
         NSCAssert([[controller valueForKey:@"category"] isEqual:@"Call"], @"The shared window opens on Call, not on Home");
@@ -336,7 +523,7 @@ int main(int argc, const char **argv) {
         for (NSString *appearanceName in @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) {
             controller.window.appearance = [NSAppearance appearanceNamed:appearanceName];
             NSString *theme = [appearanceName isEqual:NSAppearanceNameAqua] ? @"light" : @"dark";
-            for (NSString *category in @[@"General", @"Permissions", @"AI providers", @"Transcription", @"Live translation", @"Recording", @"Storage"]) {
+            for (NSString *category in @[@"General", @"Permissions", @"AI providers", @"Transcription", @"Live translation", @"Recording", @"Advanced"]) {
                 NSArray *providers = [category isEqual:@"AI providers"] ? @[@"opencode-zen", @"opencode-go", @"openrouter", @"openai"] : @[@"opencode-zen"];
                 for (NSString *provider in providers) {
                     [controller setValue:category forKey:@"category"]; [controller setValue:provider forKey:@"provider"];
@@ -496,6 +683,10 @@ int main(int argc, const char **argv) {
             microphonePermission = mic; audioPermission = audio;
             accessibilityPermission = ax; calendarPermission = calendar;
         });
+        verifyAdvancedSettings(controller, directory,
+            ^(NSDictionary *queue) { localQueueFixture = queue; },
+            ^NSString* { return localQueueActionCalled; },
+            ^NSInteger { return localQueueJob; });
 
         [controller setValue:@"General" forKey:@"category"];
         [controller buildPage];

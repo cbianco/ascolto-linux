@@ -1,6 +1,6 @@
 # 12: Advanced settings, cloud transcription and activity
 
-Status: ready-for-agent
+Status: done
 Blocked by: 09
 Spec: ../spec.md
 
@@ -15,3 +15,5 @@ Advanced holds keywords and two subpages with breadcrumbs: Cloud transcription, 
 - [ ] Recovery actions removed from the menu still have a home here or in the detail
 
 ## Comments
+
+The Activity subpage embeds the previous Activity view (English, two panes), not the compact list of board 08b. Waiting for the user to choose.

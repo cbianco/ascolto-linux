@@ -478,6 +478,26 @@ static NSString* menu_text(const char* text) {
             values[@"cloudRecap"] = @(snapshot.config.cloud_recap);
             values[@"tts"] = @(snapshot.config.recap_tts);
             values[@"busy"] = @(owner.sessionTransitionPending || owner.terminationPending);
+            /* The local transcription queue loses its menu entry: Settings >
+               Advanced > Activity keeps its state and recovery actions. */
+            values[@"localQueue"] = ^NSDictionary* {
+                AscoltoMenuController* current = weakSelf;
+                if (!current || !current.app->deferred_worker) return @{};
+                ascolto_deferred_snapshot_t queue = {0};
+                ascolto_deferred_snapshot(current.app->deferred_worker, &queue);
+                if (!queue.available) return @{};
+                return @{@"processing": @(queue.processing), @"queued": @(queue.queued_count),
+                    @"failed": @(queue.failed_count), @"model": @(queue.model_id), @"error": @(queue.error_code),
+                    @"cancel": @(queue.cancel_job_id), @"retry": @(queue.retry_job_id),
+                    @"progress": @(queue.total_frames > 0 ? 100.0 * queue.processed_frames / queue.total_frames : 0)};
+            };
+            values[@"localQueueAction"] = ^(NSString* action, NSNumber* job) {
+                AscoltoMenuController* current = weakSelf;
+                if (!current || !current.app->deferred_worker) return;
+                if ([action isEqual:@"cancel"]) ascolto_deferred_request_cancel(current.app->deferred_worker, job.longLongValue);
+                else ascolto_deferred_request_retry(current.app->deferred_worker, job.longLongValue);
+                [current rebuildMenu];
+            };
             values[@"microphonePermission"] = @(snapshot.microphone_permission);
             values[@"audioCapturePermission"] = @(snapshot.audio_capture_permission);
             values[@"accessibilityPermission"] = @(snapshot.accessibility_permission);

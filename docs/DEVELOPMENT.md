@@ -55,7 +55,9 @@ the saved model choice.
 selection, active-model removal protection, missing-model errors and cloud
 preference independence without network or speech weights. `make test-settings`
 renders catalog/download/retry/recording/unsupported/cloud states in light/dark,
-plus the redesigned Call shell in both appearances and both languages.
+plus the redesigned Call shell in both appearances and both languages. Italian
+previews of Advanced, Cloud transcription, the local queue recovery and the
+Activity subpage are written to `build/settings-previews/`.
 Preview hooks: `ASCOLTO_UI_LANGUAGE=it|en` pins the copy,
 `ASCOLTO_OPEN_SECTION=<section>` opens a window section on launch,
 `ASCOLTO_ONBOARDING_STEP=0…4` opens a wizard step and

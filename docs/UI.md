@@ -58,8 +58,11 @@ native GTK adapter, not a complete live GNOME Shell session.
 The menu bar stays short: state header, start/stop, `Traduzione live`, `Apri
 Ascolto`, the latest phrase, the local queue, Activity, Settings and Quit.
 Archive and permission recovery actions live in one submenu. One native app
-window contains Call, Activity & diagnostics, General, Permissions, AI providers,
-Transcription, Live translation, Recording, and Storage. Menu shortcuts select a
+window contains Call, General, Permissions, AI providers, Transcription, Live
+translation, Recording, and Advanced. Advanced holds the custom keywords and two
+breadcrumbed subpages: Cloud transcription and Activity & diagnostics for all
+calls. Settings configure only: no Settings page acts on the latest session.
+Menu shortcuts select a
 section of that same window. Call is the landing section and there is no Home
 destination; macOS remembers the last section while the window stays open.
 `ASCOLTO_OPEN_SECTION` and `ASCOLTO_ONBOARDING_STEP`
@@ -152,21 +155,26 @@ assets in `assets/chatgpt-logo*.svg` come from the
 
 ## Integrated task controls and storage feedback
 
-The native Transcription category now has On device and Cloud after calls tabs.
-Whistle remains the included default; Whisper large-v3-turbo Q5, Parakeet TDT v3
+The native Transcription category keeps the on-device model catalog and its
+language and speaker controls. Whistle remains the included default; Whisper
+large-v3-turbo Q5, Parakeet TDT v3
 and Qwen3-ASR 1.7B are optional verified downloads with explicit activation.
 The editable design document records this implemented control hierarchy. See
 [Local transcription model design](design/local-transcription-models.md) for
 download states, concise evidence-based copy and next-session selection.
 
 Transcription presents a dedicated OpenRouter transcription catalog, an explicit
-saved MIC/SYS audio upload checkbox, and an independent post-call automatic
-switch. Saving a model without consent never authorizes audio upload. Preview
-latest audio upload reports complete-channel duration and request count locally.
-The execution plan uses a calculated limit up to 4,096 requests and fails instead
+saved MIC/SYS audio upload consent, and an independent post-call automatic
+switch. These cloud controls live under Advanced > Cloud transcription; the
+automatic switch appears only after a model is chosen and upload is allowed.
+Saving a model without consent never authorizes audio upload. The execution plan
+uses a calculated limit up to 4,096 requests and fails instead
 of truncating a longer archive. The on-device engine choice stays independent of all cloud preferences.
 
-Storage exposes provisional recap, final recap and refreshable job status. Manual
+Recovery has no latest-session shortcut in Settings. Advanced > Activity &
+diagnostics lists all calls with retry, cancel and the diagnostic copy, and owns
+the local transcription queue's state, cancel and resume actions. Per-call
+recovery stays in the call detail. Manual
 menu recap shortcuts open this same native workflow surface so failures and result
 locations are visible. Cloud requests run in worker processes; closing the window
 cancels its worker. Startup and status refresh fail orphaned jobs only after a
@@ -211,7 +219,7 @@ thread when the detail opens.
 ## Activity and diagnostics
 
 The **Activity & diagnostics** section opens inside the shared app window from
-the main menu or Storage's **View activity…** action. Its call list includes empty sessions and a
+the main menu or from Advanced > Activity & diagnostics. Its call list includes empty sessions and a
 Needs attention filter. Overview keeps saved artifacts, outcome and recovery
 first; Technical details and Attempts expose provider/model snapshots, recorded
 events and attempt history. A newer failure does not hide a previous valid recap.
