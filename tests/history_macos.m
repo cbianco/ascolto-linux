@@ -28,11 +28,19 @@
 @property(nonatomic, strong) NSMenu *statusMenu;
 @property(nonatomic, strong) AscoltoOnboardingController *onboarding;
 @property(nonatomic, strong) AscoltoSettingsWindow *settingsWindow;
+@property(nonatomic, strong) NSPanel *quitConfirmPanel;
+@property(nonatomic, assign) BOOL quitConfirmationActive;
+@property(nonatomic, assign) BOOL terminationConfirmed;
+@property(nonatomic, copy) void (^requestTermination)(void);
 - (void)rebuildMenu;
 - (BOOL)applicationShouldHandleReopen:(NSApplication*)sender hasVisibleWindows:(BOOL)visible;
 - (void)showOnboarding;
 - (void)onShowOnboarding:(id)sender;
 - (void)prepareSettings;
+- (void)showQuitConfirmation;
+- (void)confirmQuitAction:(id)sender;
+- (void)cancelQuitAction:(id)sender;
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)sender;
 @end
 
 @interface AscoltoSettingsWindow (HistoryTesting)
@@ -3015,12 +3023,295 @@ static void verify_onboarding(AscoltoMenuController *controller,
   else unsetenv("ASCOLTO_UI_LANGUAGE");
 }
 
+static void render_menu_to_png(NSMenu *menu, NSString *directory, NSString *name) {
+  CGFloat width = 280;
+  CGFloat totalHeight = 12;
+  for (NSMenuItem *item in menu.itemArray) {
+    if (item.view) totalHeight += item.view.frame.size.height;
+    else if (item.isSeparatorItem) totalHeight += 9;
+    else totalHeight += 28;
+  }
+
+  NSWindow *host = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, width, totalHeight)
+                                               styleMask:NSWindowStyleMaskBorderless
+                                                 backing:NSBackingStoreBuffered
+                                                   defer:NO];
+  host.releasedWhenClosed = NO;
+  host.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+
+  AscoltoFillView *card = [[AscoltoFillView alloc] initWithFrame:NSMakeRect(0, 0, width, totalHeight)];
+  card.wantsLayer = YES;
+  card.fillColor = AscoltoTheme.card;
+  card.borderColor = AscoltoTheme.rule;
+  card.borderWidth = 1.0;
+  card.cornerRadius = 14.0;
+  card.topLeftOrigin = YES;
+  host.contentView = card;
+
+  [host layoutIfNeeded];
+
+  CGFloat curY = 6;
+  for (NSMenuItem *item in menu.itemArray) {
+    if (item.view) {
+      NSView *view = item.view;
+      item.view = nil;
+      [view removeFromSuperview];
+      [view removeConstraints:view.constraints];
+      view.translatesAutoresizingMaskIntoConstraints = YES;
+      view.autoresizingMask = 0;
+      [card addSubview:view];
+      [view setFrame:NSMakeRect(0, curY, width, view.frame.size.height)];
+      curY += view.frame.size.height;
+    } else if (item.isSeparatorItem) {
+      NSView *rule = [AscoltoTheme ruleView];
+      [card addSubview:rule];
+      rule.frame = NSMakeRect(14, curY + 4, width - 28, 1);
+      curY += 9;
+    } else {
+      BOOL hasCheck = (item.state == NSControlStateValueOn);
+      if (hasCheck) {
+        NSTextField *check = [NSTextField labelWithString:@"✓"];
+        check.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+        check.textColor = AscoltoTheme.ink;
+        [card addSubview:check];
+        check.frame = NSMakeRect(14, curY + 5, 16, 18);
+      }
+      CGFloat textX = 34;
+      NSTextField *title = [NSTextField labelWithString:item.title ?: @""];
+      title.font = [NSFont systemFontOfSize:13 weight:NSFontWeightRegular];
+      title.textColor = AscoltoTheme.ink;
+      [card addSubview:title];
+      title.frame = NSMakeRect(textX, curY + 5, 170, 18);
+
+      if (item.keyEquivalent.length) {
+        NSMutableString *keyStr = [NSMutableString string];
+        if (item.keyEquivalentModifierMask & NSEventModifierFlagControl) [keyStr appendString:@"⌃"];
+        if (item.keyEquivalentModifierMask & NSEventModifierFlagOption) [keyStr appendString:@"⌥"];
+        if (item.keyEquivalentModifierMask & NSEventModifierFlagShift) [keyStr appendString:@"⇧"];
+        if (item.keyEquivalentModifierMask & NSEventModifierFlagCommand || item.keyEquivalentModifierMask == 0) [keyStr appendString:@"⌘"];
+        [keyStr appendString:item.keyEquivalent.uppercaseString];
+
+        NSTextField *key = [NSTextField labelWithString:keyStr];
+        key.font = [NSFont systemFontOfSize:13 weight:NSFontWeightRegular];
+        key.textColor = AscoltoTheme.muted;
+        key.alignment = NSTextAlignmentRight;
+        [card addSubview:key];
+        key.frame = NSMakeRect(width - 70, curY + 5, 56, 18);
+      }
+      curY += 28;
+    }
+  }
+
+  [card displayIfNeeded];
+
+  NSBitmapImageRep *rep = [card bitmapImageRepForCachingDisplayInRect:card.bounds];
+  [card cacheDisplayInRect:card.bounds toBitmapImageRep:rep];
+  NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+  assert(png && [png writeToFile:[directory stringByAppendingPathComponent:name] atomically:YES]);
+  [host close];
+}
+
+static void verify_menu_and_quit(AscoltoMenuController *controller,
+                                 ascolto_live_app_t *app,
+                                 NSString *previewsDirectory) {
+  const char *previousLanguage = getenv("ASCOLTO_UI_LANGUAGE");
+  char savedLanguage[16] = {0};
+  if (previousLanguage)
+    snprintf(savedLanguage, sizeof(savedLanguage), "%s", previousLanguage);
+  setenv("ASCOLTO_UI_LANGUAGE", "it", 1);
+  AscoltoSetUILanguagePreference(@"it");
+
+  [[NSFileManager defaultManager] createDirectoryAtPath:previewsDirectory
+                            withIntermediateDirectories:YES
+                                             attributes:nil
+                                                  error:NULL];
+
+  /* 1. Ready state */
+  ascolto_config_t saved_config = app->config;
+  app->state = ASCOLTO_STATE_IDLE;
+  app->microphone_permission = ASCOLTO_PERMISSION_GRANTED;
+  app->audio_capture_permission = ASCOLTO_PERMISSION_GRANTED;
+  app->config.auto_trigger_mic = true;
+  app->config.live_translation = false;
+  ascolto_live_app_publish_snapshot(app);
+  [controller rebuildMenu];
+
+  NSMenuItem *startItem = find_action(controller.statusMenu, @selector(onToggleRecording:));
+  assert(startItem != nil && [startItem.title isEqualToString:@"Avvia registrazione"]);
+  assert([startItem.keyEquivalent isEqualToString:@"r"]);
+  assert(startItem.keyEquivalentModifierMask & NSEventModifierFlagCommand);
+
+  NSMenuItem *liveItem = find_action(controller.statusMenu, @selector(onToggleLiveTranslation:));
+  assert(liveItem != nil && [liveItem.title isEqualToString:@"Traduzione live"]);
+  assert([liveItem.keyEquivalent isEqualToString:@"l"]);
+  assert(liveItem.keyEquivalentModifierMask & NSEventModifierFlagCommand);
+  assert(!(liveItem.keyEquivalentModifierMask & NSEventModifierFlagOption));
+  assert(liveItem.state == NSControlStateValueOff);
+
+  NSMenuItem *openItem = find_action(controller.statusMenu, @selector(onOpenApp:));
+  assert(openItem != nil && [openItem.title isEqualToString:@"Apri Ascolto"]);
+  assert([openItem.keyEquivalent isEqualToString:@""]);
+
+  NSMenuItem *settingsItem = find_action(controller.statusMenu, @selector(onSettings:));
+  assert(settingsItem != nil && [settingsItem.title isEqualToString:@"Impostazioni…"]);
+  assert([settingsItem.keyEquivalent isEqualToString:@","]);
+
+  NSMenuItem *quitItem = find_action(controller.statusMenu, @selector(onQuit:));
+  assert(quitItem != nil && [quitItem.title isEqualToString:@"Esci da Ascolto"]);
+  assert([quitItem.keyEquivalent isEqualToString:@"q"]);
+
+  /* Acceptance criterion 3: No global hotkeys - removed items verification */
+  assert(!find_action(controller.statusMenu, @selector(onOpenLastTranscript:)));
+  assert(!find_action(controller.statusMenu, @selector(onRunRecap:)));
+  assert(!find_action(controller.statusMenu, @selector(onCancelLocalTranscription:)));
+  assert(!find_action(controller.statusMenu, @selector(onActivity:)));
+
+  render_menu_to_png(controller.statusMenu, previewsDirectory, @"10_Menu_bar_-_pronta.png");
+
+  /* 2. Acceptance criterion 1: Missing required permission is the highlighted entry */
+  /* Case A: System audio missing */
+  app->audio_capture_permission = ASCOLTO_PERMISSION_NOT_DETERMINED;
+  app->microphone_permission = ASCOLTO_PERMISSION_GRANTED;
+  ascolto_live_app_publish_snapshot(app);
+  [controller rebuildMenu];
+
+  NSMenuItem *headerItem = controller.statusMenu.itemArray.firstObject;
+  assert(headerItem && headerItem.view);
+  assert(view_contains_text(headerItem.view, @"Setup incompleto"));
+  assert(view_contains_text(headerItem.view, @"Registra solo il microfono"));
+
+  NSMenuItem *missingSysItem = find_action(controller.statusMenu, @selector(onRequestSysAudioPermission:));
+  assert(missingSysItem != nil && [missingSysItem.identifier isEqualToString:@"missingPermissionItem"]);
+  assert(missingSysItem.view != nil);
+  NSButton *missingSysBtn = (NSButton *)view_with_identifier(missingSysItem.view, @"missingPermissionButton");
+  assert(missingSysBtn != nil && [missingSysBtn.attributedTitle.string containsString:@"Consenti audio di sistema"]);
+
+  render_menu_to_png(controller.statusMenu, previewsDirectory, @"10_Menu_bar_-_setup_incompleto.png");
+
+  /* Case B: Microphone missing */
+  app->microphone_permission = ASCOLTO_PERMISSION_NOT_DETERMINED;
+  ascolto_live_app_publish_snapshot(app);
+  [controller rebuildMenu];
+  NSMenuItem *missingMicItem = find_action(controller.statusMenu, @selector(onMicrophonePrivacy:));
+  assert(missingMicItem != nil && [missingMicItem.identifier isEqualToString:@"missingPermissionItem"]);
+  assert(missingMicItem.view != nil);
+  NSButton *missingMicBtn = (NSButton *)view_with_identifier(missingMicItem.view, @"missingPermissionButton");
+  assert(missingMicBtn != nil && [missingMicBtn.attributedTitle.string containsString:@"Consenti microfono"]);
+
+  /* 3. Recording state */
+  app->state = ASCOLTO_STATE_RECORDING;
+  app->microphone_permission = ASCOLTO_PERMISSION_GRANTED;
+  app->audio_capture_permission = ASCOLTO_PERMISSION_GRANTED;
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  app->session_start_epoch_s = (double)now.tv_sec + (double)now.tv_nsec / 1e9 - 754.0; // 12:34
+  snprintf(app->call_meta.calendar_title, sizeof(app->call_meta.calendar_title), "Design review");
+  app->config.live_translation = true;
+  ascolto_live_app_publish_snapshot(app);
+  [controller rebuildMenu];
+
+  headerItem = controller.statusMenu.itemArray.firstObject;
+  assert(headerItem && headerItem.view);
+  assert(view_contains_text(headerItem.view, @"In registrazione · 12:34"));
+  assert(view_contains_text(headerItem.view, @"Design review"));
+
+  NSMenuItem *pauseItem = find_action(controller.statusMenu, @selector(onTogglePause:));
+  assert(pauseItem != nil && [pauseItem.title isEqualToString:@"Pausa"]);
+
+  NSMenuItem *stopItem = find_action(controller.statusMenu, @selector(onStopRecording:));
+  assert(stopItem != nil && [stopItem.title isEqualToString:@"Termina registrazione"]);
+  assert([stopItem.keyEquivalent isEqualToString:@"r"]);
+
+  liveItem = find_action(controller.statusMenu, @selector(onToggleLiveTranslation:));
+  assert(liveItem != nil && liveItem.state == NSControlStateValueOn);
+  assert([liveItem.keyEquivalent isEqualToString:@"l"]);
+  assert(liveItem.keyEquivalentModifierMask & NSEventModifierFlagCommand);
+
+  NSMenuItem *panelItem = find_action(controller.statusMenu, @selector(onShowLivePanel:));
+  assert(panelItem != nil && [panelItem.title isEqualToString:@"Mostra pannello live"]);
+  assert([panelItem.keyEquivalent isEqualToString:@"l"]);
+  assert((panelItem.keyEquivalentModifierMask & NSEventModifierFlagOption) &&
+         (panelItem.keyEquivalentModifierMask & NSEventModifierFlagCommand));
+
+  render_menu_to_png(controller.statusMenu, previewsDirectory, @"10_Menu_bar_-_in_registrazione.png");
+
+  /* 4. Acceptance criterion 2: Cancel is default on quit; confirmed quit drains audio.
+   * While recording, the first request is refused and asks instead. */
+  assert([controller applicationShouldTerminate:NSApp] == NSTerminateCancel);
+  assert(controller.quitConfirmPanel != nil && controller.quitConfirmationActive == YES);
+
+  NSView *quitContent = controller.quitConfirmPanel.contentView;
+  assert(quitContent != nil);
+  assert(view_contains_text(quitContent, @"Stai registrando. Terminare e uscire?"));
+  assert(view_contains_text(quitContent, @"«Design review» · 12:34"));
+  /* An untitled call shows only its time, never a placeholder title. */
+  assert(view_contains_text(quitContent, @"L’audio viene salvato prima di chiudere."));
+
+  NSButton *cancelQuit = (NSButton *)view_with_identifier(quitContent, @"cancelQuit");
+  NSButton *confirmQuit = (NSButton *)view_with_identifier(quitContent, @"confirmQuit");
+  assert(cancelQuit != nil && confirmQuit != nil);
+  assert([cancelQuit.title isEqualToString:@"Annulla"]);
+  assert([confirmQuit.title isEqualToString:@"Termina ed esci"]);
+  assert([cancelQuit.keyEquivalent isEqualToString:@"\r"]); /* Cancel is default! */
+
+  /* Capture quit confirmation preview */
+  [quitContent layoutSubtreeIfNeeded];
+  NSBitmapImageRep *quitRep = [quitContent bitmapImageRepForCachingDisplayInRect:quitContent.bounds];
+  [quitContent cacheDisplayInRect:quitContent.bounds toBitmapImageRep:quitRep];
+  NSData *quitPNG = [quitRep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+  assert(quitPNG && [quitPNG writeToFile:[previewsDirectory stringByAppendingPathComponent:@"10_Menu_bar_-_conferma_uscita.png"] atomically:YES]);
+
+  /* Test Cancel behavior: quit cancelled, recording continues */
+  [cancelQuit performClick:nil];
+  pump_run_loop(0.1);
+  assert(controller.quitConfirmationActive == NO);
+  assert(app->state == ASCOLTO_STATE_RECORDING);
+
+  /* Test Confirmed Quit behavior: drains audio before closing artifacts */
+  [controller showQuitConfirmation];
+  assert(controller.quitConfirmationActive == YES);
+  confirmQuit = (NSButton *)view_with_identifier(controller.quitConfirmPanel.contentView, @"confirmQuit");
+  __block NSApplicationTerminateReply reply = NSTerminateCancel;
+  __weak id weakController = controller;
+  controller.requestTermination = ^{ reply = [weakController applicationShouldTerminate:NSApp]; };
+  [confirmQuit performClick:nil];
+  pump_run_loop(0.2);
+  assert(reply == NSTerminateLater);
+  assert(controller.quitConfirmationActive == NO);
+  assert(controller.terminationConfirmed == YES);
+  dispatch_sync([controller valueForKey:@"sessionQueue"], ^{});
+  [controller setValue:@NO forKey:@"terminationPending"];
+  [controller setValue:@NO forKey:@"terminationConfirmed"];
+
+  /* Clean up test state */
+  app->state = ASCOLTO_STATE_IDLE;
+  app->config = saved_config;
+  ascolto_config_save(&app->config, NULL);
+  ascolto_db_t *cfg_db = NULL;
+  if (!ascolto_storage_open(app->config.config_path, &cfg_db)) {
+    ascolto_storage_set(cfg_db, "auto_monitoring", saved_config.auto_trigger_mic ? "1" : "0");
+    ascolto_storage_set(cfg_db, "save_audio", saved_config.save_audio ? "1" : "0");
+    ascolto_db_close(cfg_db);
+  }
+  app->call_meta.calendar_title[0] = '\0';
+  ascolto_live_app_publish_snapshot(app);
+  [controller rebuildMenu];
+
+  if (savedLanguage[0]) setenv("ASCOLTO_UI_LANGUAGE", savedLanguage, 1);
+  else unsetenv("ASCOLTO_UI_LANGUAGE");
+}
+
 int main(int argc, const char **argv) {
   @autoreleasepool {
     /* Preview files are not source artifacts. */
     NSString *panelPreviews = @"build/panel-previews";
+    NSString *menuPreviews = @"build/menu-previews";
     (void)argc; (void)argv;
     [[NSFileManager defaultManager] createDirectoryAtPath:panelPreviews
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:NULL];
+    [[NSFileManager defaultManager] createDirectoryAtPath:menuPreviews
                               withIntermediateDirectories:YES
                                                attributes:nil
                                                     error:NULL];
@@ -3132,11 +3423,13 @@ int main(int argc, const char **argv) {
           [[NSMenu alloc] initWithTitle:@"History regression"];
       controller.statusMenu.autoenablesItems = NO;
       [controller rebuildMenu];
-      NSMenuItem *open =
-          find_action(controller.statusMenu, @selector(onOpenLastTranscript:));
-      NSMenuItem *recap =
-          find_action(controller.statusMenu, @selector(onRunRecap:));
-      assert(open && open.enabled && recap && recap.enabled);
+      NSMenuItem *start =
+          find_action(controller.statusMenu, @selector(onToggleRecording:));
+      NSMenuItem *settings =
+          find_action(controller.statusMenu, @selector(onSettings:));
+      assert(start && start.enabled && settings && settings.enabled);
+      assert(!find_action(controller.statusMenu, @selector(onOpenLastTranscript:)));
+      assert(!find_action(controller.statusMenu, @selector(onRunRecap:)));
       [controller performSelector:@selector(onActivity:) withObject:nil];
       AscoltoSettingsWindow* mainWindow=[controller valueForKey:@"settingsWindow"];
       NSWindow* original=mainWindow.window;
@@ -3341,6 +3634,7 @@ int main(int argc, const char **argv) {
         verify_live_panel(controller, &app, panelPreviews);
         verify_live_panel_search(controller, &app, panelPreviews);
         verify_onboarding(controller, mainWindow, &app, @"build/onboarding-previews");
+        verify_menu_and_quit(controller, &app, menuPreviews);
       }
       controller.app = NULL;
       /* A changed future output directory must not hide an existing archive
@@ -3398,6 +3692,9 @@ int main(int argc, const char **argv) {
          "translation and original, paused auto-follow, Escape/close PASS; "
          "build/panel-previews/search.png written");
     puts("Onboarding: 3-step wizard (welcome, permissions with system-audio consequence, live translation), AI and ready steps gone, and reopened from General PASS; build/onboarding-previews/ written");
+    puts("Menu bar and quit: clean 280px menu with status dot, missing required "
+         "permission highlighted entry, ⌘L/⌥⌘L translation actions, quit confirmation "
+         "card with Cancel default and audio drain PASS; build/menu-previews/ written");
   }
   return 0;
 }

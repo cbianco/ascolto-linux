@@ -55,9 +55,13 @@ native GTK adapter, not a complete live GNOME Shell session.
 
 ## Settings and AI providers
 
-The menu bar stays short: state header, start/stop, `Traduzione live`, `Apri
-Ascolto`, the latest phrase, the local queue, Activity, Settings and Quit.
-Archive and permission recovery actions live in one submenu. One native app
+The menu bar stays short: state header, recording controls, `Traduzione live`
+(Command-L), the live panel (Option-Command-L), `Apri Ascolto`, Settings and
+Quit; shortcuts work only while the menu is open, never globally. A missing
+required permission is the highlighted entry. Quitting while recording asks
+first, with Cancel as the default; the confirmed quit drains audio before closing
+artifacts. Recovery actions live in the call detail and under Settings >
+Advanced. One native app
 window contains Call, General, Permissions, AI providers, Transcription, Live
 translation, Recording, and Advanced. Advanced holds the custom keywords and two
 breadcrumbed subpages: Cloud transcription and Activity & diagnostics for all

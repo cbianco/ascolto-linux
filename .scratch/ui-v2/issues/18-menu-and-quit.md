@@ -1,6 +1,6 @@
 # 18: Shorter menu and quit confirmation
 
-Status: ready-for-agent
+Status: done
 Blocked by: 08, 12
 Spec: ../spec.md
 

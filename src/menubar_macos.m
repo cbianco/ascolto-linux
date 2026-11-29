@@ -20,6 +20,33 @@ static NSString* menu_text(const char* text) {
 }
 
 
+@interface AscoltoStatusDotView : NSView
+@property (nonatomic, strong) NSColor* dotColor;
+@end
+
+@implementation AscoltoStatusDotView
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    if (!self.dotColor) return;
+    [self.dotColor setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:self.bounds] fill];
+}
+@end
+
+@interface AscoltoQuitConfirmPanel : NSPanel
+@property (nonatomic, weak) id quitTarget;
+@end
+
+@implementation AscoltoQuitConfirmPanel
+- (void)cancelOperation:(id)sender {
+    if ([self.quitTarget respondsToSelector:@selector(cancelQuitAction:)]) {
+        [self.quitTarget performSelector:@selector(cancelQuitAction:) withObject:sender];
+    } else {
+        [super cancelOperation:sender];
+    }
+}
+@end
+
 @interface AscoltoMenuController : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @property (nonatomic, assign) ascolto_live_app_t* app;
 @property (nonatomic, assign) ascolto_macos_capture_t** capture;
@@ -45,10 +72,23 @@ static NSString* menu_text(const char* text) {
 @property (nonatomic, strong) AscoltoOnboardingController* onboarding;
 @property (nonatomic, strong) NSDictionary* settingsMenus;
 @property (nonatomic, assign) BOOL statusMenuTracking;
+@property (nonatomic, strong) NSPanel* quitConfirmPanel;
+@property (nonatomic, assign) BOOL quitConfirmationActive;
+@property (nonatomic, assign) BOOL terminationConfirmed;
+/* The test substitutes this: terminating for real would end its process. */
+@property (nonatomic, copy) void (^requestTermination)(void);
 
 @end
 
 @implementation AscoltoMenuController
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _sessionQueue = dispatch_queue_create("com.cristianbianco.ascolto.session-actions", DISPATCH_QUEUE_SERIAL);
+    }
+    return self;
+}
 
 - (instancetype)initWithApp:(ascolto_live_app_t*)app {
     self = [super init];
@@ -180,7 +220,7 @@ static NSString* menu_text(const char* text) {
 
 - (void)rebuildMenu {
     [_statusMenu removeAllItems];
-    _statusMenu.minimumWidth = 320;
+    _statusMenu.minimumWidth = 280;
 
     ascolto_live_snapshot_t snapshot;
     ascolto_live_app_read_snapshot(_app, &snapshot);
@@ -191,33 +231,53 @@ static NSString* menu_text(const char* text) {
         if (!strcmp(localModels.models[i].id, localModels.selected)) selectedModel = &localModels.models[i];
     ascolto_app_state_t st = snapshot.state;
     BOOL deferred = _app->deferred_worker != NULL;
-    ascolto_deferred_snapshot_t queue = {0};
-    ascolto_deferred_snapshot(_app->deferred_worker, &queue);
     BOOL modelLoading = !deferred && localModels.loading[0] != 0;
     BOOL modelChecking = !deferred && selectedModel && selectedModel->state == ASCOLTO_MODEL_CHECKING;
     BOOL pending = _sessionTransitionPending || st == ASCOLTO_STATE_STOPPING || modelLoading;
-    BOOL recording = st == ASCOLTO_STATE_RECORDING;
+    BOOL recording = (st == ASCOLTO_STATE_RECORDING);
+    BOOL paused = (st == ASCOLTO_STATE_PAUSED);
+
+    BOOL micGranted = (snapshot.microphone_permission == ASCOLTO_PERMISSION_GRANTED);
+    BOOL audioCaptureGranted = (snapshot.audio_capture_permission == ASCOLTO_PERMISSION_GRANTED);
+    BOOL permissionMissing = (!micGranted || !audioCaptureGranted);
 
     /* Header: state first, details second. */
     NSString* heading = ASTR(@"Ready for a call");
     NSString* subtitle = snapshot.config.live_translation ? ASTR(@"Live translation active")
                         : snapshot.config.auto_trigger_mic ? ASTR(@"Automatic monitoring is on") : ASTR(@"Start manually");
-    if (st == ASCOLTO_STATE_PAUSED) {
-        heading = ASTR(@"Pause") == nil ? @"Paused" : @"Paused";
-        subtitle = ASTR(@"Start manually");
+    NSColor* dotColor = [NSColor colorWithSRGBRed:46.0/255.0 green:125.0/255.0 blue:79.0/255.0 alpha:1.0];
+
+    if (permissionMissing && !recording && !paused && !pending) {
+        heading = ASTR(@"Setup incomplete");
+        if (!audioCaptureGranted && micGranted) {
+            subtitle = ASTR(@"Records only the microphone");
+        } else if (!micGranted && audioCaptureGranted) {
+            subtitle = ASTR(@"Microphone required to record");
+        } else {
+            subtitle = ASTR(@"Microphone and system audio are missing.");
+        }
+        dotColor = [NSColor colorWithSRGBRed:178.0/255.0 green:106.0/255.0 blue:0.0/255.0 alpha:1.0];
     }
+
+    if (paused) {
+        heading = ASTR(@"Paused");
+        subtitle = ASTR(@"Start manually");
+        dotColor = [NSColor colorWithSRGBRed:178.0/255.0 green:106.0/255.0 blue:0.0/255.0 alpha:1.0];
+    }
+
     if (recording) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
-        double elapsed = (double)now.tv_sec + (double)now.tv_nsec / 1e9 - snapshot.session_start_s;
-        unsigned long seconds = (unsigned long)MAX(0.0, elapsed);
+        double elapsed = snapshot.session_start_s > 0
+            ? MAX(0.0, (double)now.tv_sec + (double)now.tv_nsec / 1e9 - snapshot.session_start_s) : 0;
+        unsigned long seconds = (unsigned long)elapsed;
         heading = [NSString stringWithFormat:ASTR(@"In call · %@"), [NSString stringWithFormat:@"%02lu:%02lu", seconds / 60, seconds % 60]];
         NSString* callTitle = snapshot.call_meta.calendar_title[0] ? menu_text(snapshot.call_meta.calendar_title)
                              : snapshot.call_meta.window_title[0] ? menu_text(snapshot.call_meta.window_title) : nil;
-        subtitle = callTitle.length ? callTitle : ASTR(@"Live translation active");
-        if (snapshot.config.live_translation)
-            subtitle = [NSString stringWithFormat:@"%@ · %@", ASTR(@"Live translation"), @"English → Italian"];
+        subtitle = callTitle.length ? callTitle : (snapshot.config.live_translation ? ASTR(@"Live translation active") : @"");
+        dotColor = [NSColor colorWithSRGBRed:179.0/255.0 green:38.0/255.0 blue:30.0/255.0 alpha:1.0];
     }
+
     if (pending) {
         if (_recordingTransitionPending || st == ASCOLTO_STATE_STOPPING) {
             heading = st == ASCOLTO_STATE_STOPPING || recording ? @"Saving session…" : (deferred ? @"Starting recording…" : @"Starting transcription…");
@@ -225,141 +285,179 @@ static NSString* menu_text(const char* text) {
         } else {
             heading = @"Updating settings…";
         }
+        dotColor = [NSColor colorWithSRGBRed:100.0/255.0 green:118.0/255.0 blue:109.0/255.0 alpha:1.0];
     }
+
     if (modelLoading) {
         heading = @"Starting transcription…";
         subtitle = selectedModel ? menu_text(selectedModel->message) : @"Loading the selected model…";
+        dotColor = [NSColor colorWithSRGBRed:100.0/255.0 green:118.0/255.0 blue:109.0/255.0 alpha:1.0];
     } else if (modelChecking && st == ASCOLTO_STATE_IDLE) {
         heading = @"Checking selected model…";
         subtitle = @"Verifying downloaded files before transcription can start";
+        dotColor = [NSColor colorWithSRGBRed:100.0/255.0 green:118.0/255.0 blue:109.0/255.0 alpha:1.0];
     }
+
     if (!deferred && localModels.error[0] && !pending && !modelChecking) {
         heading = @"Local transcription needs attention";
         subtitle = menu_text(localModels.error);
+        dotColor = [NSColor colorWithSRGBRed:178.0/255.0 green:106.0/255.0 blue:0.0/255.0 alpha:1.0];
     }
     if (snapshot.settings_error && !pending) {
         heading = @"Settings could not be saved";
         subtitle = @"Previous settings kept. Review database permissions.";
+        dotColor = [NSColor colorWithSRGBRed:178.0/255.0 green:106.0/255.0 blue:0.0/255.0 alpha:1.0];
     }
     if (snapshot.storage_error && !pending) {
         heading = deferred ? @"Recording storage failed" : @"Transcript storage failed";
         subtitle = @"Local files retained. Review storage before starting another call.";
+        dotColor = [NSColor colorWithSRGBRed:178.0/255.0 green:106.0/255.0 blue:0.0/255.0 alpha:1.0];
     }
+
     NSMenuItem* header = [[NSMenuItem alloc] initWithTitle:heading action:nil keyEquivalent:@""];
-    NSView* headerView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 320, 64)];
-    NSButton* mark = [[NSButton alloc] initWithFrame:NSMakeRect(12, 20, 30, 30)];
-    mark.bordered = NO;
-    mark.title = @"";
-    mark.image = ascolto_status_icon(recording && !pending, st == ASCOLTO_STATE_PAUSED, pending);
-    mark.imagePosition = NSImageOnly;
-    mark.enabled = NO;
-    [headerView addSubview:mark];
-    if (recording && !pending) {
-        AscoltoRecordingBadge* badge = [[AscoltoRecordingBadge alloc] initWithFrame:mark.bounds];
-        [mark addSubview:badge];
-    }
+    AscoltoFillView* headerView = [[AscoltoFillView alloc] initWithFrame:NSMakeRect(0, 0, 280, 50)];
+    headerView.wantsLayer = YES;
+    headerView.topLeftOrigin = YES;
+    headerView.fillColor = NSColor.clearColor;
+    AscoltoStatusDotView* dot = [[AscoltoStatusDotView alloc] initWithFrame:NSMakeRect(14, 17, 10, 10)];
+    dot.dotColor = dotColor;
+    [headerView addSubview:dot];
+
     NSTextField* title = [NSTextField labelWithString:heading];
-    title.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
-    title.frame = NSMakeRect(52, 34, 256, 21);
+    title.font = [NSFont systemFontOfSize:14.5 weight:NSFontWeightSemibold];
+    title.textColor = AscoltoTheme.ink;
+    title.frame = NSMakeRect(34, 13, 236, 18);
     [headerView addSubview:title];
+
     NSTextField* caption = [NSTextField labelWithString:subtitle];
-    caption.font = [NSFont systemFontOfSize:11];
-    caption.textColor = NSColor.secondaryLabelColor;
+    caption.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
+    caption.textColor = AscoltoTheme.muted;
     caption.lineBreakMode = NSLineBreakByTruncatingTail;
-    caption.frame = NSMakeRect(52, 13, 256, 18);
+    caption.frame = NSMakeRect(34, 31, 236, 16);
     caption.toolTip = subtitle;
     [headerView addSubview:caption];
+
     header.view = headerView;
     [_statusMenu addItem:header];
+
+    /* Missing required permission is the highlighted entry */
+    if (permissionMissing && !recording && !paused && !pending) {
+        NSString* permTitle = nil;
+        SEL permAction = NULL;
+        if (!micGranted) {
+            permTitle = ASTR(@"Allow microphone…");
+            permAction = @selector(onMicrophonePrivacy:);
+        } else {
+            permTitle = ASTR(@"Allow system audio…");
+            permAction = @selector(onRequestSysAudioPermission:);
+        }
+        NSMenuItem* permItem = [[NSMenuItem alloc] initWithTitle:permTitle action:permAction keyEquivalent:@""];
+        permItem.target = self;
+        permItem.identifier = @"missingPermissionItem";
+
+        AscoltoFillView* permView = [[AscoltoFillView alloc] initWithFrame:NSMakeRect(0, 0, 280, 36)];
+        permView.topLeftOrigin = YES;
+        permView.fillColor = NSColor.clearColor;
+
+        AscoltoFillView* pill = [[AscoltoFillView alloc] initWithFrame:NSMakeRect(6, 2, 268, 32)];
+        pill.topLeftOrigin = YES;
+        pill.fillColor = [AscoltoTheme toneFill:AscoltoToneOptional];
+        pill.cornerRadius = 8.0;
+        [permView addSubview:pill];
+
+        NSTextField* label = [NSTextField labelWithString:permTitle];
+        label.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+        label.textColor = [AscoltoTheme toneInk:AscoltoToneOptional];
+        label.frame = NSMakeRect(12, 7, 244, 18);
+        [pill addSubview:label];
+
+        NSButton* button = [NSButton buttonWithTitle:@"" target:self action:permAction];
+        button.frame = NSMakeRect(6, 2, 268, 32);
+        button.bordered = NO;
+        button.transparent = YES;
+        button.identifier = @"missingPermissionButton";
+        button.toolTip = permTitle;
+        button.accessibilityLabel = permTitle;
+        NSAttributedString* attrTitle = [[NSAttributedString alloc] initWithString:permTitle attributes:@{
+            NSForegroundColorAttributeName: [AscoltoTheme toneInk:AscoltoToneOptional],
+            NSFontAttributeName: [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold],
+        }];
+        button.attributedTitle = attrTitle;
+        [permView addSubview:button];
+        permItem.view = permView;
+        [_statusMenu addItem:permItem];
+    }
+
     [_statusMenu addItem:[NSMenuItem separatorItem]];
 
-    /* Frequent actions only. */
-    if (st == ASCOLTO_STATE_RECORDING || st == ASCOLTO_STATE_STOPPING) {
-        NSMenuItem* stopItem = [self itemWithTitle:deferred ? @"Stop recording" : @"Stop transcription" action:@selector(onToggleRecording:) key:@"r"];
-        if (st == ASCOLTO_STATE_STOPPING) stopItem.title = @"Finishing session…";
-        stopItem.attributedTitle = [[NSAttributedString alloc] initWithString:stopItem.title attributes:@{NSForegroundColorAttributeName: NSColor.systemRedColor}];
-        stopItem.enabled = !_sessionTransitionPending && st != ASCOLTO_STATE_STOPPING;
+    /* Recording controls */
+    if (recording) {
+        NSMenuItem* pauseItem = [self itemWithTitle:ASTR(@"Pause") action:@selector(onTogglePause:) key:@""];
+        [_statusMenu addItem:pauseItem];
+        NSMenuItem* stopItem = [self itemWithTitle:ASTR(@"Stop recording") action:@selector(onStopRecording:) key:@"r"];
+        stopItem.keyEquivalent = @"r";
+        stopItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+        stopItem.enabled = !_sessionTransitionPending;
         [_statusMenu addItem:stopItem];
+        [_statusMenu addItem:[NSMenuItem separatorItem]];
+    } else if (paused) {
+        NSMenuItem* resumeItem = [self itemWithTitle:ASTR(@"Resume") action:@selector(onTogglePause:) key:@""];
+        [_statusMenu addItem:resumeItem];
+        NSMenuItem* stopItem = [self itemWithTitle:ASTR(@"Stop recording") action:@selector(onStopRecording:) key:@"r"];
+        stopItem.keyEquivalent = @"r";
+        stopItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+        stopItem.enabled = !_sessionTransitionPending;
+        [_statusMenu addItem:stopItem];
+        [_statusMenu addItem:[NSMenuItem separatorItem]];
+    } else if (st == ASCOLTO_STATE_STOPPING) {
+        NSMenuItem* stopItem = [self itemWithTitle:@"Finishing session…" action:nil key:@"r"];
+        stopItem.keyEquivalent = @"r";
+        stopItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+        stopItem.enabled = NO;
+        [_statusMenu addItem:stopItem];
+        [_statusMenu addItem:[NSMenuItem separatorItem]];
     } else {
-        NSMenuItem* startItem = [self itemWithTitle:deferred ? ASTR(@"Start recording") : ASTR(@"Start transcription") action:@selector(onToggleRecording:) key:@"r"];
-        if (_sessionTransitionPending || modelLoading) startItem.title = deferred ? @"Starting recording…" : @"Starting transcription…";
+        NSMenuItem* startItem = [self itemWithTitle:ASTR(@"Start recording") action:@selector(onToggleRecording:) key:@"r"];
+        startItem.keyEquivalent = @"r";
+        startItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+        if (_sessionTransitionPending || modelLoading) startItem.title = @"Starting recording…";
         else if (modelChecking) startItem.title = @"Checking selected model…";
         startItem.enabled = !pending && !modelChecking;
         [_statusMenu addItem:startItem];
     }
 
+    /* Live translation */
     NSMenuItem* liveItem = [self itemWithTitle:ASTR(@"Live translation") action:@selector(onToggleLiveTranslation:) key:@"l"];
-    liveItem.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
+    liveItem.keyEquivalent = @"l";
+    liveItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
     liveItem.state = snapshot.config.live_translation ? NSControlStateValueOn : NSControlStateValueOff;
     [_statusMenu addItem:liveItem];
     if (snapshot.config.live_translation) {
-        [_statusMenu addItem:[self itemWithTitle:ASTR(@"Show translation panel") action:@selector(onShowLivePanel:) key:@""]];
+        NSMenuItem* panelItem = [self itemWithTitle:ASTR(@"Show live panel") action:@selector(onShowLivePanel:) key:@"l"];
+        panelItem.keyEquivalent = @"l";
+        panelItem.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
+        [_statusMenu addItem:panelItem];
     }
 
-    NSMenuItem* openItem = [self itemWithTitle:ASTR(@"Open Ascolto") action:@selector(onOpenApp:) key:@"0"];
+    [_statusMenu addItem:[NSMenuItem separatorItem]];
+
+    /* Window */
+    NSMenuItem* openItem = [self itemWithTitle:ASTR(@"Open Ascolto") action:@selector(onOpenApp:) key:@""];
     [_statusMenu addItem:openItem];
+
+    /* Settings */
+    NSMenuItem* settingsItem = [self itemWithTitle:ASTR(@"Settings…") action:@selector(onSettings:) key:@","];
+    settingsItem.keyEquivalent = @",";
+    settingsItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+    [_statusMenu addItem:settingsItem];
+
     [_statusMenu addItem:[NSMenuItem separatorItem]];
 
-    /* Latest phrase */
-    NSMenuItem* phraseLabel = [self itemWithTitle:ASTR(@"Latest phrase") action:nil key:@""];
-    phraseLabel.enabled = NO;
-    [_statusMenu addItem:phraseLabel];
-    NSString* phrase = nil;
-    if (deferred) {
-        phrase = @"Transcription: Runs locally after the call";
-    } else if (snapshot.last_speaker[0] != '\0') {
-        phrase = [NSString stringWithFormat:@"%@ [%@]: %@", @"Latest phrase", menu_text(snapshot.last_speaker), menu_text(snapshot.last_utterance_text)];
-    } else if (snapshot.last_utterance_text[0]) {
-        phrase = menu_text(snapshot.last_utterance_text);
-    }
-    if (phrase.length > 70) phrase = [[phrase substringToIndex:67] stringByAppendingString:@"..."];
-    NSMenuItem* phraseItem = [self itemWithTitle:phrase ?: @"—" action:nil key:@""];
-    phraseItem.enabled = NO;
-    phraseItem.toolTip = phrase;
-    [_statusMenu addItem:phraseItem];
-    [_statusMenu addItem:[NSMenuItem separatorItem]];
-
-    /* Local queue */
-    if (deferred) {
-        NSString* queueTitle = ASTR(@"Local transcription");
-        if (!queue.available) queueTitle = [queueTitle stringByAppendingString: @" · Unavailable"];
-        else if (queue.processing) queueTitle = [NSString stringWithFormat:@"%@ · %.0f%%", queueTitle, queue.total_frames > 0 ? 100.0 * queue.processed_frames / queue.total_frames : 0];
-        else if (queue.queued_count > 0) queueTitle = [queueTitle stringByAppendingString:@" · Queued"];
-        else if (queue.retry_job_id > 0) queueTitle = [queueTitle stringByAppendingString:@" · Needs attention"];
-        NSMenuItem* queueRoot = [self itemWithTitle:queueTitle action:nil key:@""];
-        NSMenu* queueMenu = [[NSMenu alloc] initWithTitle:@"Local transcription"];
-        queueMenu.autoenablesItems = NO;
-        NSMenuItem* counts = [self itemWithTitle:[NSString stringWithFormat:@"%d queued · %d failed", queue.queued_count, queue.failed_count] action:nil key:@""];
-        counts.enabled = NO; [queueMenu addItem:counts];
-        if (queue.job_id > 0) {
-            NSString* jobTitle = [NSString stringWithFormat:@"Job %lld · %@", (long long)queue.job_id, menu_text(queue.model_id)];
-            NSMenuItem* job = [self itemWithTitle:jobTitle action:nil key:@""];
-            job.enabled = NO; [queueMenu addItem:job];
-        }
-        if (queue.error_code[0]) {
-            NSString* message = [menu_text(queue.error_code) stringByReplacingOccurrencesOfString:@"_" withString:@" "];
-            NSMenuItem* error = [self itemWithTitle:message action:nil key:@""];
-            error.enabled = NO; [queueMenu addItem:error];
-        }
-        [queueMenu addItem:[NSMenuItem separatorItem]];
-        NSMenuItem* cancel = [self itemWithTitle:@"Cancel local transcription" action:@selector(onCancelLocalTranscription:) key:@""];
-        cancel.representedObject = @(queue.cancel_job_id);
-        cancel.enabled = queue.available && queue.cancel_job_id > 0 && !_terminationPending;
-        [queueMenu addItem:cancel];
-        NSMenuItem* retry = [self itemWithTitle:@"Resume latest local transcription" action:@selector(onRetryLocalTranscription:) key:@""];
-        retry.representedObject = @(queue.retry_job_id);
-        retry.enabled = queue.available && queue.retry_job_id > 0 && !_terminationPending;
-        [queueMenu addItem:retry];
-        queueRoot.submenu = queueMenu;
-        [_statusMenu addItem:queueRoot];
-    }
-
-    NSMenuItem* activityItem = [self itemWithTitle:ASTR(@"Activity & diagnostics") action:@selector(onActivity:) key:@""];
-    [_statusMenu addItem:activityItem];
-    if (_settingsWindow.attentionCount > 0) {
-        NSMenuItem* attention = [self itemWithTitle:[NSString stringWithFormat:@"%ld calls need attention…", (long)_settingsWindow.attentionCount] action:@selector(onActivity:) key:@""];
-        [_statusMenu addItem:attention];
-    }
+    /* Quit */
+    NSMenuItem* quitItem = [self itemWithTitle:ASTR(@"Quit Ascolto") action:@selector(onQuit:) key:@"q"];
+    quitItem.keyEquivalent = @"q";
+    quitItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+    [_statusMenu addItem:quitItem];
 
     /* Settings window menus are not duplicated in the status menu. */
     NSMenu* langMenu = [[NSMenu alloc] initWithTitle:@"Lingua"];
@@ -413,43 +511,6 @@ static NSString* menu_text(const char* text) {
         [diarSub addItem:pi];
     }
     _settingsMenus = @{@"languageMenu": langMenu, @"micMenu": micSub, @"sysMenu": sysSub, @"speakersMenu": diarSub};
-
-    /* Archive and session details stay available without cluttering the menu. */
-    NSMenuItem* detailRoot = [self itemWithTitle:@"Archivio e stato" action:nil key:@""];
-    NSMenu* details = [[NSMenu alloc] initWithTitle:@"Archivio e stato"];
-    details.autoenablesItems = NO;
-    NSMenuItem* openLastItem = [self itemWithTitle:@"Open latest transcript" action:@selector(onOpenLastTranscript:) key:@"o"];
-    openLastItem.enabled = snapshot.current_md_path[0] != 0;
-    [details addItem:openLastItem];
-    [details addItem:[self itemWithTitle:@"Open archive folder…" action:@selector(onOpenOutputFolder:) key:@""]];
-    [details addItem:[NSMenuItem separatorItem]];
-    NSMenuItem* aiRecap = [self itemWithTitle:@"Generate latest recap" action:@selector(onRunRecap:) key:@""];
-    aiRecap.enabled = snapshot.current_md_path[0] && !recording && st != ASCOLTO_STATE_STOPPING &&
-        (!deferred || (!queue.processing && queue.queued_count == 0));
-    [details addItem:aiRecap];
-    [details addItem:[NSMenuItem separatorItem]];
-    BOOL audioCaptureAllowed = snapshot.audio_capture_permission == ASCOLTO_PERMISSION_GRANTED;
-    NSMenuItem* permItem = [self itemWithTitle:audioCaptureAllowed ? @"Call audio capture: Allowed" : @"Allow call audio capture…" action:@selector(onRequestSysAudioPermission:) key:@""];
-    permItem.enabled = !audioCaptureAllowed;
-    [details addItem:permItem];
-    if (!snapshot.call_meta.ax_trusted)
-        [details addItem:[self itemWithTitle:@"Allow Accessibility access…" action:@selector(onRequestAccessibility:) key:@""]];
-    if (!snapshot.call_meta.calendar_authorized)
-        [details addItem:[self itemWithTitle:@"Allow Calendar access…" action:@selector(onRequestCalendar:) key:@""]];
-    [details addItem:[NSMenuItem separatorItem]];
-    NSMenuItem* autoItem = [self itemWithTitle:@"Automatic monitoring" action:@selector(onToggleAutoTrigger:) key:@""];
-    autoItem.state = snapshot.config.auto_trigger_mic ? NSControlStateValueOn : NSControlStateValueOff;
-    [details addItem:[self itemWithTitle:@"Rivedi introduzione" action:@selector(onShowOnboarding:) key:@""]];
-    [details addItem:autoItem];
-    NSMenuItem* pauseMenu = [self itemWithTitle:@"Pause monitoring" action:@selector(onTogglePause:) key:@""];
-    pauseMenu.title = snapshot.config.paused ? @"Resume monitoring" : @"Pause monitoring";
-    [details addItem:pauseMenu];
-    detailRoot.submenu = details;
-    [_statusMenu addItem:detailRoot];
-
-    [_statusMenu addItem:[NSMenuItem separatorItem]];
-    [_statusMenu addItem:[self itemWithTitle:ASTR(@"Settings…") action:@selector(onSettings:) key:@","]];
-    [_statusMenu addItem:[self itemWithTitle:ASTR(@"Quit Ascolto") action:@selector(onQuit:) key:@"q"]];
 }
 
 - (void)onActivity:(id)sender { (void)sender; [self prepareSettings]; [_settingsWindow showActivity]; }
@@ -910,17 +971,113 @@ static NSString* menu_text(const char* text) {
     }
 }
 
+- (void)showQuitConfirmation {
+    if (!_quitConfirmPanel) {
+        AscoltoQuitConfirmPanel* panel = [[AscoltoQuitConfirmPanel alloc] initWithContentRect:NSMakeRect(0, 0, 380, 180)
+                                                                                    styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView
+                                                                                      backing:NSBackingStoreBuffered
+                                                                                        defer:NO];
+        panel.titleVisibility = NSWindowTitleHidden;
+        panel.titlebarAppearsTransparent = YES;
+        panel.backgroundColor = NSColor.clearColor;
+        panel.opaque = NO;
+        panel.hasShadow = YES;
+        panel.identifier = @"quitConfirmPanel";
+        panel.quitTarget = self;
+        _quitConfirmPanel = panel;
+    }
+
+    ascolto_live_snapshot_t snapshot;
+    ascolto_live_app_read_snapshot(_app, &snapshot);
+
+    AscoltoFillView* content = [[AscoltoFillView alloc] initWithFrame:NSMakeRect(0, 0, 380, 180)];
+    content.fillColor = AscoltoTheme.card;
+    content.borderColor = AscoltoTheme.rule;
+    content.borderWidth = 1.0;
+    content.cornerRadius = 16.0;
+    content.topLeftOrigin = YES;
+    _quitConfirmPanel.contentView = content;
+
+    NSTextField* title = [NSTextField labelWithString:ASTR(@"You are recording. End and quit?")];
+    title.font = [NSFont systemFontOfSize:16 weight:NSFontWeightSemibold];
+    title.textColor = AscoltoTheme.ink;
+    title.frame = NSMakeRect(24, 24, 332, 22);
+    title.identifier = @"quitConfirmTitle";
+    [content addSubview:title];
+
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    double elapsed = snapshot.session_start_s > 0 && snapshot.state != ASCOLTO_STATE_IDLE
+        ? MAX(0.0, (double)now.tv_sec + (double)now.tv_nsec / 1e9 - snapshot.session_start_s) : 0;
+    unsigned long seconds = (unsigned long)elapsed;
+    NSString* timeStr = [NSString stringWithFormat:@"%02lu:%02lu", seconds / 60, seconds % 60];
+    NSString* callTitle = snapshot.call_meta.calendar_title[0] ? menu_text(snapshot.call_meta.calendar_title)
+                         : snapshot.call_meta.window_title[0] ? menu_text(snapshot.call_meta.window_title) : nil;
+    NSString* line1 = callTitle.length ? [NSString stringWithFormat:@"«%@» · %@", callTitle, timeStr] : timeStr;
+    NSString* line2 = ASTR(@"Audio is saved before closing.");
+    NSString* infoText = [NSString stringWithFormat:@"%@\n%@", line1, line2];
+
+    NSTextField* info = [NSTextField wrappingLabelWithString:infoText];
+    info.font = [NSFont systemFontOfSize:13 weight:NSFontWeightRegular];
+    info.textColor = AscoltoTheme.muted;
+    info.frame = NSMakeRect(24, 56, 332, 44);
+    info.identifier = @"quitConfirmInfo";
+    [content addSubview:info];
+
+    AscoltoButton* endBtn = [AscoltoButton title:ASTR(@"End and quit") style:AscoltoButtonStyleDestructive target:self action:@selector(confirmQuitAction:)];
+    endBtn.frame = NSMakeRect(104, 120, 152, 36);
+    endBtn.identifier = @"confirmQuit";
+    endBtn.accessibilityLabel = ASTR(@"End and quit");
+    [content addSubview:endBtn];
+
+    AscoltoButton* cancelBtn = [AscoltoButton title:ASTR(@"Cancel") style:AscoltoButtonStylePrimary target:self action:@selector(cancelQuitAction:)];
+    cancelBtn.frame = NSMakeRect(264, 120, 92, 36);
+    cancelBtn.identifier = @"cancelQuit";
+    cancelBtn.accessibilityLabel = ASTR(@"Cancel");
+    cancelBtn.keyEquivalent = @"\r";
+    [content addSubview:cancelBtn];
+
+    _quitConfirmationActive = YES;
+    [_quitConfirmPanel center];
+    [_quitConfirmPanel makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+
+- (void)confirmQuitAction:(id)sender {
+    (void)sender;
+    _quitConfirmationActive = NO;
+    [_quitConfirmPanel orderOut:nil];
+    _terminationConfirmed = YES;
+    if (_requestTermination) _requestTermination();
+    else [NSApp terminate:nil];
+}
+
+- (void)cancelQuitAction:(id)sender {
+    (void)sender;
+    _quitConfirmationActive = NO;
+    [_quitConfirmPanel orderOut:nil];
+}
+
 - (void)onQuit:(id)sender {
-    [_settingsWindow stopActivityRefresh];
-    [_settingsWindow cancelWorker];
     (void)sender;
     [NSApp terminate:nil];
 }
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)sender {
+    if (_terminationPending) return NSTerminateLater;
+
+    ascolto_live_snapshot_t snapshot;
+    ascolto_live_app_read_snapshot(_app, &snapshot);
+    BOOL isRecording = (snapshot.state == ASCOLTO_STATE_RECORDING || snapshot.state == ASCOLTO_STATE_PAUSED);
+    if (isRecording && !_terminationConfirmed && !getenv("ASCOLTO_MENUBAR_SMOKE_MS")) {
+        /* Cancel this request while asking: the app keeps running normally, and
+           confirming asks to terminate again. */
+        [self showQuitConfirmation];
+        return NSTerminateCancel;
+    }
+
     [_settingsWindow cancelWorker];
     [_settingsWindow stopActivityRefresh];
-    if (_terminationPending) return NSTerminateLater;
     _terminationPending = YES;
     [_refreshTimer invalidate];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -944,7 +1101,7 @@ static NSString* menu_text(const char* text) {
             [sender replyToApplicationShouldTerminate:YES];
         });
         CFRunLoopWakeUp(CFRunLoopGetMain());
-    });
+      });
     });
     return NSTerminateLater;
 }
