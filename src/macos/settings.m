@@ -1213,6 +1213,13 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
     [self buildPage];
 }
 
+/* A fresh connection can come back with an empty speech catalog; this is the
+   dedicated action the page refers to. */
+- (void)refreshSpeechModels:(id)sender {
+    (void)sender;
+    [self request:@{@"action": @"refresh_transcription_models"}];
+}
+
 - (void)summaryModelChanged:(NSPopUpButton*)sender {
     if (_busy) return;
     NSString* modelId = sender.selectedItem.representedObject ?: sender.titleOfSelectedItem;

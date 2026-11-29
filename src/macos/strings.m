@@ -500,6 +500,7 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"Whole call · %d turns": @"Tutta la call · %d turni",
             @"%ld turns": @"%ld turni",
             @"Provisional summary": @"Riassunto provvisorio",
+            @"Refresh speech models": @"Aggiorna i modelli vocali",
             @"The saved audio could not be played. The transcript is still readable.":
                 @"L’audio salvato non è riproducibile. Il trascritto resta leggibile.",
             @"SPEAKER %d": @"SPEAKER %d",

@@ -512,8 +512,23 @@ static const CGFloat MainWidth = 468, SideWidth = 256, CardPad = 20;
 
     CGFloat note = [self closeCard:card at:y] + 12;
     if (!models.count) {
+        /* A fresh connection can return an empty speech catalog; the page told
+           the user to refresh without offering the action. */
         note = NSMaxY([self text:ASTR(@"Connect OpenRouter in AI summaries and refresh its models to choose one.") in:root x:PageMargin y:note
             width:PageWidth size:11.5 weight:NSFontWeightRegular color:AscoltoTheme.muted].frame) + 4;
+    }
+    NSString* provider = [_settings[@"selected_provider"] isKindOfClass:NSString.class]
+        ? _settings[@"selected_provider"] : @"";
+    if (provider.length && !_busy) {
+        AscoltoButton* refreshModels = [AscoltoButton title:ASTR(@"Refresh speech models") style:AscoltoButtonStylePlain
+                                                      target:self action:@selector(refreshSpeechModels:)];
+        refreshModels.identifier = @"refreshSpeechModels";
+        refreshModels.accessibilityLabel = ASTR(@"Refresh speech models");
+        refreshModels.toolTip = ASTR(@"Refresh speech models");
+        refreshModels.frame = NSMakeRect(PageMargin, note, 200, 24);
+        refreshModels.alignment = NSTextAlignmentLeft;
+        [root addSubview:refreshModels];
+        note = NSMaxY(refreshModels.frame) + 6;
     }
     note = NSMaxY([self text:_message ?: ASTR(@"Automatic transcription appears after choosing a model and allowing upload.") in:root
         x:PageMargin y:note width:PageWidth size:11.5 weight:NSFontWeightRegular color:AscoltoTheme.muted].frame) + 4;
