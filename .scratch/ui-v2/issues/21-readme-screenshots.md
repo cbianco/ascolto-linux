@@ -1,6 +1,6 @@
 # 21: Screenshots in the README
 
-Status: ready-for-agent
+Status: done
 Blocked by: 03, 06, 07, 10, 11, 14, 15, 18, 19, 20
 Spec: ../spec.md
 

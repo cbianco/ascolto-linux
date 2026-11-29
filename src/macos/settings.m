@@ -237,11 +237,13 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
         sidebar.autoresizingMask = NSViewHeightSizable;
         [window.contentView addSubview:sidebar];
 
-        /* The app icon itself; unbundled test binaries have no icon resource. */
+        /* The app icon itself. Unbundled binaries (bin/ascolto, tests) have no
+           icon resource, so they read the source artwork beside bin/. */
         NSImageView* earMark = [[NSImageView alloc] initWithFrame:NSZeroRect];
-        NSString* iconPath = [NSBundle.mainBundle pathForResource:@"Ascolto" ofType:@"icns"];
-        earMark.image = iconPath ? [[NSImage alloc] initWithContentsOfFile:iconPath]
-                                 : [NSImage imageNamed:NSImageNameApplicationIcon];
+        NSString* iconPath = [NSBundle.mainBundle pathForResource:@"Ascolto" ofType:@"icns"]
+            ?: [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"../assets/ascolto-app-icon.png"];
+        earMark.image = [[NSImage alloc] initWithContentsOfFile:iconPath]
+            ?: [NSImage imageNamed:NSImageNameApplicationIcon];
         earMark.imageScaling = NSImageScaleProportionallyUpOrDown;
         earMark.identifier = @"sidebarBrandIcon";
         earMark.accessibilityElement = NO;

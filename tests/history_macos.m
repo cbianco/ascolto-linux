@@ -506,18 +506,18 @@ static int64_t seed_detail_call(const char *directory, int64_t *files_session) {
   write_m4a_fixture(audio.fileSystemRepresentation);
   write_text(transcript.fileSystemRepresentation,
       "# Trascrizione\n\n[00:12] Luca: We should ship the beta next week.\n"
-      "[00:41] Mario: I need to test the rollback first.\n");
+      "[00:41] Luca: I need to test the rollback first.\n");
   write_text(recap.fileSystemRepresentation,
       "# Meeting recap\n\nStatus: final. Verify notes against the local transcript.\n\n"
-      "## Summary\n\nLa migrazione e' quasi completa. Il team ha deciso "
+      "## Summary\n\nLa migrazione è quasi completa. Il team ha deciso "
       "di testare il rollback prima del rilascio della beta. [00:12\xE2\x80\x93"
       "00:40 SPEAKER_1; local]\n\n## Decisions\n\n"
       "- Rilasciare la beta la prossima settimana. [00:12\xE2\x80\x93"
       "00:40 SPEAKER_1; local]\n- Testare il rollback prima del deploy.\n\n"
-      "## Actions\n\n- Preparare il piano di rollback \xE2\x80\x94 Owner: Mario; due: 12 "
+      "## Actions\n\n- Preparare il piano di rollback \xE2\x80\x94 Owner: Luca; due: 12 "
       "[00:41\xE2\x80\x93" "01:02 SPEAKER_1; local]\n"
       "- Inviare la demo al cliente \xE2\x80\x94 Owner: Sara; due: 16\n\n"
-      "## Open questions\n\n- Serve piu' tempo per i test di carico?\n");
+      "## Open questions\n\n- Serve più tempo per i test di carico?\n");
   write_text(translation.fileSystemRepresentation, "{\"event\":\"translation\"}\n");
 
   NSString *other = [root stringByAppendingPathComponent:@"files-call"];
@@ -1784,11 +1784,11 @@ static void verify_call_detail(AscoltoSettingsWindow *mainWindow,
     NSButton *regenerate = (NSButton *)view_with_identifier(detail, @"regenerateSummary");
     assert(regenerate && regenerate.enabled);
     assert(view_has_text(detail, @"Sintesi"));
-    assert(view_has_text(detail, @"La migrazione e' quasi completa"));
+    assert(view_has_text(detail, @"La migrazione è quasi completa"));
     assert(view_has_text(detail, @"Decisioni"));
     assert(view_has_text(detail, @"Azioni"));
     assert(view_has_text(detail, @"Preparare il piano di rollback"));
-    assert(view_has_text(detail, @"Mario"));
+    assert(view_has_text(detail, @"Luca"));
     assert(view_has_text(detail, @"Punti aperti"));
     /* Timing citations stay in the artifact, never in the reading view. */
     assert(!view_has_text(detail, @"[00:"));

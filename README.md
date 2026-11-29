@@ -22,6 +22,23 @@ recap preserves local artifacts, and macOS exposes compatible CLI commands. See
 
 Applicativo desktop nativo in C per Linux (Ubuntu / GNOME) che rileva automaticamente le call e le trascrive in tempo reale in locale usando il motore Whistle di Cactus Compute, con separazione doppio canale e diarizzazione degli interlocutori.
 
+## macOS screenshots
+
+Captured from the real app by its tests, with fixture data.
+
+![Call list grouped by day, with search](docs/images/macos-call-list.png)
+*Calls, grouped by day and searchable.*
+
+![Call detail with summary, decisions and actions](docs/images/macos-call-summary.png)
+*Summary of one call, with its participants, model and files.*
+
+![Transcript with speakers, Italian translation and audio player](docs/images/macos-call-transcript.png)
+*Transcript with speakers, translation and an audio player that follows it.*
+
+<img src="docs/images/macos-live-panel.png" width="420" alt="Floating live translation panel with search">
+
+*Live translation panel, with search.*
+
 ## Caratteristiche principali
 
 - **Attivazione automatica sul microfono**: monitora lo stack audio PipeWire per rilevare quando un client (Meet, Zoom, Teams, Slack, browser) apre uno stream di cattura sul microfono e avvia o ferma automaticamente la sessione di trascrizione.
