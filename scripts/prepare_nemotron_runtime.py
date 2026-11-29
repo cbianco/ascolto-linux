@@ -34,7 +34,9 @@ shutil.copytree(args.source, args.destination, dirs_exist_ok=True,
                 ignore=shutil.ignore_patterns('.git', '.deps', 'build', 'llama.cpp'),
                 copy_function=copy_changed)
 llama = args.destination / 'llama.cpp'
-if not llama.exists():
+if llama.is_symlink() or not llama.exists():
+    if llama.is_symlink():
+        llama.unlink()
     llama.symlink_to((args.source / 'llama.cpp').resolve(), target_is_directory=True)
 
 def write_changed(path, text):
