@@ -583,41 +583,122 @@ static const CGFloat MainWidth = 468, SideWidth = 256, CardPad = 20;
     if ([queue[@"cancel"] integerValue] > 0) _localQueueCancel.hidden = NO;
 }
 
+- (CGFloat)transcriptionRow:(NSString*)title note:(NSString*)note detail:(NSTextField**)detail control:(NSView*)control in:(NSView*)card y:(CGFloat)y {
+    CGFloat width = card.frame.size.width - 2 * CardPad;
+    CGFloat controlWidth = NSWidth(control.frame);
+    if (note.length) {
+        NSTextField* heading = [self text:title in:card x:CardPad y:y + 14 width:width - controlWidth - 28 size:15 weight:NSFontWeightSemibold color:AscoltoTheme.ink];
+        NSTextField* sub = [self text:note in:card x:CardPad y:NSMaxY(heading.frame) + 3 width:width - controlWidth - 28 size:12 weight:NSFontWeightRegular color:AscoltoTheme.muted];
+        if (detail) *detail = sub;
+        control.frame = NSMakeRect(card.frame.size.width - CardPad - controlWidth, y + (68 - NSHeight(control.frame)) / 2, controlWidth, NSHeight(control.frame));
+        [card addSubview:control];
+        return y + 68;
+    } else {
+        NSTextField* heading = [self text:title in:card x:CardPad y:y + (52 - 20) / 2 width:width - controlWidth - 28 size:15 weight:NSFontWeightSemibold color:AscoltoTheme.ink];
+        if (detail) *detail = heading;
+        control.frame = NSMakeRect(card.frame.size.width - CardPad - controlWidth, y + (52 - NSHeight(control.frame)) / 2, controlWidth, NSHeight(control.frame));
+        [card addSubview:control];
+        return y + 52;
+    }
+}
+
 - (void)buildTranscription {
     NSDictionary* values = _options();
     NSView* root = [self beginPage:@"Transcription"];
-    CGFloat top = 100, width = PageWidth - 2 * CardPad;
 
-    NSView* models = [self card:root x:PageMargin y:top width:PageWidth];
-    CGFloat y = [self note:ASTR(@"The local model used for the next call. Models download only on request.") in:models y:CardPad];
-    NSScrollView* catalog = [[NSScrollView alloc] initWithFrame:NSMakeRect(CardPad, y, width, 370)];
-    catalog.hasVerticalScroller = YES;
-    catalog.drawsBackground = NO;
-    _localRows = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width - 18, 42 + 88 * (ASCOLTO_LOCAL_MODEL_COUNT - 1) + 42)];
-    catalog.documentView = _localRows;
-    [models addSubview:catalog];
-    [self renderLocalModels];
-    [catalog.contentView scrollToPoint:NSMakePoint(0, _localRows.frame.size.height - catalog.contentSize.height)];
-    [catalog reflectScrolledClipView:catalog.contentView];
-    y += 380;
-    [self pageButton:ASTR(@"View comparison…") style:AscoltoButtonStylePlain target:self action:@selector(showLocalComparison:) in:models frame:NSMakeRect(PageWidth - CardPad - 160, y, 160, 30)];
-    [self text:ASTR(@"Small Italian sample, automatic reference; not certified accuracy. Whisper shares the reference model family.") in:models x:CardPad y:y width:width - 176 size:11 weight:NSFontWeightRegular color:AscoltoTheme.muted];
-    top = [self closeCard:models at:y + 40] + ColumnGap;
-
-    NSView* options = [self card:root x:PageMargin y:top width:PageWidth];
-    CGFloat column = (width - 16) / 2;
-    [self text:ASTR(@"Transcription language") in:options x:CardPad y:CardPad width:column size:11.5 weight:NSFontWeightRegular color:AscoltoTheme.muted];
-    [self text:ASTR(@"Speaker recognition") in:options x:CardPad + column + 16 y:CardPad width:column size:11.5 weight:NSFontWeightRegular color:AscoltoTheme.muted];
-    NSArray* keys = @[@"languageMenu", @"speakersMenu"];
-    for (NSUInteger i = 0; i < keys.count; i++) {
-        NSPopUpButton* popup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(CardPad + i * (column + 16), CardPad + 20, column, 28) pullsDown:NO];
-        popup.menu = [values[keys[i]] copy]; popup.menu.delegate = self; popup.identifier = keys[i];
-        for (NSMenuItem* item in popup.itemArray) if (item.state == NSControlStateValueOn) [popup selectItem:item];
-        [_nativePopups addObject:popup]; [options addSubview:popup];
+    ascolto_local_models_snapshot_t snapshot;
+    ascolto_local_models_snapshot([self localModels], &snapshot);
+    NSData* fixture = values[@"localModelsFixture"];
+    if (fixture.length == sizeof(snapshot)) memcpy(&snapshot, fixture.bytes, sizeof(snapshot));
+    NSString* selectedName = @"Whistle";
+    for (int i = 0; i < ASCOLTO_LOCAL_MODEL_COUNT; i++) {
+        if (!strcmp(snapshot.models[i].id, snapshot.selected)) {
+            selectedName = @(snapshot.models[i].name);
+            break;
+        }
     }
-    y = CardPad + 60;
-    _notice = [self text:_message ?: ASTR(@"Downloads and recognition stay on this device. Choosing a model does not enable cloud audio upload.") in:options x:CardPad y:y width:width size:11.5 weight:NSFontWeightRegular color:AscoltoTheme.muted];
-    [self endPage:root bottom:[self closeCard:options at:NSMaxY(_notice.frame) + 8]];
+    if ([selectedName isEqual:@"Whisper large-v3-turbo Q5"]) selectedName = @"Whisper large-v3-turbo";
+
+    CGFloat top = 98;
+
+    NSTextField* sttLabel = [self text:ASTR(@"Transcription") in:root x:PageMargin y:top width:PageWidth size:12 weight:NSFontWeightMedium color:AscoltoTheme.muted];
+    top = NSMaxY(sttLabel.frame) + 8;
+
+    NSView* card1 = [self card:root x:PageMargin y:top width:PageWidth];
+    CGFloat y = 0;
+
+    AscoltoButton* changeBtn = [AscoltoButton title:ASTR(@"Change") style:AscoltoButtonStylePlain target:self action:@selector(openModelSheet:)];
+    changeBtn.frame = NSMakeRect(0, 0, 88, 32);
+    changeBtn.identifier = @"changeTranscriptionModel";
+    changeBtn.accessibilityLabel = ASTR(@"Change transcription model");
+    changeBtn.toolTip = ASTR(@"Change transcription model");
+
+    NSString* modelSubtitle = [NSString stringWithFormat:@"%@ · %@", selectedName, ASTR(@"on this Mac")];
+    NSTextField* modelSub = nil;
+    y = [self transcriptionRow:ASTR(@"Model in use") note:modelSubtitle detail:&modelSub control:changeBtn in:card1 y:y];
+    _currentModelSub = modelSub;
+    [self rowRuleIn:card1 y:y];
+
+    NSPopUpButton* langPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 196, 28) pullsDown:NO];
+    langPopup.menu = [values[@"languageMenu"] copy];
+    langPopup.menu.delegate = self;
+    langPopup.identifier = @"languageMenu";
+    langPopup.accessibilityLabel = ASTR(@"Call language");
+    for (NSMenuItem* item in langPopup.itemArray) if (item.state == NSControlStateValueOn) [langPopup selectItem:item];
+    [_nativePopups addObject:langPopup];
+    y = [self transcriptionRow:ASTR(@"Call language") note:nil detail:NULL control:langPopup in:card1 y:y];
+    [self rowRuleIn:card1 y:y];
+
+    NSPopUpButton* spkPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 196, 28) pullsDown:NO];
+    spkPopup.menu = [values[@"speakersMenu"] copy];
+    spkPopup.menu.delegate = self;
+    spkPopup.identifier = @"speakersMenu";
+    spkPopup.accessibilityLabel = ASTR(@"Speaker recognition");
+    for (NSMenuItem* item in spkPopup.itemArray) if (item.state == NSControlStateValueOn) [spkPopup selectItem:item];
+    [_nativePopups addObject:spkPopup];
+    y = [self transcriptionRow:ASTR(@"Speaker recognition") note:nil detail:NULL control:spkPopup in:card1 y:y];
+
+    top = [self closeCard:card1 at:y] + 20;
+
+    NSTextField* audioLabel = [self text:ASTR(@"Audio") in:root x:PageMargin y:top width:PageWidth size:12 weight:NSFontWeightMedium color:AscoltoTheme.muted];
+    top = NSMaxY(audioLabel.frame) + 8;
+
+    NSView* card2 = [self card:root x:PageMargin y:top width:PageWidth];
+    y = 0;
+
+    NSPopUpButton* micPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 196, 28) pullsDown:NO];
+    micPopup.menu = [values[@"micMenu"] copy];
+    micPopup.menu.delegate = self;
+    micPopup.identifier = @"micMenu";
+    micPopup.accessibilityLabel = ASTR(@"Microphone");
+    for (NSMenuItem* item in micPopup.itemArray) if (item.state == NSControlStateValueOn) [micPopup selectItem:item];
+    [_nativePopups addObject:micPopup];
+    y = [self transcriptionRow:ASTR(@"Microphone") note:nil detail:NULL control:micPopup in:card2 y:y];
+    [self rowRuleIn:card2 y:y];
+
+    NSPopUpButton* sysPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 196, 28) pullsDown:NO];
+    sysPopup.menu = [values[@"sysMenu"] copy];
+    sysPopup.menu.delegate = self;
+    sysPopup.identifier = @"sysMenu";
+    sysPopup.accessibilityLabel = ASTR(@"Call audio");
+    for (NSMenuItem* item in sysPopup.itemArray) if (item.state == NSControlStateValueOn) [sysPopup selectItem:item];
+    [_nativePopups addObject:sysPopup];
+    y = [self transcriptionRow:ASTR(@"Call audio") note:nil detail:NULL control:sysPopup in:card2 y:y];
+    [self rowRuleIn:card2 y:y];
+
+    NSSwitch* saveAudio = [[NSSwitch alloc] initWithFrame:NSZeroRect];
+    saveAudio.state = [values[@"saveAudio"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+    saveAudio.target = _actionTarget;
+    saveAudio.action = @selector(onToggleSaveAudio:);
+    saveAudio.identifier = @"saveAudio";
+    saveAudio.accessibilityLabel = ASTR(@"Keep call audio after transcription");
+    [saveAudio sizeToFit];
+    _saveAudio = (NSButton*)saveAudio;
+
+    y = [self transcriptionRow:ASTR(@"Keep call audio after transcription") note:ASTR(@"About 21 MB/hour") detail:NULL control:saveAudio in:card2 y:y];
+
+    top = [self closeCard:card2 at:y];
+    [self endPage:root bottom:MAX(top + 20, 620)];
 }
 
 - (void)buildProviders {

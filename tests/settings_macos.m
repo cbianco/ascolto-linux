@@ -60,6 +60,21 @@ static NSData *windowPNG(AscoltoSettingsWindow *controller) {
     [left drawInRect:NSMakeRect(0, size.height - NSHeight(sidebar.bounds), NSWidth(sidebar.bounds), NSHeight(sidebar.bounds))];
     [right drawInRect:NSMakeRect(NSWidth(sidebar.bounds), size.height - NSHeight(page.bounds), NSWidth(page.bounds), NSHeight(page.bounds))
              fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+    NSWindow *sheet = controller.window.attachedSheet;
+    if (sheet && sheet.contentView) {
+        NSView *sheetView = sheet.contentView;
+        [sheetView layoutSubtreeIfNeeded];
+        [sheetView displayIfNeeded];
+        NSBitmapImageRep *sheetRep = [sheetView bitmapImageRepForCachingDisplayInRect:sheetView.bounds];
+        [sheetView cacheDisplayInRect:sheetView.bounds toBitmapImageRep:sheetRep];
+        [[NSColor colorWithCalibratedWhite:0 alpha:0.35] setFill];
+        NSRectFillUsingOperation(NSMakeRect(0, 0, size.width, size.height), NSCompositingOperationSourceOver);
+        CGFloat sheetX = round((size.width - NSWidth(sheetView.bounds)) / 2.0);
+        CGFloat sheetY = size.height - NSHeight(sheetView.bounds) - 72.0;
+        if (sheetY < 20) sheetY = round((size.height - NSHeight(sheetView.bounds)) / 2.0);
+        [sheetRep drawInRect:NSMakeRect(sheetX, sheetY, NSWidth(sheetView.bounds), NSHeight(sheetView.bounds))
+                    fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+    }
     [NSGraphicsContext restoreGraphicsState];
     return [out representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
 }
@@ -84,6 +99,11 @@ static NSArray<NSView *> *allViews(NSView *root) {
 }
 
 static NSView *viewWithIdentifier(NSView *root, NSString *identifier) {
+    if (!root) return nil;
+    if (root.window.attachedSheet && root.window.attachedSheet.contentView) {
+        for (NSView *view in allViews(root.window.attachedSheet.contentView))
+            if ([view.identifier isEqual:identifier]) return view;
+    }
     for (NSView *view in allViews(root)) if ([view.identifier isEqual:identifier]) return view;
     return nil;
 }
@@ -311,6 +331,145 @@ static void verifyAdvancedSettings(AscoltoSettingsWindow *controller, NSString *
     setenv("ASCOLTO_UI_LANGUAGE", "en", 1);
 }
 
+static void verifyTranscriptionSettings(AscoltoSettingsWindow *controller, NSString *directory,
+                                       ascolto_local_models_snapshot_t *modelsPtr,
+                                       void (^setMenuFixtures)(NSMenu*, NSMenu*, NSMenu*, NSMenu*)) {
+    NSMenu *(^makeMenu)(NSString*, NSString*) = ^NSMenu*(NSString *title, NSString *itemTitle) {
+        NSMenu *m = [[NSMenu alloc] initWithTitle:title];
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:itemTitle action:nil keyEquivalent:@""];
+        item.state = NSControlStateValueOn; [m addItem:item]; return m;
+    };
+    if (setMenuFixtures) {
+        setMenuFixtures(makeMenu(@"Language", @"Automatica"),
+                        makeMenu(@"Speakers", @"Automatico"),
+                        makeMenu(@"Microphone", @"Predefinito di sistema"),
+                        makeMenu(@"Call audio", @"Predefinito di sistema"));
+    }
+
+    controller.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    setenv("ASCOLTO_UI_LANGUAGE", "it", 1);
+    [controller setValue:@"Transcription" forKey:@"category"];
+    [controller.window setContentSize:NSMakeSize(1080, 720)];
+    [controller buildPage];
+    [controller.window.contentView layoutSubtreeIfNeeded];
+    [controller.window displayIfNeeded];
+
+    NSView *page = [controller valueForKey:@"page"];
+    NSCAssert(containsLabel(page, @"Trascrizione") && containsLabel(page, @"Audio"),
+              @"Transcription settings page contains Trascrizione and Audio sections");
+    NSCAssert(containsLabel(page, @"Modello in uso") && containsLabel(page, @"Lingua delle call") &&
+              containsLabel(page, @"Riconoscimento parlanti"),
+              @"Transcription card holds model, language and speaker recognition");
+    NSCAssert(containsLabel(page, @"Microfono") && containsLabel(page, @"Audio della call") &&
+              containsLabel(page, @"Conserva l’audio dopo la trascrizione"),
+              @"Audio card holds microphone, call audio and audio retention");
+
+    NSButton *changeBtn = (NSButton *)viewWithIdentifier(page, @"changeTranscriptionModel");
+    NSCAssert(changeBtn != nil && changeBtn.action == NSSelectorFromString(@"openModelSheet:"),
+              @"Change button exists and opens the model sheet");
+
+    NSString *transcriptionPNG = [directory stringByAppendingPathComponent:@"settings-it-transcription.png"];
+    NSCAssert([windowPNG(controller) writeToFile:transcriptionPNG atomically:YES],
+              @"Italian Transcription preview must render");
+
+    /* Setup models for the model sheet preview matching 05_Trascrizione_-_scelta_modello.png:
+       - Whistle: selected, included -> "In uso"
+       - Whisper: missing -> "Scarica"
+       - Parakeet: downloading (412 of 941 MB) -> progress and "Annulla"
+       - Qwen3: ready -> "Usa" and "Rimuovi"
+       - Nemotron: experimental row collapsed
+    */
+    snprintf(modelsPtr->selected, sizeof(modelsPtr->selected), "whistle");
+    modelsPtr->available_bytes = 32000000000ULL;
+    modelsPtr->models[0].selected = YES;
+    modelsPtr->models[0].state = ASCOLTO_MODEL_INCLUDED;
+    modelsPtr->models[1].selected = NO;
+    modelsPtr->models[1].state = ASCOLTO_MODEL_MISSING;
+    modelsPtr->models[2].selected = NO;
+    modelsPtr->models[2].state = ASCOLTO_MODEL_DOWNLOADING;
+    modelsPtr->models[2].transferred = 412000000;
+    modelsPtr->models[2].bytes = 941000000;
+    modelsPtr->models[3].selected = NO;
+    modelsPtr->models[3].state = ASCOLTO_MODEL_READY;
+    modelsPtr->models[4].selected = NO;
+    modelsPtr->models[4].state = ASCOLTO_MODEL_MISSING;
+    modelsPtr->models[5].selected = NO;
+    modelsPtr->models[5].state = ASCOLTO_MODEL_MISSING;
+
+    [controller openModelSheet:nil];
+    [controller.window.contentView layoutSubtreeIfNeeded];
+    [controller.window displayIfNeeded];
+
+    NSWindow *sheet = controller.window.attachedSheet;
+    NSCAssert(sheet != nil, @"Model sheet is attached");
+
+    /* Acceptance Criterion 1: All four model states shown */
+    NSView *sheetView = sheet.contentView;
+    NSCAssert(containsLabel(sheetView, @"Modello di trascrizione"), @"Sheet title matches design");
+    NSCAssert(containsLabel(sheetView, @"Gira sul Mac. Si scarica solo se lo chiedi. 32 GB liberi."),
+              @"Sheet subtitle matches design");
+    NSCAssert(containsLabel(sheetView, @"In uso"), @"State 1: In use is shown");
+    NSButton *dlBtn = (NSButton *)viewWithIdentifier(sheetView, @"download:whisper-turbo-q5");
+    NSCAssert(dlBtn && [dlBtn.title isEqual:@"Scarica"], @"State 2: Download / missing is shown");
+    NSButton *cancelBtn = (NSButton *)viewWithIdentifier(sheetView, @"cancel:parakeet-v3-q8");
+    NSCAssert(cancelBtn && [cancelBtn.title isEqual:@"Annulla"] && containsLabel(sheetView, @"412 di 941 MB"),
+              @"State 3: Downloading with progress and cancel is shown");
+    NSButton *useBtn = (NSButton *)viewWithIdentifier(sheetView, @"use:qwen3-asr-1.7b");
+    NSButton *removeBtn = (NSButton *)viewWithIdentifier(sheetView, @"remove:qwen3-asr-1.7b");
+    NSCAssert(useBtn && removeBtn && [useBtn.title isEqual:@"Usa"] && [removeBtn.title isEqual:@"Rimuovi"],
+              @"State 4: Ready with use and remove is shown");
+
+    /* Acceptance Criterion 2: Experimental models grouped separately */
+    NSCAssert(containsLabel(sheetView, @"Modelli sperimentali (da 36 GB)"),
+              @"Experimental models row is displayed separately");
+    NSCAssert(!containsLabel(sheetView, @"Nemotron 3.5 Transcribe"),
+              @"Nemotron is initially collapsed");
+    NSButton *expBtn = (NSButton *)viewWithIdentifier(sheetView, @"experimentalModels");
+    NSCAssert(expBtn != nil, @"Experimental models toggle button exists");
+
+    /* Acceptance Criterion 3: Choice applies from next call */
+    NSCAssert(containsLabel(sheetView, @"Il modello scelto vale dalla prossima call."),
+              @"Note explains model choice applies from next call");
+
+    NSString *modelsPNG = [directory stringByAppendingPathComponent:@"settings-it-transcription-models.png"];
+    NSCAssert([windowPNG(controller) writeToFile:modelsPNG atomically:YES],
+              @"Italian Transcription models preview must render");
+
+    /* Test toggling experimental models */
+    [NSApp sendAction:expBtn.action to:expBtn.target from:expBtn];
+    NSCAssert(containsLabel(sheetView, @"Nemotron 3.5 Transcribe"),
+              @"Toggling experimental section reveals Nemotron card");
+    NSCAssert(viewWithIdentifier(sheetView, @"nemotronPrecision") != nil,
+              @"Nemotron precision selector is visible when expanded");
+    /* Collapse it back */
+    NSButton *chevronBtn = (NSButton *)viewWithIdentifier(sheetView, @"experimentalModels");
+    [NSApp sendAction:chevronBtn.action to:chevronBtn.target from:chevronBtn];
+    NSCAssert(!containsLabel(sheetView, @"Nemotron 3.5 Transcribe"),
+              @"Toggling experimental section again collapses Nemotron card");
+
+    /* Test clicking 'Usa' on Qwen3:
+       Updates selected model, updates 'Modello in uso' on the page. */
+    [NSApp sendAction:useBtn.action to:useBtn.target from:useBtn];
+    NSCAssert(!strcmp(modelsPtr->selected, "qwen3-asr-1.7b"),
+              @"Selecting Qwen3 updates the local models selected ID");
+    NSTextField *currentSub = [controller valueForKey:@"currentModelSub"];
+    NSCAssert([currentSub.stringValue containsString:@"Qwen3-ASR 1.7B"],
+              @"Modello in uso on the page immediately reflects the newly chosen model");
+
+    /* Close the sheet */
+    NSButton *doneBtn = (NSButton *)viewWithIdentifier(sheetView, @"doneModelSheet");
+    NSCAssert(doneBtn != nil, @"Done button exists");
+    [NSApp sendAction:doneBtn.action to:doneBtn.target from:doneBtn];
+    NSCAssert(controller.window.attachedSheet == nil, @"Sheet is closed after clicking Fine");
+
+    /* Restore selected model to whistle */
+    snprintf(modelsPtr->selected, sizeof(modelsPtr->selected), "whistle");
+    modelsPtr->models[0].selected = YES;
+    modelsPtr->models[3].selected = NO;
+    if (setMenuFixtures) setMenuFixtures(nil, nil, nil, nil);
+    setenv("ASCOLTO_UI_LANGUAGE", "en", 1);
+}
+
 static void verifySettingsShell(AscoltoSettingsWindow *controller, NSString *directory,
                                 void (^setPermissions)(NSInteger, NSInteger, NSInteger, NSInteger)) {
     NSArray *navigation = [controller valueForKey:@"navigationButtons"];
@@ -503,13 +662,40 @@ int main(int argc, const char **argv) {
         __block NSDictionary *localQueueFixture = nil;
         __block NSString *localQueueActionCalled = nil;
         __block NSInteger localQueueJob = 0;
+        __block NSMenu* languageMenuFixture = nil;
+        __block NSMenu* speakersMenuFixture = nil;
+        __block NSMenu* micMenuFixture = nil;
+        __block NSMenu* sysMenuFixture = nil;
         AscoltoSettingsWindow *controller = [[AscoltoSettingsWindow alloc] initWithOptions:^NSDictionary* {
             return @{@"localModelsFixture":[NSData dataWithBytes:&localModels length:sizeof(localModels)], @"config": @"/tmp/ascolto-settings-preview/config.json", @"output": @"~/Documents/Ascolto", @"automatic": @YES, @"saveAudio": @YES, @"cloudRecap": @NO, @"tts": @NO, @"busy": @NO,
                      @"microphonePermission": @(microphonePermission), @"audioCapturePermission": @(audioPermission),
                      @"accessibilityPermission": @(accessibilityPermission), @"calendarPermission": @(calendarPermission),
                      @"localQueue": ^NSDictionary* { return localQueueFixture ?: @{}; },
                      @"localQueueAction": ^(NSString* action, NSNumber* job) { localQueueActionCalled = action; localQueueJob = job.integerValue; },
-                     @"languageMenu": menu(@"Language"), @"speakersMenu": menu(@"Speakers"), @"micMenu": menu(@"Microphone"), @"sysMenu": menu(@"Call audio")};
+                     @"localModelAction": ^(NSString* action, NSString* modelId) {
+                         if ([action isEqual:@"use"]) {
+                             snprintf(localModels.selected, sizeof(localModels.selected), "%s", modelId.UTF8String);
+                             for (int i = 0; i < ASCOLTO_LOCAL_MODEL_COUNT; i++) {
+                                 localModels.models[i].selected = !strcmp(localModels.models[i].id, modelId.UTF8String);
+                             }
+                         } else if ([action isEqual:@"remove"]) {
+                             for (int i = 0; i < ASCOLTO_LOCAL_MODEL_COUNT; i++) {
+                                 if (!strcmp(localModels.models[i].id, modelId.UTF8String)) {
+                                     localModels.models[i].state = ASCOLTO_MODEL_MISSING;
+                                 }
+                             }
+                         } else if ([action isEqual:@"download"]) {
+                             for (int i = 0; i < ASCOLTO_LOCAL_MODEL_COUNT; i++) {
+                                 if (!strcmp(localModels.models[i].id, modelId.UTF8String)) {
+                                     localModels.models[i].state = ASCOLTO_MODEL_READY;
+                                 }
+                             }
+                         }
+                     },
+                     @"languageMenu": languageMenuFixture ?: menu(@"Language"),
+                     @"speakersMenu": speakersMenuFixture ?: menu(@"Speakers"),
+                     @"micMenu": micMenuFixture ?: menu(@"Microphone"),
+                     @"sysMenu": sysMenuFixture ?: menu(@"Call audio")};
         } target:target];
         NSCAssert([[controller valueForKey:@"category"] isEqual:@"Call"], @"The shared window opens on Call, not on Home");
         NSDictionary *profile = @{@"connected": @YES, @"model": @"fixture-model", @"models": @[@{@"id": @"fixture-model", @"name": @"Available model from provider"}], @"transcription_models":@[@{@"id":@"fixture-stt",@"name":@"Dedicated STT model from OpenRouter"}]};
@@ -561,6 +747,7 @@ int main(int argc, const char **argv) {
         }
         [controller setValue:@"Transcription" forKey:@"category"];
         [controller.window setContentSize:NSMakeSize(1080,820)];
+        [controller openModelSheet:nil];
         for(NSString *theme in @[@"light",@"dark"]){
             controller.window.appearance=[NSAppearance appearanceNamed:[theme isEqual:@"light"]?NSAppearanceNameAqua:NSAppearanceNameDarkAqua];
             for(NSString *state in @[@"initial",@"downloading",@"ready-retry",@"recording",@"unsupported",@"cloud",@"nemotron-ready",@"nemotron-downloading",@"bf16-ready",@"bf16-preparing",@"bf16-error",@"q8-ready",@"q8-downloading"]){
@@ -619,6 +806,7 @@ int main(int argc, const char **argv) {
             NSCAssert(matchingAction,@"Actions follow the displayed precision");
             NSCAssert(!strcmp(localModels.selected,"whistle"),@"Browsing precision does not activate a model");
         }
+        [controller closeModelSheet:nil];
         /* Two-destination shell: Call opens by default and only Call plus
            Settings sit at the top level; settings pages are indented below. */
         for (NSString *theme in @[@"light", @"dark"]) {
@@ -682,6 +870,9 @@ int main(int argc, const char **argv) {
         verifySettingsShell(controller, directory, ^(NSInteger mic, NSInteger audio, NSInteger ax, NSInteger calendar) {
             microphonePermission = mic; audioPermission = audio;
             accessibilityPermission = ax; calendarPermission = calendar;
+        });
+        verifyTranscriptionSettings(controller, directory, &localModels, ^(NSMenu* l, NSMenu* s, NSMenu* m, NSMenu* sys) {
+            languageMenuFixture = l; speakersMenuFixture = s; micMenuFixture = m; sysMenuFixture = sys;
         });
         verifyAdvancedSettings(controller, directory,
             ^(NSDictionary *queue) { localQueueFixture = queue; },

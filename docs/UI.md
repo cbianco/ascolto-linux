@@ -155,13 +155,13 @@ assets in `assets/chatgpt-logo*.svg` come from the
 
 ## Integrated task controls and storage feedback
 
-The native Transcription category keeps the on-device model catalog and its
-language and speaker controls. Whistle remains the included default; Whisper
-large-v3-turbo Q5, Parakeet TDT v3
-and Qwen3-ASR 1.7B are optional verified downloads with explicit activation.
-The editable design document records this implemented control hierarchy. See
-[Local transcription model design](design/local-transcription-models.md) for
-download states, concise evidence-based copy and next-session selection.
+The native Transcription page holds the model in use, call language, speaker
+recognition, audio devices and audio retention. Clicking Change opens a modal sheet
+to inspect all four model states (in use, download, downloading with progress/cancel,
+and ready with use/remove). Whistle remains the included default; Whisper, Parakeet
+and Qwen3 are optional verified downloads. Nemotron 3.5 Transcribe is grouped under
+a separate collapsible experimental models section (36 GB+). Selecting a model
+applies from the next call and immediately updates the displayed Model in use.
 
 Transcription presents a dedicated OpenRouter transcription catalog, an explicit
 saved MIC/SYS audio upload consent, and an independent post-call automatic

@@ -1,6 +1,6 @@
 # 10: Transcription settings and model sheet
 
-Status: ready-for-agent
+Status: done
 Blocked by: 09
 Spec: ../spec.md
 

@@ -12,4 +12,6 @@
 - (void)refreshNativeValues;
 - (void)cancelWorker;
 - (void)performAITask:(NSString*)action;
+- (void)openModelSheet:(id)sender;
+- (void)closeModelSheet:(id)sender;
 @end
