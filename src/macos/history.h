@@ -57,6 +57,14 @@ void AscoltoLoadRecentCalls(NSString* configPath, NSInteger limit, void (^comple
 /* Bounded previews read off the UI thread with the rest of the detail. */
 @property (nonatomic, copy) NSString* recapMarkdown;
 @property (nonatomic, copy) NSString* transcriptMarkdown;
+/* Latest local (re)transcription of this call: its own job or the newest
+ * version, empty when none ran. The Activity tab renders these states. */
+@property (nonatomic, copy) NSString* localTranscriptionState;
+@property (nonatomic, copy) NSString* localTranscriptionModelID;
+@property (nonatomic, copy) NSString* localTranscriptionError;
+@property (nonatomic, copy) NSString* localTranscriptionLanguage;
+/* Kept stereo M4A audio, a finished call and no version already running. */
+@property (nonatomic, assign) BOOL canRetranscribe;
 @end
 
 void AscoltoLoadCallDetail(NSString* configPath, int64_t sessionID, void (^completion)(AscoltoCallDetail* detail));

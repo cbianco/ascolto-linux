@@ -3,12 +3,15 @@
 #import <Cocoa/Cocoa.h>
 #import "../src/macos/settings.h"
 #import "../src/macos/calls.h"
+#import "../src/macos/activity.h"
 #import "../src/macos/history.h"
 #import "../src/macos/player.h"
 #import "../src/macos/strings.h"
 #import "../src/macos/theme.h"
 #import "../src/macos/live_panel.h"
 #import "../src/macos/onboarding.h"
+#include <AudioToolbox/AudioToolbox.h>
+#include <ImageIO/ImageIO.h>
 #include <assert.h>
 #include <math.h>
 #include <sqlite3.h>
@@ -38,6 +41,12 @@
 
 @interface AscoltoCallsViewController (HistoryTesting)
 - (void)controlTextDidChange:(NSNotification*)notification;
+- (void)loadDetailFor:(AscoltoCallRecord*)call;
+- (void)selectCall:(AscoltoCallRecord*)record;
+@end
+
+@interface AscoltoActivityViewController (HistoryTesting)
+- (void)render;
 @end
 
 static NSMenuItem *find_action(NSMenu *menu, SEL action) {
@@ -66,6 +75,37 @@ static BOOL view_contains_text(NSView *view, NSString *text) {
   for (NSView *child in view.subviews)
     if (view_contains_text(child, text)) return YES;
   return NO;
+}
+
+/* A real stereo AAC archive: local re-transcription decodes it before it
+ * commits a version, so a placeholder would only exercise the error path. */
+static void write_m4a_fixture(const char *path) {
+  CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8*)path, strlen(path), false);
+  assert(url);
+  AudioStreamBasicDescription compressed = {.mSampleRate = 16000, .mFormatID = kAudioFormatMPEG4AAC,
+      .mChannelsPerFrame = 2, .mFramesPerPacket = 1024};
+  UInt32 formatSize = sizeof(compressed);
+  assert(!AudioFormatGetProperty(kAudioFormatProperty_FormatInfo, 0, NULL, &formatSize, &compressed));
+  ExtAudioFileRef file = NULL;
+  assert(!ExtAudioFileCreateWithURL(url, kAudioFileM4AType, &compressed, NULL, kAudioFileFlags_EraseFile, &file));
+  CFRelease(url);
+  AudioStreamBasicDescription raw = {.mSampleRate = 16000, .mFormatID = kAudioFormatLinearPCM,
+      .mFormatFlags = kAudioFormatFlagsNativeFloatPacked, .mBytesPerPacket = 8,
+      .mFramesPerPacket = 1, .mBytesPerFrame = 8, .mChannelsPerFrame = 2, .mBitsPerChannel = 32};
+  assert(!ExtAudioFileSetProperty(file, kExtAudioFileProperty_ClientDataFormat, sizeof(raw), &raw));
+  float tones[8192];
+  for (unsigned position = 0; position < 16000; position += 4096) {
+    unsigned count = 16000 - position > 4096 ? 4096 : 16000 - position;
+    for (unsigned i = 0; i < count; i++) {
+      double time = (double)(position + i) / 16000;
+      tones[2 * i] = (float)(.2 * sin(2 * M_PI * 440 * time));
+      tones[2 * i + 1] = (float)(.6 * sin(2 * M_PI * 880 * time));
+    }
+    AudioBufferList buffers = {.mNumberBuffers = 1,
+        .mBuffers = {{.mNumberChannels = 2, .mDataByteSize = count * 8, .mData = tones}}};
+    assert(!ExtAudioFileWrite(file, count, &buffers));
+  }
+  assert(!ExtAudioFileDispose(file));
 }
 
 static void write_text(const char *path, const char *text) {
@@ -447,7 +487,7 @@ static int64_t seed_detail_call(const char *directory, int64_t *files_session) {
           withIntermediateDirectories:YES attributes:nil error:NULL]);
   assert([files createDirectoryAtPath:[folder stringByAppendingPathComponent:@"Live-translation"]
           withIntermediateDirectories:YES attributes:nil error:NULL]);
-  write_text(audio.fileSystemRepresentation, "stereo m4a fixture");
+  write_m4a_fixture(audio.fileSystemRepresentation);
   write_text(transcript.fileSystemRepresentation,
       "# Trascrizione\n\n[00:12] Luca: We should ship the beta next week.\n"
       "[00:41] Mario: I need to test the rollback first.\n");
@@ -655,7 +695,7 @@ static int64_t seed_player_call(const char *directory) {
   NSFileManager *files = NSFileManager.defaultManager;
   assert([files createDirectoryAtPath:[folder stringByAppendingPathComponent:@"Audio"]
           withIntermediateDirectories:YES attributes:nil error:NULL]);
-  write_text(audio.fileSystemRepresentation, "stereo m4a fixture");
+  write_m4a_fixture(audio.fileSystemRepresentation);
   write_text(transcript.fileSystemRepresentation, "# Riunione lunga\n");
 
   sqlite3 *db = open_database(directory);
@@ -895,7 +935,7 @@ static int64_t seed_translation_call(const char *directory, int64_t *mic_session
           withIntermediateDirectories:YES attributes:nil error:NULL]);
   assert([files createDirectoryAtPath:[folder stringByAppendingPathComponent:@"Live-translation"]
           withIntermediateDirectories:YES attributes:nil error:NULL]);
-  write_text(audio.fileSystemRepresentation, "stereo m4a fixture");
+  write_m4a_fixture(audio.fileSystemRepresentation);
   write_text(transcript.fileSystemRepresentation,
       "# Trascrizione\n\n[00:12] Luca: We should ship the beta next week.\n");
 
@@ -1621,8 +1661,8 @@ static void verify_call_detail(AscoltoSettingsWindow *mainWindow,
     assert(view_has_text(detail, @"We should ship the beta next week."));
     verify_transcript_tab(mainWindow, calls, previews, session, files_session);
 
-    /* Activity: what happened, with a diagnostics copy that has no audio and
-     * no call text. */
+    /* Activity: what happened. Diagnostics moved into the header's menu, so
+     * the tab itself has no copy button and no privacy footnote. */
     click_tab(detail, @"detailTabActivity");
     assert(view_has_text(detail, @"Cosa è successo a questa call"));
     assert(view_has_text(detail, @"Registrazione"));
@@ -1631,20 +1671,11 @@ static void verify_call_detail(AscoltoSettingsWindow *mainWindow,
     assert(view_has_text(detail, @"Riassunto"));
     assert(view_has_text(detail, @"Completata"));
     assert(view_has_text(detail, @"Completato"));
-    assert(view_has_text(detail, @"La diagnostica non contiene audio né testo della call."));
-    NSButton *copy = (NSButton *)view_with_identifier(detail, @"copyDiagnostics");
-    assert(copy && copy.enabled);
+    assert(!view_with_identifier(detail, @"copyDiagnostics"));
+    assert(!view_has_text(detail, @"La diagnostica non contiene audio né testo della call."));
+    NSButton *transcribe = (NSButton *)view_with_identifier(detail, @"retranscribeCall");
+    assert(transcribe && [transcribe.title isEqualToString:@"Ritrascrivi sul Mac"]);
     write_detail_preview(mainWindow, window, @"call-detail-activity.png", previews);
-    [copy performClick:nil];
-    NSString *copied = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
-    assert([copied containsString:@"Ascolto call diagnostics"]);
-    assert([copied containsString:@"Session: "]);
-    assert([copied containsString:@"Language: en"]);
-    assert([copied containsString:@"Turns: 5"]);
-    assert(![copied containsString:@"Design review"]);
-    assert(![copied containsString:@"We should ship the beta"]);
-    assert(![copied containsString:@".m4a"]);
-    assert(view_has_text(detail, @"Diagnostica copiata"));
 
     /* Details list only files that exist: the stale recap artifact is hidden
      * while the saved note stays visible. */
@@ -1692,6 +1723,408 @@ static void verify_call_detail(AscoltoSettingsWindow *mainWindow,
     back = (NSButton *)view_with_identifier(detail, @"detailBack");
     [back performClick:nil];
     assert(detail.hidden && ![(NSView *)[calls valueForKey:@"listPage"] isHidden]);
+  }];
+}
+
+/* Ticket 22: the overflow menu copies diagnostics from every tab and the
+ * Activity tab's Trascrizione row drives local re-transcription. The real
+ * enqueue runs against this temporary archive; the deferred worker is not
+ * started, so the new version stays queued and no model is loaded. */
+static void copy_diagnostics_from_menu(NSView *detail) {
+  NSButton *more = (NSButton *)view_with_identifier(detail, @"detailMore");
+  assert(more && more.menu);
+  NSMenuItem *item = more.menu.itemArray.firstObject;
+  assert(item && item.target && item.action);
+  [NSApp sendAction:item.action to:item.target from:item];
+}
+
+/* The open menu is its own window; compose its real AppKit text over the
+ * board's surface (menu material is drawn by the window server). */
+static void write_menu_preview(NSMenu *menu, NSView *anchor, NSString *name,
+                               NSString *previews) {
+  /* A menu only tracks while its window is key. */
+  [NSApp activateIgnoringOtherApps:YES];
+  [anchor.window makeKeyAndOrderFront:nil];
+  [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+  __block NSBitmapImageRep *captured = nil;
+  for (int attempt = 0; attempt < 2 && !captured; attempt++) {
+    __block NSTimer *poll = nil;
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:2];
+    poll = [NSTimer timerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *value) {
+      (void)value;
+      for (NSWindow *window in NSApp.windows) {
+        BOOL popup = window.level == NSPopUpMenuWindowLevel ||
+                     [window.className containsString:@"Menu"];
+        if (!window.isVisible || !popup || !window.contentView) continue;
+        NSView *content = window.contentView;
+        NSBitmapImageRep *rep = [content bitmapImageRepForCachingDisplayInRect:content.bounds];
+        [content cacheDisplayInRect:content.bounds toBitmapImageRep:rep];
+        if (!rep) continue;
+        captured = rep;
+        break;
+      }
+      if (captured || deadline.timeIntervalSinceNow <= 0) {
+        [poll invalidate];
+        [menu cancelTracking];
+      }
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:poll forMode:NSRunLoopCommonModes];
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(NSMidX(anchor.bounds), 0) inView:anchor];
+    [poll invalidate];
+  }
+  NSBitmapImageRep *card = nil;
+  if (captured) {
+    /* The menu material belongs to the window server and is not in the cached
+     * layer; compose the real item text over the board's card surface. */
+    CGFloat width = captured.pixelsWide, height = captured.pixelsHigh;
+    card = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+        pixelsWide:width pixelsHigh:height bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
+        isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:card];
+    [[NSColor whiteColor] setFill];
+    NSRectFill(NSMakeRect(0, 0, width, height));
+    [captured drawInRect:NSMakeRect(0, 0, width, height)];
+    [[NSColor colorWithWhite:0 alpha:0.14] setStroke];
+    [NSBezierPath strokeRect:NSInsetRect(NSMakeRect(0, 0, width, height), 0.5, 0.5)];
+    [NSGraphicsContext restoreGraphicsState];
+  } else {
+    /* Without a tracking session (a background test process can be refused
+     * activation) draw the menu item's own attributed title. */
+    NSAttributedString *title = menu.itemArray.firstObject.attributedTitle;
+    NSSize size = [title size];
+    CGFloat width = ceil(size.width) + 32, height = ceil(size.height) + 20;
+    card = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+        pixelsWide:width pixelsHigh:height bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
+        isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:card];
+    [[NSColor whiteColor] setFill];
+    NSRectFill(NSMakeRect(0, 0, width, height));
+    [title drawAtPoint:NSMakePoint(16, 10)];
+    [[NSColor colorWithWhite:0 alpha:0.14] setStroke];
+    [NSBezierPath strokeRect:NSInsetRect(NSMakeRect(0, 0, width, height), 0.5, 0.5)];
+    [NSGraphicsContext restoreGraphicsState];
+  }
+  assert(card);
+  NSData *png = [card representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+  assert(png && [png writeToFile:[previews stringByAppendingPathComponent:name] atomically:YES]);
+}
+
+static void write_sheet_preview(AscoltoSettingsWindow *mainWindow, NSWindow *sheet,
+                                NSString *name, NSString *previews) {
+  [mainWindow layoutSharedWindow];
+  [mainWindow.window.contentView layoutSubtreeIfNeeded];
+  [[(NSViewController *)[mainWindow valueForKey:@"calls"] view] layoutSubtreeIfNeeded];
+  [mainWindow.window displayIfNeeded];
+  /* A sheet disables its parent, and the cached page then renders blank. Use
+   * the Activity screenshot written just before opening it as the backdrop. */
+  NSData *basePNG = [NSData dataWithContentsOfFile:[previews stringByAppendingPathComponent:@"call-detail-activity.png"]];
+  if (!basePNG) basePNG = shared_window_png(mainWindow);
+  NSBitmapImageRep *baseRep = [NSBitmapImageRep imageRepWithData:basePNG];
+  NSView *content = sheet.contentView;
+  NSBitmapImageRep *sheetRep = [content bitmapImageRepForCachingDisplayInRect:content.bounds];
+  [content cacheDisplayInRect:content.bounds toBitmapImageRep:sheetRep];
+  assert(baseRep && sheetRep);
+  /* The board dims the parent more than the default sheet does. */
+  CGImageRef base = baseRep.CGImage, sheetImage = sheetRep.CGImage;
+  assert(base && sheetImage);
+  size_t width = CGImageGetWidth(base) * 2, height = CGImageGetHeight(base) * 2;
+  CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+  CGContextRef context = CGBitmapContextCreate(NULL, width, height, 8, 0, space,
+      (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+  CGColorSpaceRelease(space);
+  assert(context);
+  CGContextDrawImage(context, CGRectMake(0, 0, width, height), base);
+  CGContextSetRGBFillColor(context, 0, 0, 0, 0.45);
+  CGContextFillRect(context, CGRectMake(0, 0, width, height));
+  CGFloat sheetWidth = CGImageGetWidth(sheetImage), sheetHeight = CGImageGetHeight(sheetImage);
+  CGContextDrawImage(context, CGRectMake((width - sheetWidth) / 2, (height - sheetHeight) / 2,
+                                         sheetWidth, sheetHeight), sheetImage);
+  CGImageRef composed = CGBitmapContextCreateImage(context);
+  NSURL *url = [NSURL fileURLWithPath:[previews stringByAppendingPathComponent:name]];
+  CGImageDestinationRef destination = CGImageDestinationCreateWithURL((__bridge CFURLRef)url,
+      CFSTR("public.png"), 1, NULL);
+  assert(composed && destination);
+  CGImageDestinationAddImage(destination, composed, NULL);
+  assert(CGImageDestinationFinalize(destination));
+  CFRelease(destination);
+  CGImageRelease(composed);
+  CGContextRelease(context);
+}
+
+static void verify_retranscription_and_menu(AscoltoSettingsWindow *mainWindow,
+                                            AscoltoCallsViewController *calls,
+                                            NSString *previews, int64_t session,
+                                            int64_t filesSession, const char *directory,
+                                            ascolto_local_models_t *models) {
+  NSWindow *window = mainWindow.window;
+  window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+  [window.appearance performAsCurrentDrawingAppearance:^{
+    [window setContentSize:NSMakeSize(1080, 720)];
+    [mainWindow layoutSharedWindow];
+    [window.contentView layoutSubtreeIfNeeded];
+    open_detail_card(calls, session);
+    pump_run_loop(0.6);
+    NSView *detail = [calls valueForKey:@"detailContainer"];
+    click_tab(detail, @"detailTabActivity");
+    pump_run_loop(0.2);
+
+    /* The overflow menu is on every tab, immediately left of the folder
+     * action, with a tooltip, an accessibility label and its caption. */
+    NSButton *more = (NSButton *)view_with_identifier(detail, @"detailMore");
+    assert(more && more.toolTip.length && more.accessibilityLabel.length);
+    assert([more.accessibilityLabel isEqualToString:@"Altre azioni"]);
+    assert(more.menu && more.menu.itemArray.count == 1);
+    NSMenuItem *copyItem = more.menu.itemArray.firstObject;
+    assert([copyItem.attributedTitle.string containsString:@"Copia diagnostica"]);
+    assert([copyItem.attributedTitle.string containsString:@"Senza audio né testo della call"]);
+    NSButton *reveal = (NSButton *)view_with_identifier(detail, @"detailShowInFinder");
+    assert(reveal && NSMinX(reveal.frame) > 0);
+    /* Rendering rebuilds the header, so take the live button for the preview. */
+    NSButton *liveMore = (NSButton *)view_with_identifier(detail, @"detailMore");
+    write_menu_preview(liveMore.menu, liveMore, @"call-detail-more-menu.png", previews);
+
+    /* Copy from Riassunto, Trascrizione and Attività. The confirmation sits
+     * near the button and removes itself. */
+    const char *tabs[] = {"detailTabSummary", "detailTabTranscript", "detailTabActivity"};
+    for (int index = 0; index < 3; index++) {
+      click_tab(detail, @(tabs[index]));
+      pump_run_loop(0.1);
+      [NSPasteboard.generalPasteboard clearContents];
+      copy_diagnostics_from_menu(detail);
+      NSString *copied = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+      assert([copied containsString:@"Ascolto call diagnostics"]);
+      assert([copied containsString:@"Session: "]);
+      assert([copied containsString:@"Language: en"]);
+      assert([copied containsString:@"Turns: 5"]);
+      assert(![copied containsString:@"Design review"]);
+      assert(![copied containsString:@"We should ship the beta"]);
+      assert(![copied containsString:@".m4a"]);
+      NSView *confirmation = view_with_identifier(detail, @"diagnosticsCopied");
+      assert(confirmation && view_has_text(confirmation, @"Diagnostica copiata"));
+      if (index == 0)
+        write_detail_preview(mainWindow, window, @"call-detail-diagnostics-copied.png", previews);
+    }
+    pump_run_loop(3.4);
+    assert(!view_with_identifier(detail, @"diagnosticsCopied"));
+
+    /* Activity has no copy button and no footnote: both moved to the menu. */
+    assert(!view_with_identifier(detail, @"copyDiagnostics"));
+    assert(!view_has_text(detail, @"La diagnostica non contiene audio né testo della call."));
+
+    /* The completed call offers the local choice. */
+    NSButton *transcribe = (NSButton *)view_with_identifier(detail, @"retranscribeCall");
+    assert(transcribe && [transcribe.title isEqualToString:@"Ritrascrivi sul Mac"]);
+    AscoltoCallRecord *record = [calls valueForKey:@"selected"];
+    NSString *transcriptPath = record.transcriptPath;
+    NSString *before = [NSString stringWithContentsOfFile:transcriptPath encoding:NSUTF8StringEncoding error:NULL];
+    assert(before.length > 0);
+    NSString *audioPath = ((AscoltoCallDetail *)[calls valueForKey:@"detail"]).artifacts[@"audio_m4a"];
+    NSData *audioBefore = [NSData dataWithContentsOfFile:audioPath];
+    assert(audioBefore.length > 0);
+    ascolto_local_models_snapshot_t beforeModels = {0};
+    ascolto_local_models_snapshot(models, &beforeModels);
+    /* The sheet groups the two Nemotron packages, as the design does. The
+     * catalog is the only substitute: the real enqueue still decodes the
+     * saved audio and commits a version. */
+    ascolto_local_models_snapshot_t catalog = {0};
+    snprintf(catalog.selected, sizeof(catalog.selected), "whistle");
+    snprintf(catalog.models[0].id, sizeof(catalog.models[0].id), "whistle");
+    snprintf(catalog.models[0].name, sizeof(catalog.models[0].name), "Whistle");
+    catalog.models[0].state = ASCOLTO_MODEL_INCLUDED;
+    snprintf(catalog.models[4].id, sizeof(catalog.models[4].id), "nemotron-3.5-q8");
+    snprintf(catalog.models[4].name, sizeof(catalog.models[4].name), "Nemotron 3.5 Transcribe Q8_0");
+    catalog.models[4].state = ASCOLTO_MODEL_READY;
+    snprintf(catalog.models[5].id, sizeof(catalog.models[5].id), "nemotron-3.5-bf16-ssd");
+    snprintf(catalog.models[5].name, sizeof(catalog.models[5].name), "Nemotron 3.5 Transcribe BF16 SSD");
+    catalog.models[5].state = ASCOLTO_MODEL_MISSING;
+    calls.localModelsFixture = [NSData dataWithBytes:&catalog length:sizeof(catalog)];
+    [transcribe performClick:nil];
+    pump_run_loop(0.3);
+    NSPanel *sheet = [calls valueForKey:@"retranscriptionSheet"];
+    assert(sheet && sheet.sheetParent == window);
+    assert(sheet.identifier && [sheet.identifier isEqual:@"retranscriptionSheet"]);
+    NSPopUpButton *modelPopup = (NSPopUpButton *)view_with_identifier(sheet.contentView, @"retranscribeModel");
+    NSView *precision = (NSView *)view_with_identifier(sheet.contentView, @"retranscribePrecision");
+    NSButton *precision8 = (NSButton *)view_with_identifier(sheet.contentView, @"retranscribePrecision:8");
+    NSButton *precision16 = (NSButton *)view_with_identifier(sheet.contentView, @"retranscribePrecision:16");
+    NSPopUpButton *languagePopup = (NSPopUpButton *)view_with_identifier(sheet.contentView, @"retranscribeLanguage");
+    NSButton *confirm = (NSButton *)view_with_identifier(sheet.contentView, @"retranscribeConfirm");
+    NSButton *cancel = (NSButton *)view_with_identifier(sheet.contentView, @"retranscribeCancel");
+    NSButton *manage = (NSButton *)view_with_identifier(sheet.contentView, @"retranscribeManage");
+    assert(modelPopup && precision && precision8 && precision16 && languagePopup && confirm && cancel && manage);
+    assert([modelPopup.itemArray.firstObject.title isEqualToString:@"Whistle"]);
+    assert(precision.hidden);
+    assert([languagePopup.selectedItem.representedObject isEqual:@"en"]);
+    NSMenuItem *nemotronItem = nil;
+    for (NSMenuItem *item in modelPopup.itemArray)
+      if ([item.title isEqualToString:@"Nemotron 3.5 Transcribe"]) nemotronItem = item;
+    assert(nemotronItem);
+    [modelPopup selectItem:nemotronItem];
+    [NSApp sendAction:modelPopup.action to:modelPopup.target from:modelPopup];
+    assert(!precision.hidden && precision8.enabled && !precision16.enabled);
+    assert([[precision8 valueForKey:@"segmentSelected"] boolValue]);
+    assert(![[precision16 valueForKey:@"segmentSelected"] boolValue]);
+    assert([nemotronItem.representedObject isEqual:@"nemotron-3.5-q8"]);
+    [precision8 performClick:nil];
+    assert([nemotronItem.representedObject isEqual:@"nemotron-3.5-q8"]);
+    assert(view_contains_text(sheet.contentView, @"Ritrascrivi sul Mac"));
+    assert(view_contains_text(sheet.contentView, @"La nuova trascrizione si aggiunge alla coda."));
+    assert(view_contains_text(sheet.contentView, @"Gestisci modelli"));
+    assert([precision8.title isEqual:@"8 bit"] && [precision16.title isEqual:@"16 bit"]);
+    write_sheet_preview(mainWindow, sheet, @"call-detail-retranscription.png", previews);
+
+    [confirm performClick:nil];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:10];
+    sqlite3 *db = open_database(directory);
+    int64_t version = 0, job = 0;
+    while (deadline.timeIntervalSinceNow > 0) {
+      pump_run_loop(0.05);
+      sqlite3_stmt *statement = NULL;
+      if (sqlite3_prepare_v2(db,
+          "SELECT v.id,j.id,j.state,j.model_id,j.language FROM sessions v "
+          "JOIN native_transcription_jobs j ON j.session_id=v.id "
+          "WHERE json_extract(v.metadata_json,'$.native_transcription_source_session')=?1 "
+          "ORDER BY v.id DESC LIMIT 1", -1, &statement, NULL) != SQLITE_OK) continue;
+      sqlite3_bind_int64(statement, 1, session);
+      version = 0;
+      job = 0;
+      if (sqlite3_step(statement) == SQLITE_ROW) {
+        version = sqlite3_column_int64(statement, 0);
+        job = sqlite3_column_int64(statement, 1);
+        const unsigned char *state = sqlite3_column_text(statement, 2);
+        const unsigned char *model = sqlite3_column_text(statement, 3);
+        const unsigned char *language = sqlite3_column_text(statement, 4);
+        if (state && model && language && !strcmp((const char *)state, "queued") &&
+            !strcmp((const char *)model, "nemotron-3.5-q8") && !strcmp((const char *)language, "en")) {
+          sqlite3_finalize(statement);
+          break;
+        }
+      }
+      sqlite3_finalize(statement);
+    }
+    assert(version > 0 && version != session && job > 0);
+    /* The queued version is a separate session: the original transcript and
+     * audio are still there, unchanged, and the saved model did not move. */
+    NSString *after = [NSString stringWithContentsOfFile:transcriptPath encoding:NSUTF8StringEncoding error:NULL];
+    assert([before isEqualToString:after]);
+    assert([[NSData dataWithContentsOfFile:audioPath] isEqualToData:audioBefore]);
+    ascolto_local_models_snapshot_t afterModels = {0};
+    ascolto_local_models_snapshot(models, &afterModels);
+    assert(!strcmp(beforeModels.selected, afterModels.selected));
+    assert(sheet.sheetParent == nil);
+    pump_run_loop(0.8);
+    assert(!view_with_identifier(detail, @"retranscribeCall"));
+    assert(view_has_text(detail, @"In coda"));
+    assert(view_has_text(detail, @"Nemotron 3.5 Transcribe · la trascrizione precedente resta"));
+    write_detail_preview(mainWindow, window, @"call-detail-activity-queued.png", previews);
+
+    /* Running versions say "In corso" with the model and no action too. */
+    sqlite3_stmt *running = NULL;
+    assert(sqlite3_prepare_v2(db,
+        "UPDATE native_transcription_jobs SET state='running',owner='fixture-worker',finished_at_ms=NULL WHERE id=?1",
+        -1, &running, NULL) == SQLITE_OK);
+    sqlite3_bind_int64(running, 1, job);
+    assert(sqlite3_step(running) == SQLITE_DONE);
+    sqlite3_finalize(running);
+    [calls loadDetailFor:[calls valueForKey:@"selected"]];
+    pump_run_loop(0.6);
+    assert(view_has_text(detail, @"In corso"));
+    assert(view_has_text(detail, @"Nemotron 3.5 Transcribe · la trascrizione precedente resta"));
+    assert(!view_with_identifier(detail, @"retranscribeCall"));
+
+    /* A failed version keeps the previous transcript and offers the same
+     * choice again. */
+    sqlite3_stmt *update = NULL;
+    assert(sqlite3_prepare_v2(db,
+        "UPDATE native_transcription_jobs SET state='failed',owner=NULL,"
+        "finished_at_ms=queued_at_ms+1000,error_code='decode_failed' WHERE id=?1",
+        -1, &update, NULL) == SQLITE_OK);
+    sqlite3_bind_int64(update, 1, job);
+    assert(sqlite3_step(update) == SQLITE_DONE);
+    sqlite3_finalize(update);
+    sqlite3_close(db);
+    [calls loadDetailFor:[calls valueForKey:@"selected"]];
+    pump_run_loop(0.8);
+    assert(view_has_text(detail, @"Non riuscita"));
+    assert(view_has_text(detail, @"Audio non preparato. La trascrizione precedente è conservata."));
+    NSButton *retry = (NSButton *)view_with_identifier(detail, @"retranscribeCall");
+    assert(retry && [retry.title isEqualToString:@"Riprova"]);
+    write_detail_preview(mainWindow, window, @"call-detail-activity-failed.png", previews);
+    [retry performClick:nil];
+    pump_run_loop(0.3);
+    NSPanel *again = [calls valueForKey:@"retranscriptionSheet"];
+    assert(again && again.sheetParent == window);
+    NSButton *againCancel = (NSButton *)view_with_identifier(again.contentView, @"retranscribeCancel");
+    assert(againCancel);
+    [againCancel performClick:nil];
+    pump_run_loop(0.2);
+    assert([calls valueForKey:@"retranscriptionSheet"] == nil);
+    assert(view_has_text(detail, @"Audio non preparato. La trascrizione precedente è conservata."));
+
+    /* Gestisci modelli closes the sheet and opens Settings > Transcription in
+     * the same window. */
+    [retry performClick:nil];
+    pump_run_loop(0.3);
+    again = [calls valueForKey:@"retranscriptionSheet"];
+    assert(again);
+    NSButton *againManage = (NSButton *)view_with_identifier(again.contentView, @"retranscribeManage");
+    assert(againManage);
+    [againManage performClick:nil];
+    pump_run_loop(0.6);
+    assert([calls valueForKey:@"retranscriptionSheet"] == nil);
+    assert([[mainWindow valueForKey:@"category"] isEqual:@"Transcription"]);
+    assert(mainWindow.window == window);
+
+    /* A call without kept audio has no re-transcription action at all. */
+    [mainWindow showCalls];
+    pump_run_loop(0.6);
+    [calls reload];
+    pump_run_loop(0.6);
+    AscoltoCallRecord *fileRecord = nil;
+    for (AscoltoCallRecord *candidate in [calls valueForKey:@"calls"])
+      if (candidate.sessionID == filesSession) fileRecord = candidate;
+    assert(fileRecord);
+    [calls selectCall:fileRecord];
+    pump_run_loop(0.6);
+    detail = [calls valueForKey:@"detailContainer"];
+    click_tab(detail, @"detailTabActivity");
+    pump_run_loop(0.2);
+    assert(!view_with_identifier(detail, @"retranscribeCall"));
+    calls.localModelsFixture = nil;
+
+    /* Recovery from Advanced > Activity lands on the same sheet even when the
+     * Call page is not in the window, and never resends the recap request. */
+    [mainWindow showActivity];
+    pump_run_loop(0.6);
+    [mainWindow stopActivityRefresh];
+    AscoltoActivityViewController *activity = [mainWindow valueForKey:@"activity"];
+    NSDictionary *failedTranscription = @{@"id": @3, @"task": @"transcription", @"phase": @"final",
+        @"attempt": @1, @"status": @"failed", @"provider": @"openrouter", @"model": @"fixture/stt",
+        @"error_code": @"network_error", @"queued_at_ms": @1000, @"started_at_ms": @2000,
+        @"finished_at_ms": @3000, @"progress_events": @[]};
+    NSDictionary *failedCall = @{@"id": @(session), @"title": @"Design review", @"label": @"Design review",
+        @"started_at_ms": @1000, @"state": @"completed", @"status": @"needs_attention",
+        @"turn_count": @5, @"needs_attention": @YES, @"operations": @[], @"attempts": @[failedTranscription],
+        @"retry_request": @{@"action": @"recap", @"session_id": @(session)},
+        @"local_transcription": @{@"can_retranscribe": @YES, @"language": @"it", @"versions": @[]}};
+    [activity setValue:@{@"summary": @{@"total_calls": @1, @"needs_attention": @1, @"running": @0},
+                         @"calls": @[failedCall]} forKey:@"snapshot"];
+    [activity render];
+    [window.contentView layoutSubtreeIfNeeded];
+    NSButton *activityRetry = (NSButton *)view_with_identifier(activity.view, @"activityRetranscribe");
+    assert(activityRetry && [activityRetry.title isEqualToString:@"Riprova"]);
+    [activityRetry performClick:nil];
+    pump_run_loop(0.4);
+    NSPanel *handoff = [calls valueForKey:@"retranscriptionSheet"];
+    assert(handoff && handoff.sheetParent == window);
+    NSPopUpButton *handoffLanguage = (NSPopUpButton *)view_with_identifier(handoff.contentView, @"retranscribeLanguage");
+    assert([handoffLanguage.selectedItem.representedObject isEqual:@"it"]);
+    NSButton *handoffCancel = (NSButton *)view_with_identifier(handoff.contentView, @"retranscribeCancel");
+    [handoffCancel performClick:nil];
+    pump_run_loop(0.2);
+    assert([calls valueForKey:@"retranscriptionSheet"] == nil);
   }];
 }
 
@@ -2652,6 +3085,9 @@ int main(int argc, const char **argv) {
           /* Ticket 07: rename in place and delete through the Trash. */
           verify_rename_and_delete(mainWindow, calls, previewDirectory, liveApp, archiveDirectory,
                                    detail_session, delete_session, delete_version);
+          /* Ticket 22: local re-transcription and the header's overflow menu. */
+          verify_retranscription_and_menu(mainWindow, calls, previewDirectory, detail_session,
+                                          files_session, archiveDirectory, liveApp->local_models);
         }];
         verify_delete_flat_legacy(directory);
         /* Ticket 06: each runtime records where it sat on the recording. */
@@ -2684,8 +3120,8 @@ int main(int argc, const char **argv) {
          "and Italian copy says riassunto; "
          "build/history-previews/call-list.png written in light Italian appearance");
     puts("Call detail: header date/time/duration/participants/language, "
-         "Riassunto, Attività diagnostics copy without audio or call text, "
-         "only saved files listed and guarded summary regeneration PASS");
+         "Riassunto, Attività row states, only saved files listed and guarded "
+         "summary regeneration PASS");
     puts("Transcript tab: canonical turns in time order with one colour per "
          "speaker shared with Dettagli, and Audio non conservato without audio "
          "or cloud controls PASS; build/history-previews/call-detail-transcript"
@@ -2699,6 +3135,14 @@ int main(int argc, const char **argv) {
          "single-language turns and the approved Others pairing rule with the "
          "runtime's recording offset PASS; build/history-previews/"
          "call-detail-transcript-{original,both,italian,mic-turn}.png written");
+    puts("Local re-transcription: the header menu copies diagnostics from every "
+         "tab with a self-removing confirmation, and Ritrascrivi sul Mac / "
+         "Riprova run the real enqueue into a queued version while the previous "
+         "transcript, audio and saved model stay unchanged; the queued, running "
+         "and failed rows match the boards and a call without audio has no "
+         "action PASS; build/history-previews/call-detail-{more-menu,"
+         "retranscription,activity-queued,activity-failed,"
+         "diagnostics-copied}.png written");
     puts("Rename and delete: Return saves the title, Escape and an empty title "
          "restore the previous one, delete confirms, drops the call with its "
          "retranscription versions and leaves their files in the Trash, and the "

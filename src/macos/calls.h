@@ -11,8 +11,17 @@
 @property (nonatomic, copy) void (^openPath)(NSString* path);
 /* Optional catalog so the detail names the model that transcribed a call. */
 @property (nonatomic, assign) ascolto_local_models_t* localModels;
+/* Local re-transcription: installed catalog, fixture and language list come
+ * from the window's options, like the settings pages. */
+@property (nonatomic, strong) NSData* localModelsFixture;
+@property (nonatomic, copy) NSMenu* (^localLanguageMenu)(void);
+@property (nonatomic, copy) void (^manageTranscriptionModels)(void);
 - (void)reload;
 - (void)stopLoading;
 /* Re-reads copied permission state so the setup banner follows Settings. */
 - (void)refreshSetup;
+/* Presents the model, precision and language choice for one call. Recovery in
+ * the Advanced activity list lands on this same sheet. */
+- (void)presentRetranscriptionForSession:(int64_t)sessionID language:(NSString*)language
+                              completion:(void (^)(BOOL queued, NSString* message))completion;
 @end

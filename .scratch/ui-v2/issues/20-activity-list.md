@@ -1,6 +1,6 @@
 # 20: Activity and diagnostics page as designed
 
-Status: ready-for-agent
+Status: done
 Blocked by: 12
 Spec: ../spec.md
 

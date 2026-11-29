@@ -299,21 +299,20 @@ static void verifyAdvancedSettings(AscoltoSettingsWindow *controller, NSString *
     NSCAssert(activityView.superview == page, @"Activity and diagnostics is embedded in the same subpage");
     NSCAssert(NSMaxY(activityView.frame) > NSHeight(page.bounds) - 110 && NSMaxY(activityView.frame) < NSHeight(page.bounds) - 90,
               @"The activity view starts below the breadcrumb band");
-    NSDictionary *call = @{@"id": @7, @"label": @"Design review", @"started_at_ms": @1792146065444, @"state": @"completed",
+    NSDictionary *call = @{@"id": @7, @"label": @"Design review", @"title": @"Design review", @"started_at_ms": @1792146065444, @"state": @"completed",
         @"status": @"needs_attention", @"outcome": @"Recap needs attention", @"reason": @"A generated citation did not match.",
         @"turn_count": @12, @"needs_attention": @YES, @"operations": @[], @"artifacts": @[],
         @"attempts": @[], @"retry_request": @{@"action": @"recap", @"session_id": @7},
         @"retry_reason": @"Review the recorded failure and retry.", @"safe_report": @"Session 7\nNo captured content.",
         @"local_transcription": @{@"can_retranscribe": @NO, @"reason": @"Saved audio is missing.", @"language": @"it", @"versions": @[]}};
     [activity setValue:@{@"summary": @{@"total_calls": @1, @"needs_attention": @1, @"running": @0}, @"calls": @[call]} forKey:@"snapshot"];
-    [activity setValue:@7 forKey:@"selectedID"];
     [activity performSelector:@selector(render)];
     [controller.window.contentView layoutSubtreeIfNeeded];
     [controller.window displayIfNeeded];
-    NSCAssert(containsLabel(activityView, @"Design review") && containsLabel(activityView, @"Needs attention"),
+    NSCAssert(containsLabel(activityView, @"Design review") && (containsLabel(activityView, @"Non riuscita") || containsLabel(activityView, @"Failed")),
               @"Activity lists all calls, including the ones that need attention");
-    NSCAssert(containsLabel(activityView, @"Generate / retry recap"), @"Recovery by retrying has its home in Advanced");
-    NSCAssert(containsLabel(activityView, @"Copy diagnostics…"), @"Diagnostics recovery has its home in Advanced");
+    NSCAssert(containsLabel(activityView, @"Riprova") || containsLabel(activityView, @"Retry"), @"Recovery by retrying has its home in Advanced");
+    NSCAssert(containsLabel(activityView, @"Copia diagnostica") || containsLabel(activityView, @"Copy diagnostics"), @"Diagnostics recovery has its home in Advanced");
     NSString *activityPNG = [directory stringByAppendingPathComponent:@"settings-it-advanced-activity.png"];
     NSCAssert([windowPNG(controller) writeToFile:activityPNG atomically:YES], @"Italian Activity preview must render");
 

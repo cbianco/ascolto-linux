@@ -1,240 +1,316 @@
 #import <Cocoa/Cocoa.h>
 #import "../src/macos/activity.h"
 #import "../src/macos/settings.h"
+#import "../src/macos/theme.h"
+#import "../src/macos/strings.h"
 #include "ascolto/retranscribe.h"
-#include <stdatomic.h>
 
-static atomic_bool enqueueCalled, enqueueWaitForCancel;
-static atomic_int enqueueFailure;
-static BOOL enqueueWasBackground;
-static NSString *enqueuedModel, *enqueuedLanguage;
-static int64_t enqueuedCall;
-static BOOL enqueueCancelled;
+/* This page never prepares audio: a failed transcription hands the call to the
+ * detail sheet. The seam is mocked only to satisfy the link. */
 int ascolto_retranscribe_enqueue(const char* config, const ascolto_local_models_snapshot_t* catalog,
     int64_t source, const char* model, const char* language, bool (*cancelled)(void*), void* context,
     int64_t* job, char* error, size_t cap) {
-    @autoreleasepool {
-        NSCAssert(!strcmp(config,"/unused/config.json") && catalog->models[0].id[0],@"Preparation receives immutable config and copied catalog");
-        enqueuedCall=source; enqueuedModel=@(model); enqueuedLanguage=@(language); enqueueWasBackground=!NSThread.isMainThread;
-        enqueueCalled=YES;
-        while(enqueueWaitForCancel && !cancelled(context)) [NSThread sleepForTimeInterval:0.002];
-        enqueueCancelled=cancelled(context);
-        if(enqueueCancelled) { snprintf(error,cap,"cancelled"); return 4; }
-        if(enqueueFailure) { snprintf(error,cap,"source_audio_missing"); return 5; }
-        *job=101; return 0;
-    }
+    (void)config; (void)catalog; (void)source; (void)model; (void)language; (void)cancelled; (void)context;
+    (void)job; (void)cap;
+    snprintf(error, cap, "invalid_request");
+    return 21;
 }
 
+/* The page is driven through the real shared window; the worker is replaced at
+ * the one seam that runs it, so no provider, network or archive is touched. */
 @interface AscoltoActivityViewController (Testing)
 - (void)render;
 - (void)runRequest:(NSDictionary*)request mutation:(BOOL)mutation;
+- (NSString*)buildDiagnosticsReport;
 @end
+
 @interface ActivityFixtureWindow : AscoltoActivityViewController
+@property (nonatomic, copy) void (^onRequest)(NSDictionary* request, BOOL mutation);
 @end
+
 @implementation ActivityFixtureWindow
-- (void)runRequest:(NSDictionary*)request mutation:(BOOL)mutation { (void)request; (void)mutation; }
+- (void)runRequest:(NSDictionary*)request mutation:(BOOL)mutation {
+    if (self.onRequest) {
+        self.onRequest(request, mutation);
+        return;
+    }
+    (void)request; (void)mutation;
+}
 @end
 
 static BOOL containsText(NSView* view, NSString* text) {
-    if([view isKindOfClass:NSTextField.class] && [[(NSTextField*)view stringValue] containsString:text]) return YES;
-    if([view isKindOfClass:NSButton.class] && [[(NSButton*)view title] containsString:text]) return YES;
-    for(NSView* child in view.subviews) if(containsText(child,text)) return YES;
+    if ([view isKindOfClass:NSTextField.class] && [[(NSTextField*)view stringValue] containsString:text]) return YES;
+    if ([view isKindOfClass:NSButton.class] && [[(NSButton*)view title] containsString:text]) return YES;
+    for (NSView* child in view.subviews) if (containsText(child, text)) return YES;
     return NO;
 }
+
 static NSButton* findButton(NSView* view, NSString* title) {
-    if([view isKindOfClass:NSButton.class] && [[(NSButton*)view title] isEqual:title]) return (NSButton*)view;
-    for(NSView* child in view.subviews) { NSButton* found=findButton(child,title); if(found) return found; }
+    if ([view isKindOfClass:NSButton.class] && [[(NSButton*)view title] isEqual:title]) return (NSButton*)view;
+    for (NSView* child in view.subviews) {
+        NSButton* found = findButton(child, title);
+        if (found) return found;
+    }
     return nil;
 }
-static NSView* findIdentifier(NSView* view, NSString* identifier) {
-    if([view.identifier isEqual:identifier]) return view;
-    for(NSView* child in view.subviews) { NSView* found=findIdentifier(child,identifier); if(found) return found; }
-    return nil;
+
+static NSData* windowPNG(AscoltoSettingsWindow* controller) {
+    NSView *sidebar = [controller valueForKey:@"sidebar"], *page = [controller valueForKey:@"page"];
+    NSSize size = NSMakeSize(NSWidth(sidebar.bounds) + NSWidth(page.bounds), MAX(NSHeight(sidebar.bounds), NSHeight(page.bounds)));
+    NSBitmapImageRep *left = [sidebar bitmapImageRepForCachingDisplayInRect:sidebar.bounds];
+    [sidebar cacheDisplayInRect:sidebar.bounds toBitmapImageRep:left];
+    NSBitmapImageRep *right = [page bitmapImageRepForCachingDisplayInRect:page.bounds];
+    [page cacheDisplayInRect:page.bounds toBitmapImageRep:right];
+    NSBitmapImageRep *out = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:size.width pixelsHigh:size.height
+        bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:out];
+    [[AscoltoTheme surface] setFill];
+    NSRectFill(NSMakeRect(0, 0, size.width, size.height));
+    [left drawInRect:NSMakeRect(0, size.height - NSHeight(sidebar.bounds), NSWidth(sidebar.bounds), NSHeight(sidebar.bounds))];
+    [right drawInRect:NSMakeRect(NSWidth(sidebar.bounds), size.height - NSHeight(page.bounds), NSWidth(page.bounds), NSHeight(page.bounds))
+             fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+    [NSGraphicsContext restoreGraphicsState];
+    return [out representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
 }
-static void pumpUntil(BOOL (^ready)(void)) {
-    NSDate* deadline=[NSDate dateWithTimeIntervalSinceNow:3];
-    while(!ready() && deadline.timeIntervalSinceNow>0) [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
-    NSCAssert(ready(),@"The background action must complete without blocking the main run loop");
-}
-static NSUInteger visibleTopLevelWindows(void) {
-    NSUInteger count=0; for(NSWindow* window in NSApp.windows) if(window.visible && !window.sheetParent) count++;
-    return count;
+
+static NSDictionary* boardRow(NSNumber* identifier, NSString* title, NSTimeInterval started,
+                              NSString* state, NSString* status, NSArray* operations,
+                              NSArray* attempts, NSNumber* attention, NSDictionary* retry,
+                              NSDictionary* local) {
+    NSMutableDictionary* row = [@{@"id": identifier, @"title": title, @"label": title,
+        @"started_at_ms": @(started), @"state": state, @"status": status,
+        @"turn_count": @12, @"needs_attention": attention, @"operations": operations,
+        @"attempts": attempts, @"retry_request": retry ?: NSNull.null} mutableCopy];
+    if (local) row[@"local_transcription"] = local;
+    return row;
 }
 
 int main(int argc, const char** argv) {
     @autoreleasepool {
-        [NSApplication sharedApplication]; [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        NSString* output=argc>1?@(argv[1]):@"build/activity-previews";
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        NSString* output = argc > 1 ? @(argv[1]) : @"build/activity-previews";
         [[NSFileManager defaultManager] createDirectoryAtPath:output withIntermediateDirectories:YES attributes:nil error:NULL];
-        ActivityFixtureWindow* controller=[[ActivityFixtureWindow alloc] initWithConfig:@"/unused/config.json"]; [controller stopRefreshing];
-        ascolto_local_models_snapshot_t catalog={0};
-        snprintf(catalog.models[0].id,sizeof(catalog.models[0].id),"whistle"); snprintf(catalog.models[0].name,sizeof(catalog.models[0].name),"Whistle"); catalog.models[0].state=ASCOLTO_MODEL_INCLUDED;
-        snprintf(catalog.models[1].id,sizeof(catalog.models[1].id),"whisper-turbo"); snprintf(catalog.models[1].name,sizeof(catalog.models[1].name),"Whisper"); catalog.models[1].state=ASCOLTO_MODEL_READY;
-        snprintf(catalog.models[2].id,sizeof(catalog.models[2].id),"qwen"); catalog.models[2].state=ASCOLTO_MODEL_MISSING;
-        snprintf(catalog.selected,sizeof(catalog.selected),"whisper-turbo");
-        NSData* modelFixture=[NSData dataWithBytes:&catalog length:sizeof(catalog)];
-        NSMenu* languageMenu=[[NSMenu alloc] init];
-        for(NSString* language in @[@"auto",@"en",@"it"]) { NSMenuItem* item=[[NSMenuItem alloc] initWithTitle:language action:nil keyEquivalent:@""]; item.representedObject=language; if([language isEqual:@"en"]) item.state=NSControlStateValueOn; [languageMenu addItem:item]; }
-        AscoltoSettingsWindow* host=[[AscoltoSettingsWindow alloc] initWithOptions:^NSDictionary* {
-            return @{@"config":@"/tmp/ascolto-unified-preview/config.json",@"localModelsFixture":modelFixture,@"languageMenu":languageMenu};
+
+        ActivityFixtureWindow* controller = [[ActivityFixtureWindow alloc] initWithConfig:@"/tmp/ascolto-activity-fixture/config.json"];
+        [controller stopRefreshing];
+
+        AscoltoSettingsWindow* host = [[AscoltoSettingsWindow alloc] initWithOptions:^NSDictionary* {
+            return @{@"config": @"/tmp/ascolto-activity-fixture/config.json"};
         } target:nil];
         [host stopActivityRefresh];
         [host setValue:controller forKey:@"activity"];
         [host showActivity];
-        NSWindow* originalWindow=host.window;
-        NSCAssert(NSApp.activationPolicy==NSApplicationActivationPolicyRegular,@"An open main window must be available to the Dock and Command-Tab");
-        NSUInteger originalWindowCount=visibleTopLevelWindows();
-        NSCAssert(controller.view.window==originalWindow,@"Diagnostics must be embedded in the single app window");
-        NSDictionary* attempt=@{@"id":@6,@"task":@"recap",@"phase":@"final",@"attempt":@1,@"status":@"failed",@"provider":@"openrouter",@"model":@"fixture/model",@"model_label":@"Fixture model",@"error_code":@"invalid_evidence",@"reason":@"A generated citation did not match the transcript. Publication was blocked.",@"queued_at_ms":@1792146408690,@"started_at_ms":@1792146408696,@"finished_at_ms":@1792146442002,@"elapsed_ms":@33312,@"events":@[@{@"status":@"queued",@"at_ms":@1792146408690},@{@"status":@"running",@"at_ms":@1792146408696},@{@"status":@"failed",@"at_ms":@1792146442002}],@"cancel_request":NSNull.null};
-        attempt = [attempt mutableCopy];
-        [(NSMutableDictionary*)attempt setObject:@[@{@"at_ms":@1792146442002,@"description":@"Chunk 3 of 18; Stage: validation; Section: actions; Item: 2; Citation: 1; Reason: quote_not_in_source."}] forKey:@"progress_events"];
-        NSDictionary* failed=@{@"id":@45,@"label":@"16 Oct 2026 · 12:21",@"started_at_ms":@1792146065444,@"state":@"completed",@"status":@"needs_attention",@"outcome":@"Recap needs attention",@"reason":@"Transcript saved. A generated citation did not match the source transcript.",@"turn_count":@91,@"needs_attention":@YES,@"operations":@[@{@"task":@"local_transcript",@"name":@"Local transcript",@"status":@"ready",@"reason":@"91 committed turns"},@{@"task":@"recap",@"name":@"Final recap",@"status":@"failed",@"reason":@"Publication blocked by evidence validation."}],@"artifacts":@[@{@"label":@"Open transcript",@"path":@"/fixture/transcript.md",@"is_directory":@NO}],@"attempts":@[attempt],@"retry_request":@{@"action":@"recap",@"session_id":@45,@"expected_provider":@"openrouter",@"expected_model":@"fixture/model"},@"safe_report":@"Session 45\nError: invalid_evidence\nNo captured content."};
-        failed=[failed mutableCopy];
-        [(NSMutableDictionary*)failed setObject:@{@"can_retranscribe":@YES,@"reason":@"Saved audio is available for a new local transcription.",@"language":@"it",@"versions":@[@{@"label":@"Original transcript",@"original":@YES,@"model_id":@"whistle",@"created_at_ms":@1792146065444,@"state":@"ready"},@{@"label":@"Version 2",@"original":@NO,@"model_id":@"whisper-turbo",@"created_at_ms":@1792146465444,@"state":@"running",@"progress":@0.42},@{@"label":@"Version 3",@"original":@NO,@"model_id":@"whisper-turbo",@"created_at_ms":@1792146465444,@"state":@"ready",@"path":@"/fixture/version/transcript.md"}]} forKey:@"local_transcription"];
-        NSMutableDictionary* empty=[failed mutableCopy]; empty[@"id"]=@47; empty[@"label"]=@"16 Oct 2026 · 13:06"; empty[@"status"]=@"Skipped"; empty[@"outcome"]=@"No speech detected"; empty[@"reason"]=@"No recap input."; empty[@"turn_count"]=@0; empty[@"needs_attention"]=@NO; empty[@"attempts"]=@[]; empty[@"retry_request"]=NSNull.null; empty[@"retry_reason"]=@"No committed speech to summarize."; empty[@"local_transcription"]=@{@"can_retranscribe":@NO,@"reason":@"Saved audio is missing or unreadable.",@"language":@"Unknown",@"versions":@[]};
-        [controller setValue:@{@"summary":@{@"total_calls":@2,@"needs_attention":@1,@"running":@0},@"calls":@[empty,failed]} forKey:@"snapshot"];
+
+        NSWindow* originalWindow = host.window;
+        NSCAssert(NSApp.activationPolicy == NSApplicationActivationPolicyRegular,
+                  @"An open main window must be available to the Dock and Command-Tab");
+        NSCAssert(controller.view.window == originalWindow,
+                  @"Activity & diagnostics must be embedded in the single app window");
+
+        /* Fixture data matching board 08b. Titles arrive in the snapshot, so
+         * the list never reads the archive on the main thread. */
+        NSCalendar* calendar = NSCalendar.currentCalendar;
+        NSDate* today = NSDate.date;
+        NSDateComponents* components = [calendar components:NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay fromDate:today];
+        components.hour = 14; components.minute = 56;
+        NSTimeInterval today1456 = [calendar dateFromComponents:components].timeIntervalSince1970 * 1000.0;
+        components.hour = 11; components.minute = 19;
+        NSTimeInterval today1119 = [calendar dateFromComponents:components].timeIntervalSince1970 * 1000.0;
+        NSDate* yesterday = [calendar dateByAddingUnit:NSCalendarUnitDay value:-1 toDate:today options:0];
+        components = [calendar components:NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay fromDate:yesterday];
+        components.hour = 9; components.minute = 26;
+        NSTimeInterval yesterday0926 = [calendar dateFromComponents:components].timeIntervalSince1970 * 1000.0;
+        components.hour = 17; components.minute = 18;
+        NSTimeInterval yesterday1718 = [calendar dateFromComponents:components].timeIntervalSince1970 * 1000.0;
+
+        NSDictionary* recapAttempt = @{@"id": @1, @"task": @"recap", @"phase": @"final", @"attempt": @1,
+            @"status": @"completed", @"provider": @"openrouter", @"model": @"anthropic/claude-sonnet",
+            @"queued_at_ms": @(today1456 - 5000), @"started_at_ms": @(today1456 - 4000),
+            @"finished_at_ms": @(today1456), @"elapsed_ms": @4000, @"progress_events": @[]};
+        NSDictionary* row1 = boardRow(@101, @"Design review", today1456 - 3600000, @"completed", @"ready",
+            @[@{@"task": @"transcript", @"status": @"ready"}, @{@"task": @"recap", @"status": @"ready"}],
+            @[recapAttempt], @NO, nil,
+            @{@"can_retranscribe": @YES, @"language": @"it", @"versions": @[@{@"state": @"completed", @"created_at_ms": @(today1456 - 3600000)}]});
+
+        NSDictionary* failedAttempt = @{@"id": @2, @"task": @"transcription", @"phase": @"final", @"attempt": @1,
+            @"status": @"failed", @"provider": @"openrouter", @"model": @"whisper-large-v3",
+            @"error_code": @"network_error", @"reason": @"The provider could not be reached.",
+            @"queued_at_ms": @(yesterday0926 - 8000), @"started_at_ms": @(yesterday0926 - 7000),
+            @"finished_at_ms": @(yesterday0926), @"elapsed_ms": @7000, @"progress_events": @[]};
+        /* The snapshot's retry_request is a recap request even when the failed
+         * operation was a transcription. It must never be sent for it. */
+        NSDictionary* row2 = boardRow(@102, @"Standup", yesterday0926 - 1800000, @"completed", @"needs_attention",
+            @[@{@"task": @"transcription", @"status": @"failed"}], @[failedAttempt], @YES,
+            @{@"action": @"recap", @"session_id": @102, @"expected_provider": @"openrouter", @"expected_model": @"whisper-large-v3"},
+            @{@"can_retranscribe": @YES, @"language": @"it", @"versions": @[]});
+
+        NSDictionary* runningAttempt = @{@"id": @3, @"task": @"translation", @"phase": @"live", @"attempt": @1,
+            @"status": @"running", @"provider": @"apple", @"model": @"system",
+            @"queued_at_ms": @(yesterday1718 - 2000), @"started_at_ms": @(yesterday1718), @"progress_events": @[]};
+        NSDictionary* row3 = boardRow(@103, @"Demo cliente", yesterday1718 - 900000, @"recording", @"running",
+            @[@{@"task": @"translation", @"status": @"running"}], @[runningAttempt], @NO, nil, nil);
+
+        NSDictionary* row4 = boardRow(@104, @"Sync prodotto", today1119, @"completed", @"ready",
+            @[@{@"task": @"transcript", @"status": @"ready"}], @[], @NO, nil,
+            @{@"can_retranscribe": @YES, @"language": @"it",
+              @"versions": @[@{@"job_id": @9, @"state": @"completed", @"created_at_ms": @(today1119), @"model_id": @"whistle"}]});
+
+        NSDictionary* snapshot = @{@"summary": @{@"total_calls": @4, @"needs_attention": @1, @"running": @1},
+                                   @"calls": @[row1, row2, row3, row4]};
+        __block BOOL retried = NO;
+        __block NSDictionary* sentRequest = nil;
+        __block int64_t retranscriptionSession = 0;
+        __block NSString* retranscriptionLanguage = nil;
+        [controller setValue:snapshot forKey:@"snapshot"];
+        /* Settings wires this before the page is shown; recovery needs it. */
+        controller.openRetranscription = ^(int64_t sessionID, NSString* language, void (^completion)(BOOL, NSString*)) {
+            (void)completion;
+            retranscriptionSession = sessionID;
+            retranscriptionLanguage = [language copy];
+        };
+
+        setenv("ASCOLTO_UI_LANGUAGE", "it", 1);
+        AscoltoSetUILanguage(@"it");
+        [host showActivity];
         [controller render];
-        NSCAssert(containsText(host.window.contentView,@"No speech detected"),@"Empty calls remain visible");
-        NSCAssert(containsText([controller valueForKey:@"calls"],@"12:21"),@"Earlier failed calls remain listed");
-        NSCAssert(controller.attentionCount==1,@"Attention count belongs to all calls");
-        NSCAssert(!findButton([controller valueForKey:@"detail"],@"Transcribe again…").enabled && containsText([controller valueForKey:@"detail"],@"Saved audio is missing"),@"Missing audio disables retranscription with an explanation");
-        NSSegmentedControl* filter=[controller valueForKey:@"filter"]; filter.selectedSegment=1; [controller render];
-        NSCAssert(containsText([controller valueForKey:@"detail"],@"Transcript saved"),@"Evidence failure must not imply transcript loss");
-        NSCAssert(containsText([controller valueForKey:@"detail"],@"Generate / retry recap"),@"Explicit retry is reachable");
-        NSCAssert(!containsText([controller valueForKey:@"calls"],@"13:06"),@"Attention filter removes successful/empty calls");
-        NSCAssert(containsText([controller valueForKey:@"detail"],@"42% processed") && findButton([controller valueForKey:@"detail"],@"Open transcript") && findButton([controller valueForKey:@"detail"],@"Open version transcript"),@"Versions expose progress and preserve the original transcript action");
-        NSButton* transcribe=findButton([controller valueForKey:@"detail"],@"Transcribe again…");
-        [transcribe performClick:nil];
-        NSAlert* transcriptionSheet=[controller valueForKey:@"transcriptionSheet"];
-        NSCAssert(transcriptionSheet.window.sheetParent==host.window,@"Retranscription uses a sheet in the shared window");
-        NSPopUpButton* models=(NSPopUpButton*)findIdentifier(transcriptionSheet.accessoryView,@"retranscribeModel");
-        NSPopUpButton* languages=(NSPopUpButton*)findIdentifier(transcriptionSheet.accessoryView,@"retranscribeLanguage");
-        NSCAssert(models.numberOfItems==2 && [models.selectedItem.representedObject isEqual:@"whisper-turbo"],@"Only installed ready models are offered");
-        NSCAssert([languages.selectedItem.representedObject isEqual:@"it"],@"The call language overrides the current default");
-        [models selectItemAtIndex:0];
-        [transcriptionSheet.buttons[0] performClick:nil];
-        pumpUntil(^BOOL { return [controller valueForKey:@"localPreparation"]==nil && enqueueCalled; });
-        NSCAssert(enqueueWasBackground && enqueuedCall==45 && [enqueuedModel isEqual:@"whistle"] && [enqueuedLanguage isEqual:@"it"],@"The actual Add to queue action freezes the selected call, model and language on a background queue");
-        NSCAssert(containsText([controller valueForKey:@"detail"],@"Added to the local transcription queue"),@"Queued feedback is independent of recap requests");
-        NSCAssert(!strcmp(catalog.selected,"whisper-turbo"),@"Retranscribing does not change the default model");
-        ascolto_local_models_snapshot_t grouped=catalog;
-        snprintf(grouped.models[4].id,40,"nemotron-3.5-q8"); grouped.models[4].state=ASCOLTO_MODEL_READY;
-        snprintf(grouped.models[5].id,40,"nemotron-3.5-bf16-ssd"); grouped.models[5].state=ASCOLTO_MODEL_MISSING;
-        snprintf(grouped.selected,40,"nemotron-3.5-q8");
-        [controller configureLocalModels:NULL fixture:[NSData dataWithBytes:&grouped length:sizeof(grouped)] languageMenu:languageMenu manageModels:nil];
-        [findButton([controller valueForKey:@"detail"],@"Transcribe again…") performClick:nil];
-        transcriptionSheet=[controller valueForKey:@"transcriptionSheet"];
-        models=(NSPopUpButton*)findIdentifier(transcriptionSheet.accessoryView,@"retranscribeModel");
-        NSSegmentedControl* precision=(NSSegmentedControl*)findIdentifier(transcriptionSheet.accessoryView,@"retranscribePrecision");
-        NSCAssert(models.numberOfItems==3 && [models.selectedItem.title isEqual:@"Nemotron 3.5 Transcribe"],@"Installed Nemotron variants share one entry");
-        NSCAssert(precision.segmentCount==2 && precision.selectedSegment==0 && [precision isEnabledForSegment:0] && ![precision isEnabledForSegment:1],@"Only installed precisions can be queued");
-        precision.selectedSegment=0; [NSApp sendAction:precision.action to:precision.target from:precision];
-        NSCAssert([models.selectedItem.representedObject isEqual:@"nemotron-3.5-q8"],@"Precision selection resolves the correct package");
-        precision.selectedSegment=0; [NSApp sendAction:precision.action to:precision.target from:precision];
-        enqueueCalled=NO; [transcriptionSheet.buttons[0] performClick:nil];
-        pumpUntil(^BOOL { return [controller valueForKey:@"localPreparation"]==nil && enqueueCalled; });
-        NSCAssert([enqueuedModel isEqual:@"nemotron-3.5-q8"],@"8-bit choice reaches the background enqueue");
-        [controller configureLocalModels:NULL fixture:[NSData dataWithBytes:&catalog length:sizeof(catalog)] languageMenu:languageMenu manageModels:nil];
-        enqueueCalled=NO; enqueueFailure=1;
-        [findButton([controller valueForKey:@"detail"],@"Transcribe again…") performClick:nil];
-        transcriptionSheet=[controller valueForKey:@"transcriptionSheet"]; [transcriptionSheet.buttons[0] performClick:nil];
-        pumpUntil(^BOOL { return [controller valueForKey:@"localPreparation"]==nil && enqueueCalled; });
-        NSCAssert(containsText([controller valueForKey:@"detail"],@"Restore the original audio") && findButton([controller valueForKey:@"detail"],@"Generate / retry recap").enabled,@"Local errors are actionable and do not occupy the recap request");
-        enqueueFailure=0;
-        ascolto_local_models_snapshot_t unavailable={0};
-        [controller configureLocalModels:NULL fixture:[NSData dataWithBytes:&unavailable length:sizeof(unavailable)] languageMenu:languageMenu manageModels:nil];
-        [findButton([controller valueForKey:@"detail"],@"Transcribe again…") performClick:nil];
-        transcriptionSheet=[controller valueForKey:@"transcriptionSheet"];
-        NSCAssert(!transcriptionSheet.buttons[0].enabled && containsText(transcriptionSheet.accessoryView,@"No installed model is ready"),@"The sheet explains an unavailable installed catalog and blocks enqueue");
-        [transcriptionSheet.buttons[1] performClick:nil];
-        pumpUntil(^BOOL { return [controller valueForKey:@"transcriptionSheet"]==nil; });
+
+        NSCAssert(containsText(controller.view, @"Design review"), @"Row 1 title matches");
+        NSCAssert(containsText(controller.view, @"Standup"), @"Row 2 title matches");
+        NSCAssert(containsText(controller.view, @"Demo cliente"), @"Row 3 title matches");
+        NSCAssert(containsText(controller.view, @"Sync prodotto"), @"Row 4 title matches");
+        NSCAssert(containsText(controller.view, @"Completato"), @"Row 1 status 'Completato' matches");
+        NSCAssert(containsText(controller.view, @"Non riuscita"), @"Row 2 status 'Non riuscita' matches");
+        NSCAssert(containsText(controller.view, @"In corso"), @"Row 3 status 'In corso' matches");
+        NSCAssert(containsText(controller.view, @"Completata"), @"Row 4 status 'Completata' matches");
+        NSCAssert(containsText(controller.view, @"Riassunto · oggi 14:56"), @"Row 1 shows Riassunto · oggi 14:56");
+        NSCAssert(containsText(controller.view, @"Trascrizione · ieri 09:26"), @"Row 2 shows Trascrizione · ieri 09:26");
+        NSCAssert(containsText(controller.view, @"Traduzione · ieri 17:18"), @"Row 3 shows Traduzione · ieri 17:18");
+        NSCAssert(containsText(controller.view, @"Trascrizione · oggi 11:19"), @"Row 4 shows Trascrizione · oggi 11:19");
+
+        /* A failed transcription opens that call's local choice. */
+        controller.onRequest = ^(NSDictionary* request, BOOL mutation) {
+            (void)mutation;
+            if ([request[@"action"] isEqual:@"recap"]) { retried = YES; sentRequest = request; }
+        };
+        NSButton* retry = findButton(controller.view, @"Riprova");
+        NSCAssert(retry && retry.enabled, @"Failed work has 'Riprova' enabled");
+        [retry performClick:nil];
+        NSCAssert(!retried && retranscriptionSession == 102 && [retranscriptionLanguage isEqual:@"it"],
+                  @"Riprova on a failed transcription opens the call's own choice, not the recap retry");
+
+        /* A failed summary still retries through the recap request. */
+        NSDictionary* summaryAttempt = @{@"id": @5, @"task": @"recap", @"phase": @"final", @"attempt": @1,
+            @"status": @"failed", @"provider": @"openrouter", @"model": @"fixture/model",
+            @"error_code": @"invalid_evidence", @"reason": @"Publication was blocked.",
+            @"queued_at_ms": @(yesterday0926 - 3000), @"started_at_ms": @(yesterday0926 - 2000),
+            @"finished_at_ms": @(yesterday0926), @"progress_events": @[]};
+        NSDictionary* summaryRow = boardRow(@102, @"Standup", yesterday0926 - 1800000, @"completed", @"needs_attention",
+            @[@{@"task": @"recap", @"status": @"failed"}], @[summaryAttempt], @YES,
+            @{@"action": @"recap", @"session_id": @102, @"expected_provider": @"openrouter", @"expected_model": @"fixture/model"},
+            @{@"can_retranscribe": @YES, @"language": @"it", @"versions": @[]});
+        [controller setValue:@{@"summary": snapshot[@"summary"], @"calls": @[row1, summaryRow, row3, row4]} forKey:@"snapshot"];
+        [controller render];
+        retried = NO; sentRequest = nil; retranscriptionSession = 0;
+        [findButton(controller.view, @"Riprova") performClick:nil];
+        NSCAssert(retried && [sentRequest[@"action"] isEqual:@"recap"] && [sentRequest[@"session_id"] isEqual:@102],
+                  @"A failed summary uses the recap retry request from the snapshot");
+
+        /* Running work is cancellable from the list when the worker offers it. */
+        NSMutableDictionary* cancellableAttempt = [runningAttempt mutableCopy];
+        cancellableAttempt[@"cancel_request"] = @{@"action": @"cancel_job", @"job_id": @3};
+        [controller setValue:@{@"summary": snapshot[@"summary"],
+                               @"calls": @[row1, row2, boardRow(@103, @"Demo cliente", yesterday1718 - 900000, @"recording",
+                                                               @"running", @[@{@"task": @"translation", @"status": @"running"}],
+                                                               @[cancellableAttempt], @NO, nil, nil), row4]}
+                     forKey:@"snapshot"];
+        [controller render];
+        __block NSDictionary* cancelled = nil;
+        controller.onRequest = ^(NSDictionary* request, BOOL mutation) {
+            (void)mutation;
+            if ([request[@"action"] isEqual:@"cancel_job"]) cancelled = request;
+        };
+        NSButton* cancel = findButton(controller.view, @"Annulla");
+        NSCAssert(cancel && cancel.enabled, @"Running work with a cancellation path offers Annulla");
+        [cancel performClick:nil];
+        NSCAssert([cancelled[@"job_id"] isEqual:@3], @"Annulla sends the job id to the worker");
+
+        [controller setValue:snapshot forKey:@"snapshot"];
+        [controller render];
+
+        /* Copied diagnostics cover every call and its attempts, with no audio,
+         * transcript text or titles. */
+        NSButton* copy = findButton(controller.view, @"Copia diagnostica");
+        NSCAssert(copy && [copy.identifier isEqual:@"activityCopyDiagnostics"], @"Copia diagnostica is on the page");
+        [NSPasteboard.generalPasteboard clearContents];
+        [copy performClick:nil];
+        NSString* copied = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+        NSCAssert(copied.length > 0, @"Diagnostics text was copied");
+        NSError* parseError = nil;
+        NSDictionary* report = [NSJSONSerialization JSONObjectWithData:[copied dataUsingEncoding:NSUTF8StringEncoding] options:0 error:&parseError];
+        NSCAssert(!parseError && [report isKindOfClass:NSDictionary.class], @"Copied diagnostics are structured JSON");
+        NSCAssert([report[@"calls"] count] == 4, @"Copied diagnostics cover all calls");
+        NSDictionary* failedCopy = nil;
+        for (NSDictionary* call in report[@"calls"]) if ([call[@"id"] isEqual:@102]) failedCopy = call;
+        NSCAssert(failedCopy && [[failedCopy[@"attempts"] firstObject][@"error_code"] isEqual:@"network_error"],
+                  @"Copied diagnostics include attempt technical details");
+        NSCAssert(![copied containsString:@"Design review"] && ![copied containsString:@"Standup"],
+                  @"Copied diagnostics carry no call titles");
+        NSCAssert(![copied containsString:@".m4a"] && ![copied containsString:@"audio_m4a"],
+                  @"Copied diagnostics carry no audio paths");
+        NSCAssert(containsText(controller.view, @"La diagnostica non contiene audio né testo delle call."),
+                  @"The page states what the copy contains");
+
+        NSCAssert(!containsText(controller.view, @"All calls") && !containsText(controller.view, @"Needs attention") &&
+                  !containsText(controller.view, @"Technical details") && !containsText(controller.view, @"Attempts"),
+                  @"The old two-pane controls are gone");
+
+        /* Italian light preview with the real page in the shared window. */
+        [controller setValue:nil forKey:@"message"];
+        host.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        [controller render];
+        [host.window.appearance performAsCurrentDrawingAppearance:^{
+            [host.window.contentView layoutSubtreeIfNeeded];
+            [host.window displayIfNeeded];
+            NSString* path = [output stringByAppendingPathComponent:@"activity-08b-light.png"];
+            NSData* png = windowPNG(host);
+            NSCAssert(png && [png writeToFile:path atomically:YES], @"Italian preview must render");
+        }];
+
+        /* English copy, then the dark preview. */
+        setenv("ASCOLTO_UI_LANGUAGE", "en", 1);
+        AscoltoSetUILanguage(@"en");
         [host showActivity];
-        [findButton([controller valueForKey:@"detail"],@"Transcribe again…") performClick:nil];
-        transcriptionSheet=[controller valueForKey:@"transcriptionSheet"];
-        [transcriptionSheet.buttons[2] performClick:nil];
-        pumpUntil(^BOOL { return [[host valueForKey:@"category"] isEqual:@"Transcription"]; });
-        NSCAssert([[host valueForKey:@"transcriptionTab"] integerValue]==0 && host.window==originalWindow,@"Manage models selects On device in the same settings window");
-        [host showActivity];
-        NSSegmentedControl* tabs=[controller valueForKey:@"tabs"];
-        for(NSString* appearance in @[NSAppearanceNameAqua,NSAppearanceNameDarkAqua]) {
-            host.window.appearance=[NSAppearance appearanceNamed:appearance]; [host showActivity];
-            for(NSInteger tab=0;tab<3;tab++) {
-                tabs.selectedSegment=tab; [controller render];
-                if(tab==2) NSCAssert(containsText([controller valueForKey:@"detail"],@"job 6"),@"Attempts without output artifacts remain visible");
-                if(tab==2) NSCAssert(containsText([controller valueForKey:@"detail"],@"Chunk 3 of 18"),@"Attempts expose recorded chunk validation failures");
-                if(tab==1) NSCAssert(containsText([controller valueForKey:@"detail"],@"invalid_evidence"),@"Technical safe error is displayed");
-                [host.window.appearance performAsCurrentDrawingAppearance:^{
-                    [host.window.contentView layoutSubtreeIfNeeded]; [host.window displayIfNeeded];
-                    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-                    NSView* view=host.window.contentView;  NSBitmapImageRep* bitmap=[view bitmapImageRepForCachingDisplayInRect:view.bounds];
-                    [view cacheDisplayInRect:view.bounds toBitmapImageRep:bitmap];
-                    NSButton* selectedButton=[[[controller valueForKey:@"calls"] arrangedSubviews] firstObject];
-                    NSBitmapImageRep* callBitmap=[selectedButton bitmapImageRepForCachingDisplayInRect:selectedButton.bounds];
-                    [selectedButton cacheDisplayInRect:selectedButton.bounds toBitmapImageRep:callBitmap];
-                    NSUInteger textPixels=0; BOOL dark=[appearance isEqual:NSAppearanceNameDarkAqua];
-                    for(NSInteger y=5;y<callBitmap.pixelsHigh-5;y++) for(NSInteger x=8;x<callBitmap.pixelsWide-8;x++) {
-                        NSColor* pixel=[[callBitmap colorAtX:x y:y] colorUsingColorSpace:NSColorSpace.deviceRGBColorSpace];
-                        CGFloat brightness=(pixel.redComponent+pixel.greenComponent+pixel.blueComponent)/3;
-                        if(dark?brightness>0.65:brightness<0.3) textPixels++;
-                    }
-                    NSCAssert(textPixels>100,@"Selected call timestamp and status must render visibly in both appearances");
-                    NSString* name=[NSString stringWithFormat:@"activity-%@-%ld.png",[appearance isEqual:NSAppearanceNameAqua]?@"light":@"dark",(long)tab];
-                    NSCAssert([[bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[output stringByAppendingPathComponent:name] atomically:YES],@"Preview renders");
-                }];
-            }
-        }
-        NSMutableDictionary* activeAttempt=[attempt mutableCopy]; activeAttempt[@"status"]=@"running"; activeAttempt[@"elapsed_ms"]=@12000;
-        activeAttempt[@"cancel_request"]=@{@"action":@"cancel_job",@"job_id":@6}; activeAttempt[@"cancel_requested"]=@NO;
-        NSMutableDictionary* activeCall=[failed mutableCopy]; activeCall[@"attempts"]=@[activeAttempt]; activeCall[@"retry_request"]=NSNull.null; activeCall[@"retry_reason"]=@"A recap request is already running.";
-        [controller setValue:@{@"summary":@{@"total_calls":@2,@"needs_attention":@1,@"running":@1},@"calls":@[empty,activeCall]} forKey:@"snapshot"];
-        NSTask* pending=[[NSTask alloc] init];
-        [controller setValue:pending forKey:@"mutation"]; tabs.selectedSegment=0; [controller render];
-        NSCAssert(findButton([controller valueForKey:@"detail"],@"Cancel request").enabled,@"Cancel stays available while the long-running retry worker is occupied");
-        NSCAssert(containsText([controller valueForKey:@"detail"],@"12.0 s"),@"Overview exposes observable elapsed time");
-        NSCAssert(containsText([controller valueForKey:@"detail"],@"fixture/model"),@"Overview exposes running provider/model");
-        [controller setValue:[[NSTask alloc] init] forKey:@"control"]; [controller render];
-        NSCAssert(!findButton([controller valueForKey:@"detail"],@"Cancel request").enabled,@"Duplicate cancel control requests stay disabled");
-        [controller setValue:nil forKey:@"control"];
-        [controller setValue:@45 forKey:@"selectedID"];
-        [host setValue:@{} forKey:@"settings"];
-        [host setValue:@"Advanced" forKey:@"category"]; [host setValue:nil forKey:@"advancedPage"]; [host showSettings];
-        [host showActivity];
-        NSCAssert(host.window==originalWindow && visibleTopLevelWindows()==originalWindowCount,@"Navigation must reuse the same top-level window");
-        NSCAssert([[controller valueForKey:@"selectedID"] isEqual:@45],@"Navigation must preserve the selected call");
-        NSCAssert([controller valueForKey:@"mutation"]==pending,@"Navigation must preserve the running request");
-        [controller setValue:nil forKey:@"mutation"];
-        filter.selectedSegment=1; [controller render];
-        NSButton* preview=findButton([controller valueForKey:@"detail"],@"Copy diagnostics…"); [preview performClick:nil];
-        NSCAssert(containsText([controller valueForKey:@"detail"],@"Review diagnostics before copying"),@"Diagnostic preview must be inline");
-        NSCAssert(visibleTopLevelWindows()==originalWindowCount,@"Copy preview must not create a second window");
-        NSCAssert((host.window.styleMask & NSWindowStyleMaskResizable)!=0,@"The shared window must allow native resizing and zoom");
-        NSCAssert((host.window.collectionBehavior & NSWindowCollectionBehaviorFullScreenPrimary)!=0,@"The shared window must support native full screen");
-        NSCAssert([host.window standardWindowButton:NSWindowZoomButton].enabled,@"The native green window button must be enabled");
-        [controller performSelector:@selector(closePreview:) withObject:nil];
-        [host.window setContentSize:NSMakeSize(1280,920)];
+        [controller render];
+        NSCAssert(containsText(controller.view, @"Completed") && containsText(controller.view, @"Failed") &&
+                  containsText(controller.view, @"Running") && findButton(controller.view, @"Retry") &&
+                  findButton(controller.view, @"Copy diagnostics"), @"English copy is complete");
+        host.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        [controller render];
+        [host.window.appearance performAsCurrentDrawingAppearance:^{
+            [host.window.contentView layoutSubtreeIfNeeded];
+            [host.window displayIfNeeded];
+            NSString* path = [output stringByAppendingPathComponent:@"activity-08b-dark.png"];
+            NSData* png = windowPNG(host);
+            NSCAssert(png && [png writeToFile:path atomically:YES], @"Dark preview must render");
+        }];
+
+        NSCAssert((host.window.styleMask & NSWindowStyleMaskResizable) != 0,
+                  @"The shared window must allow native resizing and zoom");
+        NSCAssert((host.window.collectionBehavior & NSWindowCollectionBehaviorFullScreenPrimary) != 0,
+                  @"The shared window must support native full screen");
+        [host.window setContentSize:NSMakeSize(1280, 920)];
         [host.window.contentView layoutSubtreeIfNeeded];
-        NSScrollView* viewport=[host valueForKey:@"pageScroll"];
-        NSCAssert(fabs(NSWidth(viewport.frame)-(NSWidth(host.window.contentView.bounds)-220))<2,@"The content viewport must grow with the window");
-        NSCAssert(NSWidth(controller.view.bounds)>1000 && fabs(NSHeight(controller.view.bounds)-(NSHeight(viewport.contentView.bounds)-100))<2, @"Activity must fill the available subpage below the Advanced breadcrumb");
-        NSCAssert([controller valueForKey:@"selectedID"]!=nil,@"Resizing must retain the selected call");
-        [host setValue:@"Transcription" forKey:@"category"]; [host performSelector:@selector(buildPage)];
-        [host.window setContentSize:NSMakeSize(900,540)];
-        [host.window.contentView layoutSubtreeIfNeeded];
-        NSCAssert(NSHeight(viewport.documentView.bounds)>NSHeight(viewport.contentView.bounds)+100 && viewport.hasVerticalScroller,@"Compact windows must keep the full settings form scrollable");
-        [host showActivity];
-        NSCAssert(host.window==originalWindow,@"Resize and navigation must retain the same window");
-        [host.window resignKeyWindow];
-        NSCAssert(NSApp.activationPolicy==NSApplicationActivationPolicyRegular,@"Switching to another window must not remove Ascolto from Command-Tab");
-        enqueueCalled=NO; enqueueWaitForCancel=YES;
-        [findButton([controller valueForKey:@"detail"],@"Transcribe again…") performClick:nil];
-        transcriptionSheet=[controller valueForKey:@"transcriptionSheet"];
-        [transcriptionSheet.buttons[0] performClick:nil];
-        pumpUntil(^BOOL { return enqueueCalled; });
+        NSScrollView* viewport = [host valueForKey:@"pageScroll"];
+        NSCAssert(fabs(NSWidth(viewport.frame) - (NSWidth(host.window.contentView.bounds) - 220)) < 2,
+                  @"The content viewport must grow with the window");
+
         [host.window close];
-        pumpUntil(^BOOL { return [controller valueForKey:@"localPreparation"]==nil; });
-        NSCAssert(enqueueCancelled,@"Closing the window cooperatively cancels background audio preparation");
-        NSCAssert(NSApp.activationPolicy==NSApplicationActivationPolicyAccessory,@"Closing the main window must restore menu-only operation");
-        puts("Activity diagnostics AppKit: PASS (empty/failure/filter/retry/history/running/cancel, retranscription queue/model/language/manage/close, native window activation, light/dark; no provider requests)");
+        NSCAssert(NSApp.activationPolicy == NSApplicationActivationPolicyAccessory,
+                  @"Closing the main window must restore menu-only operation");
+
+        puts("Activity diagnostics AppKit: PASS (board 08b rows, call-own retranscription retry, recap retry, cancel, diagnostics without audio/text/titles, light/dark previews)");
     }
     return 0;
 }

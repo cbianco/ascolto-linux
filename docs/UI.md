@@ -254,27 +254,46 @@ stops that follow and offers **Torna al punto in ascolto**. Playback runs from
 opening a device. The summary tab renders the saved recap Markdown
 with Italian section names and keeps its timing citations in the file;
 **Rigenera riassunto** runs the AI worker for that session in the background,
-shows progress and cannot run twice at once. Activity summarises
-recording, transcription, live translation and summary, and copies an
-allowlisted diagnostic report that contains no audio, transcript or title text.
+shows progress and cannot run twice at once. Activity summarises recording,
+transcription, live translation and summary. Its **Trascrizione** row reads the
+`native_transcription_jobs` state of the call and of its retranscription
+versions: a completed call offers **Ritrascrivi sul Mac**, a queued or running
+version reads **In coda** / **In corso** with its model and no action, and a
+failed version reads **Non riuscita** with the recorded reason and **Riprova**.
+Both actions open the same sheet (model, **8 bit / 16 bit** only for the
+Nemotron family, language) with **Gestisci modelli**, **Annulla** and
+**Ritrascrivi**. The real enqueue decodes the kept M4A off the main thread,
+adds a separate transcript version and a durable job, and never changes the
+saved model or the previous transcript and audio.
+
+The header of every tab carries an overflow button (three vertical dots) left of
+the folder action, with tooltip and accessibility label. Its **Copia
+diagnostica** item states that the report carries no audio or call text; after
+copying, **Diagnostica copiata** appears near the button and removes itself.
+The Activity tab has no copy button and no footnote any more.
 `src/macos/history.m` loads these facts and the bounded file previews off the UI
 thread when the detail opens.
 
 ## Activity and diagnostics
 
 The **Activity & diagnostics** section opens inside the shared app window from
-the main menu or from Advanced > Activity & diagnostics. Its call list includes empty sessions and a
-Needs attention filter. Overview keeps saved artifacts, outcome and recovery
-first; Technical details and Attempts expose provider/model snapshots, recorded
-events and attempt history. A newer failure does not hide a previous valid recap.
-Recap attempts also expose per-chunk request and validation stages, response
-durations and content-free validation locations and causes. The copy preview
-includes the same bounded progress history; historical attempts without it
-continue to show their original state transitions.
+Advanced > Activity & diagnostics (board 08b). On macOS, it displays a single
+card list of all calls showing the latest operation (summary, transcription, or
+translation), relative timestamp, status (Completed, In progress, Failed), and
+action buttons (Retry for failed operations, Cancel for running work). Call
+titles arrive with the worker snapshot, so the list never opens the archive on
+the main thread. **Riprova** on a failed transcription opens that call's local
+model, precision and language choice; it never sends the snapshot's
+`retry_request`, which is always a recap request. A failed summary still retries
+through that request under its configured provider and model. Below the card,
+**Copia diagnostica** copies technical details, attempts, error codes, and
+configuration for all calls, containing no audio, call text or titles. The
+legacy two-pane activity view with Overview, Technical details, and Attempts
+tabs has been retired on macOS.
+
 Requests, polling and cancellation run independently in the background. Safe
 metadata is previewed inline before copying, without captured content or credentials.
-Navigation retains the selected call, filter and active requests. Neither the
-activity view nor its copy preview creates an additional app window.
+Neither the activity view nor its copy action creates an additional app window.
 The macOS window supports native resizing, zoom and full screen. Its sidebar
 stays anchored while Activity uses the available space; fixed-width settings
 forms remain readable and scroll in compact windows instead of clipping.
@@ -293,14 +312,15 @@ recording controls in this mode. Recording settings distinguish temporary PCM
 (required until processing succeeds) from retention of the final compressed
 archive. The Linux live UI retains its native behavior.
 
-Historical macOS calls expose **Transcribe again…** next to **Open transcript**
-in Activity's Transcription section. The native sheet offers installed models,
-the saved language, **Add to queue** and **Manage models…**. It explicitly preserves
-previous transcripts and the original recording. Missing audio is explained next
-to the disabled action. Version entries remain within the same call, showing
-model, date, processing state/progress and an independent transcript link.
-Preparation/decode runs off-main; closing the window cancels only uncommitted
-preparation. Existing persistent queue controls manage committed version jobs.
+Historical macOS calls expose **Ritrascrivi sul Mac** in the call detail's
+Activity tab, and **Riprova** when a version failed. The sheet offers the
+installed models, **8 bit / 16 bit** only for the Nemotron family, the saved
+language, **Gestisci modelli**, **Annulla** and **Ritrascrivi**. It explains that
+the new transcription joins the queue while the previous one and the original
+audio are kept, and that the choice does not change the model for future calls.
+A call without kept M4A audio has no action. Preparation/decode runs off-main;
+closing the window cancels only uncommitted preparation, while committed jobs
+stay in the queue.
 
 Nemotron is one model card with a native **8 bit / 16 bit** selector.
 The selector only changes which package is displayed. State, size, download,

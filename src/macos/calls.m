@@ -5,6 +5,7 @@
 #import "player.h"
 #include "ascolto.h"
 #include "ascolto/ai_settings.h"
+#include "ascolto/retranscribe.h"
 
 /* Top-left origin so the list starts at the top of the scroll area. */
 @interface AscoltoCallsDocument : NSView
@@ -22,6 +23,18 @@
     NSRectFill(NSIntersectionRect(dirtyRect, self.bounds));
 }
 @end
+
+/* Cancellation token for audio preparation: closing the window must not leave
+ * a decode running behind the queue commit. */
+@interface AscoltoRetranscriptionPreparation : NSObject
+@property (atomic) BOOL cancelled;
+@end
+@implementation AscoltoRetranscriptionPreparation
+@end
+
+static bool retranscriptionCancelled(void* context) {
+    return [(__bridge AscoltoRetranscriptionPreparation*)context cancelled];
+}
 
 static NSString* ascolto_status_text(AscoltoCallRecord* record) {
     if (record.recapPath.length) return ASTR(@"Recap ready");
@@ -113,6 +126,20 @@ static NSString* ascolto_status_text(AscoltoCallRecord* record) {
     [path stroke];
 }
 @end
+
+/* Three vertical dots: "ellipsis.vertical" only exists on newer macOS, and the
+ * header's overflow menu must look the same on every supported version. */
+static NSImage* verticalEllipsisImage(void) {
+    NSImage* image = [NSImage imageWithSize:NSMakeSize(16, 16) flipped:NO drawingHandler:^BOOL(NSRect rect) {
+        (void)rect;
+        [NSColor.blackColor setFill];
+        for (int index = 0; index < 3; index++)
+            [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(6.5, 2 + index * 5, 3, 3)] fill];
+        return YES;
+    }];
+    image.template = YES;
+    return image;
+}
 
 /* Icon-only header action: quiet tile, tooltip and accessibility label. */
 @interface AscoltoIconButton : NSButton
@@ -540,6 +567,65 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 
 @end
 
+/* 8 bit / 16 bit inside the retranscription sheet: a neutral track with the
+ * chosen package in a white pill, like the design (the system segmented
+ * control would paint the selected segment in the accent colour). */
+@interface AscoltoPrecisionSelector : AscoltoFillView
+@property (nonatomic, strong) NSArray<AscoltoSegmentButton*>* segments;
+@property (nonatomic, assign) NSInteger selectedBits;
+/* Bitmask of the packages that are installed (8, 16 or both). */
+@property (nonatomic, assign) NSInteger installedBits;
+- (instancetype)initWithBits:(NSInteger)bits target:(id)target action:(SEL)action;
+@end
+
+@implementation AscoltoPrecisionSelector
+- (instancetype)initWithBits:(NSInteger)bits target:(id)target action:(SEL)action {
+    self = [super initWithFrame:NSZeroRect];
+    if (!self) return nil;
+    self.identifier = @"retranscribePrecision";
+    self.fillColor = AscoltoTheme.field;
+    self.cornerRadius = 8;
+    self.topLeftOrigin = YES;
+    NSArray<NSString*>* titles = @[@"8 bit", @"16 bit"];
+    const int values[] = {8, 16};
+    NSMutableArray<AscoltoSegmentButton*>* segments = [NSMutableArray array];
+    for (NSInteger index = 0; index < 2; index++) {
+        AscoltoSegmentButton* segment = [[AscoltoSegmentButton alloc] initWithFrame:NSMakeRect(2 + index * 63, 2, 63, 24)];
+        segment.title = titles[index];
+        segment.bordered = NO;
+        segment.wantsLayer = YES;
+        segment.layer.cornerRadius = 6;
+        segment.focusRingType = NSFocusRingTypeNone;
+        segment.target = target;
+        segment.action = action;
+        segment.tag = values[index];
+        segment.identifier = [NSString stringWithFormat:@"retranscribePrecision:%d", values[index]];
+        segment.accessibilityLabel = titles[index];
+        [self addSubview:segment];
+        [segments addObject:segment];
+    }
+    self.segments = segments;
+    self.installedBits = bits;
+    self.selectedBits = (bits & 8) ? 8 : 16;
+    return self;
+}
+- (void)setInstalledBits:(NSInteger)bits {
+    _installedBits = bits;
+    for (AscoltoSegmentButton* segment in self.segments) {
+        BOOL enabled = (bits & segment.tag) != 0;
+        segment.enabled = enabled;
+        segment.alphaValue = enabled ? 1 : 0.4;
+    }
+}
+- (void)setSelectedBits:(NSInteger)bits {
+    _selectedBits = bits;
+    for (AscoltoSegmentButton* segment in self.segments) {
+        segment.segmentSelected = segment.tag == bits;
+        if (segment.tag == bits) self.accessibilityValue = segment.title;
+    }
+}
+@end
+
 /* Originale / Entrambi / Italiano for a call with live translation. The track
  * and its segments match the board; the buttons are the only controls. */
 @interface AscoltoTranscriptSelector : AscoltoFillView
@@ -624,7 +710,6 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 @property (nonatomic, strong) AscoltoCallDetail* detail;
 @property (nonatomic, strong) NSArray<NSString*>* detailTabTitles;
 @property (nonatomic, strong) NSString* summaryMessage;
-@property (nonatomic, strong) NSString* activityMessage;
 @property (nonatomic, strong) NSTask* summaryTask;
 @property (nonatomic, assign) BOOL summaryRunning;
 /* Playback of the open call's kept audio (Transcript tab only). */
@@ -648,6 +733,23 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 @property (nonatomic, strong) NSView* deleteOverlay;
 /* Quiet failure line under the header; never a modal error after an action. */
 @property (nonatomic, copy) NSString* actionMessage;
+/* The header's overflow menu confirms the copy beside its button, then fades. */
+@property (nonatomic, strong) NSTimer* diagnosticsCopiedTimer;
+@property (nonatomic, strong) NSDate* diagnosticsCopiedAt;
+/* Model, precision and language choice for a local re-transcription. */
+@property (nonatomic, strong) NSPanel* retranscriptionSheet;
+@property (nonatomic, strong) NSPopUpButton* retranscriptionModels;
+@property (nonatomic, strong) AscoltoPrecisionSelector* retranscriptionPrecision;
+@property (nonatomic, strong) NSPopUpButton* retranscriptionLanguages;
+@property (nonatomic, strong) AscoltoButton* retranscriptionConfirm;
+@property (nonatomic, strong) NSTextField* retranscriptionPrecisionLabel;
+@property (nonatomic, strong) NSTextField* retranscriptionLanguageLabel;
+@property (nonatomic, assign) int64_t retranscriptionSession;
+@property (nonatomic, copy) void (^retranscriptionCompletion)(BOOL queued, NSString* message);
+@property (nonatomic, assign) int64_t preparingTranscriptionSession;
+@property (nonatomic, strong) AscoltoRetranscriptionPreparation* transcriptionPreparation;
+@property (nonatomic, copy) NSString* transcriptionFailure;
+@property (nonatomic, assign) int64_t transcriptionFailureSession;
 @end
 
 @implementation AscoltoCallsViewController
@@ -701,6 +803,15 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     self.summaryTask = nil;
     self.summaryRunning = NO;
     if (task.running) [task terminate];
+    /* Closing the window ends an uncommitted audio preparation only: a job
+     * already in the queue keeps running. */
+    self.transcriptionPreparation.cancelled = YES;
+    self.transcriptionPreparation = nil;
+    self.preparingTranscriptionSession = 0;
+    if (self.retranscriptionSheet) {
+        [self.retranscriptionSheet.sheetParent endSheet:self.retranscriptionSheet];
+        self.retranscriptionSheet = nil;
+    }
 }
 
 - (NSInteger)missingRequiredPermissions {
@@ -1529,24 +1640,36 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 }
 
 - (NSView*)statusView:(NSString*)text tone:(AscoltoTone)tone {
+    NSString* symbol = tone == AscoltoToneSuccess ? @"checkmark.circle.fill"
+        : tone == AscoltoToneRequired ? @"exclamationmark.circle.fill" : @"circle.dashed";
+    return [self statusView:text tone:tone symbol:symbol];
+}
+
+/* Status as icon plus words, never colour alone. An empty symbol is the quiet
+ * running state the boards show as text only. */
+- (NSView*)statusView:(NSString*)text tone:(AscoltoTone)tone symbol:(NSString*)symbol {
     NSView* container = [[NSView alloc] initWithFrame:NSZeroRect];
     container.translatesAutoresizingMaskIntoConstraints = NO;
-    NSImageView* icon = [[NSImageView alloc] initWithFrame:NSZeroRect];
-    NSString* symbol = tone == AscoltoToneSuccess ? @"checkmark.circle.fill"
-                       : tone == AscoltoToneRequired ? @"exclamationmark.circle.fill" : @"circle.dashed";
-    icon.image = [AscoltoTheme symbolNamed:symbol pointSize:14 weight:NSFontWeightSemibold];
-    icon.contentTintColor = [AscoltoTheme toneInk:tone];
-    icon.translatesAutoresizingMaskIntoConstraints = NO;
-    [container addSubview:icon];
+    NSImageView* icon = nil;
+    if (symbol.length) {
+        icon = [[NSImageView alloc] initWithFrame:NSZeroRect];
+        icon.image = [AscoltoTheme symbolNamed:symbol pointSize:13 weight:NSFontWeightSemibold];
+        icon.contentTintColor = [AscoltoTheme toneInk:tone];
+        icon.translatesAutoresizingMaskIntoConstraints = NO;
+        [container addSubview:icon];
+        [NSLayoutConstraint activateConstraints:@[
+            [icon.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
+            [icon.centerYAnchor constraintEqualToAnchor:container.centerYAnchor],
+            [icon.widthAnchor constraintEqualToConstant:15],
+            [icon.heightAnchor constraintEqualToConstant:15],
+        ]];
+    }
     NSTextField* label = [AscoltoTheme label:text font:[AscoltoTheme mediumFontOfSize:13] color:[AscoltoTheme toneInk:tone]];
     label.translatesAutoresizingMaskIntoConstraints = NO;
     [container addSubview:label];
     [NSLayoutConstraint activateConstraints:@[
-        [icon.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
-        [icon.centerYAnchor constraintEqualToAnchor:container.centerYAnchor],
-        [icon.widthAnchor constraintEqualToConstant:15],
-        [icon.heightAnchor constraintEqualToConstant:15],
-        [label.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:6],
+        icon ? [label.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:6]
+             : [label.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
         [label.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
         [label.topAnchor constraintEqualToAnchor:container.topAnchor],
         [label.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
@@ -1554,9 +1677,14 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     return container;
 }
 
-- (NSView*)activityRow:(NSString*)title detail:(NSString*)detail status:(NSString*)status tone:(AscoltoTone)tone {
+/* One operation: title and detail on the left, status on the right and, for
+ * local re-transcription, its action under the detail like board 02. */
+- (NSView*)activityRow:(NSString*)title detail:(NSString*)detail status:(NSString*)status
+                  tone:(AscoltoTone)tone symbol:(NSString*)symbol
+                action:(NSString*)actionTitle identifier:(NSString*)identifier target:(SEL)target {
     NSTextField* heading = [AscoltoTheme label:title font:[AscoltoTheme semiboldFontOfSize:15] color:AscoltoTheme.ink];
     NSTextField* subtitle = [AscoltoTheme label:detail ?: @"" font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
+    subtitle.lineBreakMode = NSLineBreakByTruncatingTail;
     NSStackView* text = [NSStackView stackViewWithViews:@[heading, subtitle]];
     text.orientation = NSUserInterfaceLayoutOrientationVertical;
     text.alignment = NSLayoutAttributeLeading;
@@ -1564,21 +1692,40 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     text.translatesAutoresizingMaskIntoConstraints = NO;
     NSView* spacer = [[NSView alloc] initWithFrame:NSZeroRect];
     [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-    NSView* badge = [self statusView:status tone:tone];
-    NSStackView* row = [NSStackView stackViewWithViews:@[text, spacer, badge]];
-    row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-    row.alignment = NSLayoutAttributeCenterY;
-    row.spacing = 12;
+    NSView* badge = [self statusView:status tone:tone symbol:symbol];
+    NSStackView* header = [NSStackView stackViewWithViews:@[text, spacer, badge]];
+    header.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    header.alignment = NSLayoutAttributeCenterY;
+    header.spacing = 12;
+    header.translatesAutoresizingMaskIntoConstraints = NO;
+    NSMutableArray<NSView*>* views = [NSMutableArray arrayWithObject:header];
+    AscoltoButton* action = nil;
+    if (actionTitle.length) {
+        action = [AscoltoButton title:actionTitle style:AscoltoButtonStylePlain target:self action:target];
+        action.identifier = identifier;
+        action.toolTip = actionTitle;
+        action.accessibilityLabel = actionTitle;
+        action.translatesAutoresizingMaskIntoConstraints = NO;
+        [action.heightAnchor constraintEqualToConstant:30].active = YES;
+        [action.widthAnchor constraintGreaterThanOrEqualToConstant:84].active = YES;
+        [views addObject:action];
+    }
+    NSStackView* row = [NSStackView stackViewWithViews:views];
+    row.orientation = NSUserInterfaceLayoutOrientationVertical;
+    row.alignment = NSLayoutAttributeLeading;
+    row.spacing = action ? 10 : 0;
     row.translatesAutoresizingMaskIntoConstraints = NO;
     NSView* container = [[NSView alloc] initWithFrame:NSZeroRect];
     container.translatesAutoresizingMaskIntoConstraints = NO;
     [container addSubview:row];
-    [NSLayoutConstraint activateConstraints:@[
+    NSMutableArray<NSLayoutConstraint*>* constraints = [NSMutableArray arrayWithArray:@[
         [row.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
         [row.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
         [row.topAnchor constraintEqualToAnchor:container.topAnchor constant:12],
         [row.bottomAnchor constraintEqualToAnchor:container.bottomAnchor constant:-12],
+        [header.widthAnchor constraintEqualToAnchor:row.widthAnchor],
     ]];
+    [NSLayoutConstraint activateConstraints:constraints];
     return container;
 }
 
@@ -1595,70 +1742,124 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     return [self dayAndTime:modified];
 }
 
+/* The reason of a failed local version, in the interface language. The design
+ * names the audio as not prepared; other recorded causes stay literal. */
+- (NSString*)retranscriptionReasonForError:(NSString*)code state:(NSString*)state {
+    if ([state isEqual:@"cancelled"])
+        return ASTR(@"Transcription was cancelled. The previous transcript is preserved.");
+    if ([code isEqual:@"model_unavailable"])
+        return ASTR(@"The model is no longer available. The previous transcript is preserved.");
+    if ([code isEqual:@"decode_failed"] || [code isEqual:@"source_audio_missing"] ||
+        [code isEqual:@"audio_write_failed"] || [code isEqual:@"storage_error"])
+        return ASTR(@"Audio not prepared. The previous transcript is preserved.");
+    return ASTR(@"Transcription failed. The previous transcript is preserved.");
+}
+
+/* The "Trascrizione" row of board 02: saved transcript, the version being
+ * prepared or queued, or the recorded failure with its way back. */
+- (NSDictionary*)transcriptionRowFor:(AscoltoCallRecord*)call model:(NSString*)model {
+    AscoltoCallDetail* detail = self.detail;
+    BOOL exists = [self transcriptExistsFor:call];
+    NSString* status = exists ? ASTR(@"Transcription completed") : ASTR(@"Unavailable");
+    AscoltoTone tone = exists ? AscoltoToneSuccess : AscoltoToneNeutral;
+    NSString* symbol = exists ? @"checkmark.circle.fill" : @"circle.dashed";
+    NSString* subtitle = [self transcriptionDetailFor:call model:model] ?: @"";
+    NSString* action = nil;
+    BOOL preparing = self.preparingTranscriptionSession > 0 && self.preparingTranscriptionSession == call.sessionID;
+    BOOL failedHere = self.transcriptionFailureSession > 0 && self.transcriptionFailureSession == call.sessionID && self.transcriptionFailure.length;
+    NSString* state = detail.localTranscriptionState ?: @"";
+    if (failedHere) {
+        status = ASTR(@"Failed");
+        tone = AscoltoToneRequired;
+        symbol = @"exclamationmark.circle.fill";
+        subtitle = self.transcriptionFailure;
+        if (detail.canRetranscribe) action = ASTR(@"Retry");
+    } else if (preparing) {
+        status = ASTR(@"Preparing");
+        tone = AscoltoToneNeutral;
+        symbol = @"clock";
+        subtitle = ASTR(@"Preparing the saved audio…");
+    } else if ([state isEqual:@"queued"] || [state isEqual:@"running"]) {
+        NSString* versionModel = [self transcriptionModelName:detail.localTranscriptionModelID] ?: model;
+        subtitle = versionModel.length
+            ? [NSString stringWithFormat:@"%@ · %@", versionModel, ASTR(@"the previous transcript stays")]
+            : ASTR(@"the previous transcript stays");
+        status = [state isEqual:@"queued"] ? ASTR(@"Queued") : ASTR(@"Running");
+        tone = AscoltoToneNeutral;
+        symbol = [state isEqual:@"queued"] ? @"clock" : @"";
+    } else if ([state isEqual:@"failed"] || [state isEqual:@"cancelled"]) {
+        status = ASTR(@"Failed");
+        tone = AscoltoToneRequired;
+        symbol = @"exclamationmark.circle.fill";
+        subtitle = [self retranscriptionReasonForError:detail.localTranscriptionError state:state];
+        if (detail.canRetranscribe) action = ASTR(@"Retry");
+    } else if (detail.canRetranscribe) {
+        action = ASTR(@"Retranscribe on this Mac");
+    }
+    NSMutableDictionary* row = [@{@"title": ASTR(@"Transcription"),
+                                  @"detail": subtitle ?: @"",
+                                  @"status": status,
+                                  @"tone": @(tone),
+                                  @"symbol": symbol ?: @""} mutableCopy];
+    if (action.length) {
+        row[@"action"] = action;
+        row[@"identifier"] = @"retranscribeCall";
+    }
+    return row;
+}
+
 - (NSView*)activityTabFor:(AscoltoCallRecord*)call {
     AscoltoCallDetail* detail = self.detail;
     NSString* model = [self transcriptionModelName:detail.transcriptionModelID];
     return [self cardWithScroll:^(NSStackView* stack) {
         NSTextField* heading = [AscoltoTheme label:ASTR(@"What happened to this call") font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
-        AscoltoButton* copy = [AscoltoButton title:ASTR(@"Copy diagnostics") style:AscoltoButtonStylePlain target:self action:@selector(copyCallDiagnostics:)];
-        copy.identifier = @"copyDiagnostics";
-        copy.layer.cornerRadius = 14;
-        copy.enabled = YES;
-        [copy.heightAnchor constraintEqualToConstant:30].active = YES;
-        [copy.widthAnchor constraintGreaterThanOrEqualToConstant:150].active = YES;
-        NSView* spacer = [[NSView alloc] initWithFrame:NSZeroRect];
-        [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-        NSStackView* header = [NSStackView stackViewWithViews:@[heading, spacer, copy]];
-        header.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-        header.alignment = NSLayoutAttributeCenterY;
-        header.spacing = 12;
-        [stack addArrangedSubview:header];
-        [stack.widthAnchor constraintEqualToAnchor:header.widthAnchor].active = YES;
+        [stack addArrangedSubview:heading];
+        [stack.widthAnchor constraintEqualToAnchor:heading.widthAnchor].active = YES;
 
         NSString* recordingDetail = call.started
             ? [NSString stringWithFormat:@"%@ – %@", [self dayAndTime:call.started], [self.shortTimeFormatter stringFromDate:call.ended ?: call.started]]
             : nil;
-        NSArray<NSDictionary*>* rows = @[
+        BOOL live = [@[@"recording", @"paused", @"stopping"] containsObject:call.machineState ?: @""];
+        NSMutableArray<NSDictionary*>* rows = [NSMutableArray arrayWithArray:@[
             @{@"title": ASTR(@"Recording"),
               @"detail": recordingDetail ?: @"",
-              @"status": call.failed ? ASTR(@"Recording failed") : ASTR(@"Recording completed"),
-              @"tone": @(call.failed ? AscoltoToneRequired : AscoltoToneSuccess)},
-            @{@"title": ASTR(@"Transcription"),
-              @"detail": [self transcriptionDetailFor:call model:model] ?: @"",
-              @"status": [self transcriptExistsFor:call] ? ASTR(@"Transcription completed") : ASTR(@"Unavailable"),
-              @"tone": @([self transcriptExistsFor:call] ? AscoltoToneSuccess : AscoltoToneNeutral)},
-        ];
-        NSMutableArray<NSDictionary*>* all = [rows mutableCopy];
+              @"status": live ? ASTR(@"Running") : call.failed ? ASTR(@"Recording failed") : ASTR(@"Recording completed"),
+              @"tone": @(live ? AscoltoToneNeutral : call.failed ? AscoltoToneRequired : AscoltoToneSuccess),
+              @"symbol": live ? @"" : call.failed ? @"exclamationmark.circle.fill" : @"checkmark.circle.fill"},
+            [self transcriptionRowFor:call model:model],
+        ]];
         if (ascolto_file_exists(call.translationPath)) {
-            [all addObject:@{@"title": ASTR(@"Live translation"),
-                             @"detail": [NSString stringWithFormat:@"Apple Translation · %@", ASTR(@"during the call")],
-                             @"status": ASTR(@"Live translation completed"),
-                             @"tone": @(AscoltoToneSuccess)}];
+            [rows addObject:@{@"title": ASTR(@"Live translation"),
+                              @"detail": [NSString stringWithFormat:@"Apple Translation · %@", ASTR(@"during the call")],
+                              @"status": ASTR(@"Live translation completed"),
+                              @"tone": @(AscoltoToneSuccess),
+                              @"symbol": @"checkmark.circle.fill"}];
         }
         NSString* summaryDetail = [self fileTime:call.recapPath] ?: @"";
-        [all addObject:@{@"title": ASTR(@"Recap"),
-                         @"detail": summaryDetail,
-                         @"status": ascolto_file_exists(call.recapPath) ? ASTR(@"Summary completed") : ASTR(@"Not generated"),
-                         @"tone": @(ascolto_file_exists(call.recapPath) ? AscoltoToneSuccess : AscoltoToneNeutral)}];
-        NSView* previous = header;
-        for (NSDictionary* row in all) {
+        BOOL recap = ascolto_file_exists(call.recapPath);
+        [rows addObject:@{@"title": ASTR(@"Recap"),
+                          @"detail": summaryDetail,
+                          @"status": recap ? ASTR(@"Summary completed") : ASTR(@"Not generated"),
+                          @"tone": @(recap ? AscoltoToneSuccess : AscoltoToneNeutral),
+                          @"symbol": recap ? @"checkmark.circle.fill" : @"circle.dashed"}];
+        NSView* previous = heading;
+        for (NSDictionary* row in rows) {
             NSView* rule = [AscoltoTheme ruleView];
             rule.translatesAutoresizingMaskIntoConstraints = NO;
             [stack setCustomSpacing:14 afterView:previous];
             [stack addArrangedSubview:rule];
             [stack.widthAnchor constraintEqualToAnchor:rule.widthAnchor].active = YES;
             [rule.heightAnchor constraintEqualToConstant:1].active = YES;
-            NSView* content = [self activityRow:row[@"title"] detail:row[@"detail"] status:row[@"status"] tone:[row[@"tone"] integerValue]];
+            NSView* content = [self activityRow:row[@"title"] detail:row[@"detail"] status:row[@"status"]
+                                           tone:[row[@"tone"] integerValue] symbol:row[@"symbol"]
+                                         action:row[@"action"] identifier:row[@"identifier"]
+                                         target:@selector(retranscribeSelectedCall:)];
             [stack addArrangedSubview:content];
             [stack.widthAnchor constraintEqualToAnchor:content.widthAnchor].active = YES;
             previous = content;
         }
         [stack setCustomSpacing:18 afterView:previous];
-        NSTextField* note = [self detailLabel:ASTR(@"Diagnostics contain no audio or call text.") toStack:stack font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
-        if (self.activityMessage.length) {
-            [stack setCustomSpacing:8 afterView:note];
-            [self detailLabel:self.activityMessage toStack:stack font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
-        }
+        /* Diagnostics live in the header's menu, on every tab. */
     }];
 }
 
@@ -1844,6 +2045,9 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 
 - (NSString*)transcriptionModelName:(NSString*)identifier {
     if (!identifier.length) return nil;
+    /* The two Nemotron packages are one choice; the same family name reaches
+     * the transcript version, the Dettagli column and the sheet. */
+    if (ascolto_nemotron_bits(identifier.UTF8String)) return ASTR(@"Nemotron 3.5 Transcribe");
     if (self.localModels) {
         ascolto_local_models_snapshot_t snapshot;
         ascolto_local_models_snapshot(self.localModels, &snapshot);
@@ -2088,8 +2292,13 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
     NSMutableArray<NSView*>* titleViews = [NSMutableArray arrayWithObject:self.renaming ? [self titleEditorFor:call] : title];
     [titleViews addObject:spacer];
-    /* Header actions in board order: show in Finder, rename, delete. The call
-     * being recorded keeps its files away from the Trash. */
+    /* Header actions in board order: more menu, show in Finder, rename, delete.
+     * The call being recorded keeps its files away from the Trash. */
+    AscoltoIconButton* more = [AscoltoIconButton symbol:@"ellipsis" accessibilityLabel:ASTR(@"More actions") target:nil action:NULL];
+    more.image = verticalEllipsisImage();
+    more.identifier = @"detailMore";
+    more.menu = [self detailMoreMenu];
+    [titleViews addObject:more];
     if (call.folderPath.length) {
         NSButton* reveal = [AscoltoIconButton symbol:@"folder" accessibilityLabel:ASTR(@"Show in Finder") target:self action:@selector(openFolder:)];
         reveal.identifier = @"detailShowInFinder";
@@ -2132,6 +2341,29 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [header addArrangedSubview:tabs];
     [header.widthAnchor constraintEqualToAnchor:tabs.widthAnchor].active = YES;
     return header;
+}
+
+/* Overflow menu of every tab. The caption is part of the item, so copying
+ * diagnostics says what it contains before the click. */
+- (NSMenu*)detailMoreMenu {
+    NSMenu* menu = [[NSMenu alloc] initWithTitle:@""];
+    menu.autoenablesItems = NO;
+    NSMenuItem* copy = [[NSMenuItem alloc] initWithTitle:@"" action:@selector(copyCallDiagnostics:) keyEquivalent:@""];
+    copy.identifier = @"detailCopyDiagnostics";
+    copy.target = self;
+    copy.enabled = YES;
+    NSString* title = ASTR(@"Copy diagnostics");
+    NSString* caption = ASTR(@"No audio or call text");
+    NSMutableAttributedString* text = [[NSMutableAttributedString alloc] initWithString:[title stringByAppendingFormat:@"\n%@", caption]];
+    [text addAttributes:@{NSFontAttributeName: [AscoltoTheme mediumFontOfSize:13],
+                          NSForegroundColorAttributeName: AscoltoTheme.ink}
+                  range:NSMakeRange(0, title.length)];
+    [text addAttributes:@{NSFontAttributeName: [AscoltoTheme captionFont],
+                          NSForegroundColorAttributeName: AscoltoTheme.muted}
+                  range:NSMakeRange(title.length + 1, caption.length)];
+    copy.attributedTitle = text;
+    [menu addItem:copy];
+    return menu;
 }
 
 /* Rename edits the title in place, in the header's own type size. */
@@ -2377,7 +2609,6 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     self.detail = nil;
     self.detailTab = 0;
     self.summaryMessage = nil;
-    self.activityMessage = nil;
     self.translationMode = 1;
     [self stopPlayer];
     [self renderList];
@@ -2434,6 +2665,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [main.widthAnchor constraintEqualToAnchor:content.widthAnchor constant:-248].active = YES;
     [main.heightAnchor constraintEqualToAnchor:content.heightAnchor].active = YES;
     [column.heightAnchor constraintEqualToAnchor:content.heightAnchor].active = YES;
+    [self addDiagnosticsCopiedView];
 }
 
 - (void)changeDetailTab:(NSButton*)sender {
@@ -2529,8 +2761,42 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     if (!call) return;
     [NSPasteboard.generalPasteboard clearContents];
     [NSPasteboard.generalPasteboard setString:[self callDiagnosticsFor:call] forType:NSPasteboardTypeString];
-    self.activityMessage = ASTR(@"Diagnostics copied. No audio or call text.");
+    self.diagnosticsCopiedAt = NSDate.date;
+    [self.diagnosticsCopiedTimer invalidate];
+    __weak AscoltoCallsViewController* weakSelf = self;
+    self.diagnosticsCopiedTimer = [NSTimer scheduledTimerWithTimeInterval:3 repeats:NO block:^(NSTimer* timer) {
+        (void)timer;
+        AscoltoCallsViewController* owner = weakSelf;
+        if (!owner) return;
+        owner.diagnosticsCopiedAt = nil;
+        owner.diagnosticsCopiedTimer = nil;
+        [owner renderDetail];
+    }];
     [self renderDetail];
+}
+
+/* Quiet confirmation beside the header button; it removes itself. */
+- (void)addDiagnosticsCopiedView {
+    if (!self.diagnosticsCopiedAt || -[self.diagnosticsCopiedAt timeIntervalSinceNow] >= 3) return;
+    AscoltoFillView* pill = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
+    pill.identifier = @"diagnosticsCopied";
+    pill.fillColor = AscoltoTheme.card;
+    pill.borderColor = AscoltoTheme.rule;
+    pill.borderWidth = 1;
+    pill.cornerRadius = 9;
+    pill.translatesAutoresizingMaskIntoConstraints = NO;
+    NSTextField* label = [AscoltoTheme label:ASTR(@"Diagnostics copied") font:[AscoltoTheme captionFont] color:AscoltoTheme.ink];
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    [pill addSubview:label];
+    [self.detailContainer addSubview:pill];
+    [NSLayoutConstraint activateConstraints:@[
+        [label.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:10],
+        [label.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:-10],
+        [label.centerYAnchor constraintEqualToAnchor:pill.centerYAnchor],
+        [pill.heightAnchor constraintEqualToConstant:28],
+        [pill.trailingAnchor constraintEqualToAnchor:self.detailContainer.trailingAnchor constant:-2],
+        [pill.topAnchor constraintEqualToAnchor:self.detailContainer.topAnchor constant:74],
+    ]];
 }
 
 - (void)back:(id)sender {
@@ -2544,8 +2810,347 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     self.selected = nil;
     self.detail = nil;
     self.summaryMessage = nil;
-    self.activityMessage = nil;
     [self renderList];
+}
+
+#pragma mark - Local re-transcription
+
+/* The choice board: model, precision (only the Nemotron family) and language.
+ * Queueing never changes the saved model for future calls and never deletes
+ * the previous transcript or the original audio. */
+- (void)retranscriptionInstalledSnapshot:(ascolto_local_models_snapshot_t*)snapshot {
+    memset(snapshot, 0, sizeof(*snapshot));
+    ascolto_local_models_snapshot(self.localModels, snapshot);
+    if (self.localModelsFixture.length == sizeof(*snapshot)) memcpy(snapshot, self.localModelsFixture.bytes, sizeof(*snapshot));
+}
+
+- (NSStackView*)retranscriptionRow:(NSString*)label control:(NSView*)control {
+    NSTextField* text = [AscoltoTheme label:label font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
+    [text.widthAnchor constraintEqualToConstant:78].active = YES;
+    [text setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSStackView* row = [NSStackView stackViewWithViews:@[text, control]];
+    row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    row.alignment = NSLayoutAttributeCenterY;
+    row.spacing = 12;
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    [control setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [control.heightAnchor constraintEqualToConstant:28].active = YES;
+    return row;
+}
+
+- (void)presentRetranscriptionForSession:(int64_t)sessionID language:(NSString*)language
+                              completion:(void (^)(BOOL queued, NSString* message))completion {
+    /* Recovery can start on Advanced > Activity before the Call page was ever
+     * built; the sheet belongs to the shared window either way. */
+    NSWindow* window = self.view.window ?: NSApp.mainWindow ?: NSApp.keyWindow;
+    if (!window || self.retranscriptionSheet || sessionID <= 0 || self.transcriptionPreparation) return;
+
+    ascolto_local_models_snapshot_t snapshot;
+    [self retranscriptionInstalledSnapshot:&snapshot];
+
+    NSPanel* panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 488, 334)
+                                                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+    panel.identifier = @"retranscriptionSheet";
+    panel.titleVisibility = NSWindowTitleHidden;
+    panel.titlebarAppearsTransparent = YES;
+    panel.backgroundColor = NSColor.clearColor;
+    panel.opaque = NO;
+    panel.hasShadow = YES;
+
+    AscoltoFillView* content = [[AscoltoFillView alloc] initWithFrame:NSMakeRect(0, 0, 488, 334)];
+    content.fillColor = AscoltoTheme.card;
+    content.borderColor = AscoltoTheme.rule;
+    content.borderWidth = 1;
+    content.cornerRadius = 16;
+    content.topLeftOrigin = YES;
+    panel.contentView = content;
+
+    NSTextField* title = [AscoltoTheme label:ASTR(@"Retranscribe on this Mac") font:[NSFont systemFontOfSize:17 weight:NSFontWeightSemibold] color:AscoltoTheme.ink];
+    title.frame = NSMakeRect(28, 22, 432, 24);
+    [content addSubview:title];
+
+    NSTextField* body = [[NSTextField alloc] initWithFrame:NSMakeRect(28, 56, 380, 46)];
+    body.bezeled = NO;
+    body.bordered = NO;
+    body.drawsBackground = NO;
+    body.editable = NO;
+    body.selectable = NO;
+    body.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightRegular];
+    body.textColor = AscoltoTheme.muted;
+    body.stringValue = ASTR(@"The new transcription joins the queue. The previous one and the original audio are kept. This choice does not change the model for future calls.");
+    body.cell.wraps = YES;
+    body.cell.usesSingleLineMode = NO;
+    [content addSubview:body];
+
+    NSPopUpButton* models = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(140, 126, 320, 28) pullsDown:NO];
+    models.identifier = @"retranscribeModel";
+    models.accessibilityLabel = ASTR(@"Model");
+    NSMenuItem* nemotron = nil;
+    for (int index = 0; index < ASCOLTO_LOCAL_MODEL_COUNT; index++) {
+        const ascolto_model_snapshot_t* model = &snapshot.models[index];
+        if (!model->id[0] || (model->state != ASCOLTO_MODEL_INCLUDED && model->state != ASCOLTO_MODEL_READY)) continue;
+        int bits = ascolto_nemotron_bits(model->id);
+        NSMenuItem* item = nil;
+        if (bits) {
+            if (!nemotron) {
+                [models addItemWithTitle:ASTR(@"Nemotron 3.5 Transcribe")];
+                nemotron = models.lastItem;
+                nemotron.representedObject = @(model->id);
+            }
+            item = nemotron;
+        } else {
+            [models addItemWithTitle:@(model->name)];
+            item = models.lastItem;
+            item.representedObject = @(model->id);
+        }
+        /* The grouped Nemotron item carries the saved variant, not whichever
+         * package was listed first. */
+        if (!strcmp(model->id, snapshot.selected)) {
+            item.representedObject = @(model->id);
+            [models selectItem:item];
+        }
+    }
+    if (models.numberOfItems && models.indexOfSelectedItem < 0) [models selectItemAtIndex:0];
+    [content addSubview:models];
+
+    int installedBits = 0, initialBits = 0;
+    for (int index = 0; index < ASCOLTO_LOCAL_MODEL_COUNT; index++) {
+        const ascolto_model_snapshot_t* model = &snapshot.models[index];
+        if (model->state != ASCOLTO_MODEL_INCLUDED && model->state != ASCOLTO_MODEL_READY) continue;
+        int bits = ascolto_nemotron_bits(model->id);
+        if (!bits) continue;
+        installedBits |= bits;
+        if (!initialBits) initialBits = bits;
+    }
+    if (nemotron && [nemotron.representedObject isKindOfClass:NSString.class])
+        initialBits = ascolto_nemotron_bits([nemotron.representedObject UTF8String]) ?: initialBits;
+    AscoltoPrecisionSelector* precision = [[AscoltoPrecisionSelector alloc] initWithBits:installedBits target:self action:@selector(retranscriptionPrecisionClicked:)];
+    precision.frame = NSMakeRect(140, 166, 130, 28);
+    precision.accessibilityLabel = ASTR(@"Precision");
+    precision.installedBits = installedBits;
+    if (initialBits) precision.selectedBits = initialBits;
+    [content addSubview:precision];
+
+    NSTextField* modelLabel = [AscoltoTheme label:ASTR(@"Model") font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
+    modelLabel.frame = NSMakeRect(28, 130, 100, 18);
+    [content addSubview:modelLabel];
+    NSTextField* precisionLabel = [AscoltoTheme label:ASTR(@"Precision") font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
+    precisionLabel.frame = NSMakeRect(28, 170, 100, 18);
+    [content addSubview:precisionLabel];
+
+    NSPopUpButton* languages = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(140, 206, 320, 28) pullsDown:NO];
+    languages.identifier = @"retranscribeLanguage";
+    languages.accessibilityLabel = ASTR(@"Language");
+    NSMenu* languageMenu = self.localLanguageMenu ? self.localLanguageMenu() : nil;
+    for (NSMenuItem* source in languageMenu.itemArray)
+        if ([source.representedObject isKindOfClass:NSString.class]) {
+            [languages addItemWithTitle:source.title];
+            languages.lastItem.representedObject = [source.representedObject copy];
+        }
+    if (!languages.numberOfItems) {
+        [languages addItemWithTitle:AscoltoLanguageName(@"auto")];
+        languages.lastItem.representedObject = @"auto";
+    }
+    NSString* wanted = language.length ? language : @"auto";
+    NSMenuItem* matched = nil;
+    for (NSMenuItem* item in languages.itemArray)
+        if ([item.representedObject isEqual:wanted]) { matched = item; break; }
+    if (!matched && language.length && ![language isEqual:@"Unknown"]) {
+        [languages addItemWithTitle:AscoltoLanguageName(language)];
+        languages.lastItem.representedObject = language;
+        matched = languages.lastItem;
+    }
+    [languages selectItem:matched ?: languages.itemArray.firstObject];
+    [content addSubview:languages];
+
+    NSTextField* languageLabel = [AscoltoTheme label:ASTR(@"Language") font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
+    languageLabel.frame = NSMakeRect(28, 210, 100, 18);
+    [content addSubview:languageLabel];
+
+    NSTextField* empty = [[NSTextField alloc] initWithFrame:NSMakeRect(28, 250, 432, 34)];
+    empty.bezeled = NO;
+    empty.bordered = NO;
+    empty.drawsBackground = NO;
+    empty.editable = NO;
+    empty.selectable = NO;
+    empty.font = [AscoltoTheme captionFont];
+    empty.textColor = AscoltoTheme.muted;
+    empty.stringValue = ASTR(@"No installed model is ready. Open Manage models to install or verify a model.");
+    empty.cell.wraps = YES;
+    empty.hidden = models.numberOfItems > 0;
+    [content addSubview:empty];
+
+    NSButton* manage = [NSButton buttonWithTitle:ASTR(@"Manage models") target:self action:@selector(retranscriptionManageModels:)];
+    manage.bordered = NO;
+    manage.focusRingType = NSFocusRingTypeNone;
+    manage.identifier = @"retranscribeManage";
+    manage.accessibilityLabel = ASTR(@"Manage models");
+    manage.frame = NSMakeRect(28, 274, 170, 32);
+    manage.alignment = NSTextAlignmentLeft;
+    manage.attributedTitle = [[NSAttributedString alloc] initWithString:ASTR(@"Manage models") attributes:@{
+        NSFontAttributeName: [AscoltoTheme mediumFontOfSize:13], NSForegroundColorAttributeName: AscoltoTheme.ink}];
+    [content addSubview:manage];
+    AscoltoButton* cancel = [AscoltoButton title:ASTR(@"Cancel") style:AscoltoButtonStylePlain target:self action:@selector(retranscriptionCancel:)];
+    cancel.identifier = @"retranscribeCancel";
+    cancel.accessibilityLabel = ASTR(@"Cancel");
+    cancel.frame = NSMakeRect(249, 274, 100, 32);
+    [content addSubview:cancel];
+    AscoltoButton* confirm = [AscoltoButton title:ASTR(@"Retranscribe") style:AscoltoButtonStylePrimary target:self action:@selector(retranscriptionConfirm:)];
+    confirm.identifier = @"retranscribeConfirm";
+    confirm.accessibilityLabel = ASTR(@"Retranscribe");
+    confirm.enabled = models.numberOfItems > 0;
+    confirm.frame = NSMakeRect(360, 274, 100, 32);
+    [content addSubview:confirm];
+
+    self.retranscriptionSheet = panel;
+    self.retranscriptionModels = models;
+    self.retranscriptionPrecision = precision;
+    self.retranscriptionLanguages = languages;
+    self.retranscriptionPrecisionLabel = precisionLabel;
+    self.retranscriptionLanguageLabel = languageLabel;
+    self.retranscriptionConfirm = confirm;
+    self.retranscriptionSession = sessionID;
+    self.retranscriptionCompletion = completion;
+    /* Wire the controls only now so their initial selection does not count as
+     * a user change. */
+    models.target = self;
+    models.action = @selector(retranscriptionModelChanged:);
+    [self retranscriptionModelChanged:nil];
+    [window beginSheet:panel completionHandler:nil];
+}
+
+- (void)retranscriptionModelChanged:(id)sender {
+    (void)sender;
+    NSMenuItem* item = self.retranscriptionModels.selectedItem;
+    int bits = ascolto_nemotron_bits([item.representedObject isKindOfClass:NSString.class] ? [item.representedObject UTF8String] : NULL);
+    self.retranscriptionPrecision.hidden = bits == 0;
+    if (bits) self.retranscriptionPrecision.selectedBits = bits;
+    /* The precision row only exists for the Nemotron family; without it the
+     * language row takes its place. */
+    self.retranscriptionPrecisionLabel.hidden = bits == 0;
+    self.retranscriptionLanguages.frame = NSMakeRect(140, bits ? 206 : 166, 320, 28);
+    self.retranscriptionLanguageLabel.frame = NSMakeRect(28, bits ? 210 : 170, 100, 18);
+}
+
+- (void)retranscriptionPrecisionClicked:(AscoltoSegmentButton*)sender {
+    NSMenuItem* item = self.retranscriptionModels.selectedItem;
+    if (!ascolto_nemotron_bits([item.representedObject isKindOfClass:NSString.class] ? [item.representedObject UTF8String] : NULL)) return;
+    if (!sender.enabled || !(self.retranscriptionPrecision.installedBits & sender.tag)) return;
+    self.retranscriptionPrecision.selectedBits = sender.tag;
+    item.representedObject = @(ascolto_nemotron_id((int)sender.tag));
+}
+
+- (void)closeRetranscriptionSheet {
+    NSPanel* panel = self.retranscriptionSheet;
+    if (panel) [panel.sheetParent endSheet:panel];
+    self.retranscriptionSheet = nil;
+    self.retranscriptionModels = nil;
+    self.retranscriptionPrecision = nil;
+    self.retranscriptionPrecisionLabel = nil;
+    self.retranscriptionLanguages = nil;
+    self.retranscriptionLanguageLabel = nil;
+    self.retranscriptionConfirm = nil;
+    self.retranscriptionSession = 0;
+}
+
+- (void)retranscriptionCancel:(id)sender {
+    (void)sender;
+    self.retranscriptionCompletion = nil;
+    [self closeRetranscriptionSheet];
+}
+
+- (void)retranscriptionManageModels:(id)sender {
+    (void)sender;
+    self.retranscriptionCompletion = nil;
+    [self closeRetranscriptionSheet];
+    if (self.manageTranscriptionModels) self.manageTranscriptionModels();
+}
+
+- (void)retranscriptionConfirm:(id)sender {
+    (void)sender;
+    NSMenuItem* item = self.retranscriptionModels.selectedItem;
+    NSString* model = nil;
+    if (!self.retranscriptionPrecision.hidden) {
+        model = @(ascolto_nemotron_id((int)self.retranscriptionPrecision.selectedBits));
+    } else if ([item.representedObject isKindOfClass:NSString.class]) {
+        model = item.representedObject;
+    }
+    NSString* language = [self.retranscriptionLanguages.selectedItem.representedObject isKindOfClass:NSString.class]
+        ? self.retranscriptionLanguages.selectedItem.representedObject : @"auto";
+    int64_t sessionID = self.retranscriptionSession;
+    if (!model.length || sessionID <= 0) return;
+    ascolto_local_models_snapshot_t snapshot;
+    [self retranscriptionInstalledSnapshot:&snapshot];
+    NSData* catalog = [NSData dataWithBytes:&snapshot length:sizeof(snapshot)];
+    void (^completion)(BOOL, NSString*) = self.retranscriptionCompletion;
+    [self closeRetranscriptionSheet];
+    [self startRetranscriptionForSession:sessionID model:model language:language catalog:catalog completion:completion];
+}
+
+- (NSString*)retranscriptionFailureText:(NSString*)code {
+    if ([code isEqual:@"decode_failed"]) return ASTR(@"Audio not prepared. The previous transcript is preserved.");
+    if ([code isEqual:@"source_audio_missing"]) return ASTR(@"Saved audio is unavailable. The previous transcript is preserved.");
+    if ([code isEqual:@"source_audio_not_stereo"]) return ASTR(@"The saved audio is not stereo. The previous transcript is preserved.");
+    if ([code isEqual:@"source_busy"]) return ASTR(@"This call is still being processed. Try again when it finishes.");
+    if ([code isEqual:@"already_queued"]) return ASTR(@"This transcription is already in the queue.");
+    if ([code isEqual:@"source_unsupported"]) return ASTR(@"Local re-transcription requires a stereo M4A archive.");
+    if ([code isEqual:@"source_unavailable"]) return ASTR(@"This call is no longer available.");
+    if ([code isEqual:@"model_unavailable"]) return ASTR(@"The selected model is no longer ready. Check Manage models.");
+    if ([code isEqual:@"invalid_language"]) return ASTR(@"This language is unavailable. Choose another one.");
+    if ([code isEqual:@"cancelled"]) return ASTR(@"Preparation was cancelled. The previous files are preserved.");
+    return ASTR(@"The transcription could not be queued. Check the archive and free space.");
+}
+
+/* Audio preparation decodes the saved M4A off the main thread. Only the commit
+ * is atomic in the archive; a discarded preparation leaves no rows behind. */
+- (void)startRetranscriptionForSession:(int64_t)sessionID model:(NSString*)model
+                              language:(NSString*)language catalog:(NSData*)catalog
+                            completion:(void (^)(BOOL queued, NSString* message))completion {
+    if (self.transcriptionPreparation) return;
+    AscoltoRetranscriptionPreparation* preparation = [[AscoltoRetranscriptionPreparation alloc] init];
+    self.transcriptionPreparation = preparation;
+    self.preparingTranscriptionSession = sessionID;
+    self.transcriptionFailure = nil;
+    self.transcriptionFailureSession = 0;
+    if (self.selected.sessionID == sessionID) [self renderDetail];
+    NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
+    NSData* copiedCatalog = [catalog copy];
+    __weak AscoltoCallsViewController* weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        char error[128] = {0};
+        int64_t job = 0;
+        int result = ascolto_retranscribe_enqueue(config.UTF8String,
+            (const ascolto_local_models_snapshot_t*)copiedCatalog.bytes, sessionID,
+            model.UTF8String, language.UTF8String, retranscriptionCancelled,
+            (__bridge void*)preparation, &job, error, sizeof(error));
+        NSString* code = @(error);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            AscoltoCallsViewController* owner = weakSelf;
+            if (!owner || owner.transcriptionPreparation != preparation) return;
+            owner.transcriptionPreparation = nil;
+            owner.preparingTranscriptionSession = 0;
+            NSString* message = result ? [owner retranscriptionFailureText:code]
+                                       : ASTR(@"The new transcription was added to the queue.");
+            if (result) {
+                owner.transcriptionFailure = message;
+                owner.transcriptionFailureSession = sessionID;
+            }
+            if (completion) completion(result == 0, message);
+            if (owner.selected && owner.selected.sessionID == sessionID) [owner loadDetailFor:owner.selected];
+            [owner renderDetail];
+        });
+    });
+}
+
+- (void)retranscribeSelectedCall:(id)sender {
+    (void)sender;
+    AscoltoCallRecord* call = self.selected;
+    if (!call || !self.detail.canRetranscribe) return;
+    NSString* language = self.detail.localTranscriptionLanguage.length
+        ? self.detail.localTranscriptionLanguage : self.detail.language;
+    [self presentRetranscriptionForSession:call.sessionID language:language completion:nil];
 }
 
 - (void)openFolder:(id)sender {

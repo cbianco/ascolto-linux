@@ -1,6 +1,6 @@
 # 22: Local re-transcription and overflow menu in the call detail
 
-Status: ready-for-agent
+Status: done
 Blocked by: 07, 20
 Spec: ../spec.md
 

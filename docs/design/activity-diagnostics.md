@@ -1,30 +1,37 @@
 # Activity and diagnostics
 
-Status: implemented in native AppKit and GTK, 2026-10-16. The editable reference
-is `ascolto.figcraft`. The boards describe the hierarchy and control inventory;
-shipping windows adapt to the available display and use native appearance.
+Status: implemented in native AppKit and GTK, 2026-10-16; the macOS surface was
+replaced by board 08b. The editable reference is `ascolto.figcraft`. The boards
+describe the hierarchy and control inventory; shipping windows adapt to the
+available display and use native appearance.
 
 ## Placement and hierarchy
 
 The native **Activity & diagnostics** section shares the app window with settings, reachable from the
-menu at all times and from Storage through **View activity…** beside the
-selected call's artifacts. A shared sidebar contains Activity & diagnostics and
-the existing five Settings categories. Menu shortcuts reuse the same window;
-they never create a separate diagnostics window.
+menu at all times and from Advanced > Activity & diagnostics. A shared sidebar
+contains Activity & diagnostics and the Settings categories. Menu shortcuts
+reuse the same window; they never create a separate diagnostics window.
 After a failure, show a quiet explanatory menu status row with the outstanding
 recap count. Historical failures must not be described as the latest call's
 failure when a newer call succeeded or contained no speech.
 
-The activity section contains a recent-call list and a selected-call detail pane. Include
-all calls and a Needs attention filter. Status belongs to a specific session,
-workflow and attempt; never infer it solely from the newest output folder.
-An empty call must not hide an earlier successful recap or an unresolved error.
+On macOS the activity section is one compact list of calls, each with its latest
+operation, relative time, status and recovery action (board 08b). The worker
+snapshot carries the display title, so the list never reads the archive on the
+main thread. Status belongs to a specific session, workflow and attempt; never
+infer it solely from the newest output folder. An empty call must not hide an
+earlier successful recap or an unresolved error.
 
-Present a short outcome, preserved artifacts, reason and recovery action first.
-Use Overview, Technical details and Attempts views. Color supplements explicit
-text and symbols. Use AppKit/GTK controls, system appearance, keyboard navigation,
-accessible labels and a scrollable detail pane at smaller window sizes. The
-boards are control inventories rather than fixed-size shipping windows.
+**Riprova** on a failed transcription opens that call's local model, precision
+and language choice in its Activity tab; the snapshot's retry request is a recap
+request and must never be sent for it. A failed summary retries through that
+request. Local re-transcription keeps the previous transcript and the original
+audio, queues a separate version and does not change the saved model.
+
+Color supplements explicit text and symbols. Use AppKit/GTK controls, system
+appearance, keyboard navigation and accessible labels; the single list scrolls
+at smaller window sizes. The boards are control inventories rather than
+fixed-size shipping windows.
 
 ## Status and recovery
 

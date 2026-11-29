@@ -372,7 +372,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
         [_canvas addSubview:_page];
         [window.contentView addSubview:_pageScroll];
         _activity = [[AscoltoActivityViewController alloc] initWithConfig:_options()[@"config"]];
-        [self configureActivity];
+        [self configureRetranscription];
         [self buildPage];
     }
     return self;
@@ -596,7 +596,21 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
     if (_calls) return _calls;
     _calls = [[AscoltoCallsViewController alloc] init];
     _calls.localModels = self.localModels;
+    _calls.localModelsFixture = _options()[@"localModelsFixture"];
     __weak AscoltoSettingsWindow* weakSelf = self;
+    _calls.localLanguageMenu = ^NSMenu* {
+        AscoltoSettingsWindow* owner = weakSelf;
+        return owner ? owner.options()[@"languageMenu"] : nil;
+    };
+    _calls.manageTranscriptionModels = ^{
+        AscoltoSettingsWindow* owner = weakSelf;
+        if (!owner) return;
+        owner.category = @"Transcription";
+        owner.transcriptionTab = 0;
+        owner.userNavigated = YES;
+        [owner buildPage];
+        if (!owner.busy) [owner request:@{@"action": @"section", @"section": @"Transcription"}];
+    };
     _calls.snapshot = ^NSDictionary* {
         AscoltoSettingsWindow* strongSelf = weakSelf;
         return strongSelf ? [strongSelf dashboardSnapshot] : @{};
@@ -1275,7 +1289,6 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
 - (void)openAdvancedPage:(NSButton*)sender {
     if (_busy) return;
     _advancedPage = [sender.identifier isEqual:@"advancedActivity"] ? @"Activity & diagnostics" : @"Cloud transcription";
-    if ([_advancedPage isEqual:@"Activity & diagnostics"]) [self configureActivity];
     [self buildPage];
     if ([_advancedPage isEqual:@"Activity & diagnostics"]) [_activity showActivity];
 }
@@ -1297,7 +1310,6 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
 - (void)windowWillClose:(NSNotification*)notification {
     (void)notification; _closing = YES; [self cancelWorker];
     [_calls stopLoading];
-    [_activity cancelLocalPreparation];
     _secureKey.stringValue = @""; _plainKey.stringValue = @"";
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
 }
@@ -1357,20 +1369,18 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
 - (void)showActivity {
     _closing=NO; _userNavigated=YES; _category=@"Advanced";
     _advancedPage=@"Activity & diagnostics";
-    [self configureActivity];
     [self buildPage];
     [self presentMainWindow];
     [_activity showActivity];
 }
-- (void)configureActivity {
-    NSDictionary* values=_options();
+/* Recovery of a failed transcription opens the call's own choice; the sheet
+ * and its preparation live in the call detail, on the shared window. */
+- (void)configureRetranscription {
     __weak AscoltoSettingsWindow* weakSelf=self;
-    [_activity configureLocalModels:[values[@"localModels"] pointerValue] fixture:values[@"localModelsFixture"] languageMenu:values[@"languageMenu"] manageModels:^{
+    _activity.openRetranscription = ^(int64_t sessionID, NSString* language, void (^completion)(BOOL, NSString*)) {
         AscoltoSettingsWindow* owner=weakSelf; if(!owner) return;
-        owner.category=@"Transcription"; owner.transcriptionTab=0; owner.userNavigated=YES;
-        [owner buildPage];
-        if(!owner.busy) [owner request:@{@"action":@"section",@"section":@"Transcription"}];
-    }];
+        [[owner callsController] presentRetranscriptionForSession:sessionID language:language completion:completion];
+    };
 }
 - (NSInteger)attentionCount { return _activity.attentionCount; }
 - (void)stopActivityRefresh { [_activity stopRefreshing]; }

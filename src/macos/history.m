@@ -220,6 +220,10 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
     detail.artifacts = @{};
     detail.language = @"";
     detail.transcriptionModelID = @"";
+    detail.localTranscriptionState = @"";
+    detail.localTranscriptionModelID = @"";
+    detail.localTranscriptionError = @"";
+    detail.localTranscriptionLanguage = @"";
     sqlite3* db = open_history_database(config);
     if (db) {
         sqlite3_stmt* statement = NULL;
@@ -229,13 +233,48 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
             "  WHERE u.session_id=s.id AND json_valid(u.metadata_json) ORDER BY u.id DESC LIMIT 1),''),"
             "(SELECT u.language FROM utterances u WHERE u.session_id=s.id AND u.language IS NOT NULL"
             " AND u.language<>'' ORDER BY u.id DESC LIMIT 1),"
-            "(SELECT count(*) FROM utterances u WHERE u.session_id=s.id) FROM sessions s WHERE s.id=?1";
+            "(SELECT count(*) FROM utterances u WHERE u.session_id=s.id),"
+            "s.state,coalesce(s.capture_backend,''),"
+            "(SELECT count(*) FROM native_transcription_jobs j WHERE j.session_id=s.id"
+            " AND j.state IN ('recording','queued','running')),"
+            "(SELECT count(*) FROM sessions c JOIN native_transcription_jobs j ON j.session_id=c.id"
+            " WHERE CASE WHEN json_valid(c.metadata_json) THEN"
+            " json_extract(c.metadata_json,'$.native_transcription_source_session') END=s.id"
+            " AND j.state IN ('recording','queued','running'))"
+            " FROM sessions s WHERE s.id=?1";
+        NSString* sessionState = @"";
+        NSString* captureBackend = @"";
+        NSInteger activeJobs = 0;
         if (sqlite3_prepare_v2(db, sql, -1, &statement, NULL) == SQLITE_OK) {
             sqlite3_bind_int64(statement, 1, (sqlite3_int64)sessionID);
             if (sqlite3_step(statement) == SQLITE_ROW) {
                 detail.transcriptionModelID = column(statement, 0) ?: @"";
                 detail.language = column(statement, 1) ?: @"";
                 detail.turnCount = sqlite3_column_int(statement, 2);
+                sessionState = column(statement, 3) ?: @"";
+                captureBackend = column(statement, 4) ?: @"";
+                activeJobs = sqlite3_column_int(statement, 5) + sqlite3_column_int(statement, 6);
+            }
+            sqlite3_finalize(statement);
+        }
+        /* The newest local transcription, whether the original job or a
+         * retranscription version created later for this same call. */
+        const char* jobs =
+            "SELECT j.state,j.model_id,coalesce(j.error_code,''),j.language,j.queued_at_ms"
+            " FROM native_transcription_jobs j WHERE j.session_id=?1"
+            " UNION ALL"
+            " SELECT j.state,j.model_id,coalesce(j.error_code,''),j.language,j.queued_at_ms"
+            " FROM sessions v JOIN native_transcription_jobs j ON j.session_id=v.id"
+            " WHERE CASE WHEN json_valid(v.metadata_json) THEN"
+            " json_extract(v.metadata_json,'$.native_transcription_source_session') END=?1"
+            " ORDER BY 5 DESC LIMIT 1";
+        if (sqlite3_prepare_v2(db, jobs, -1, &statement, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(statement, 1, (sqlite3_int64)sessionID);
+            if (sqlite3_step(statement) == SQLITE_ROW) {
+                detail.localTranscriptionState = column(statement, 0) ?: @"";
+                detail.localTranscriptionModelID = column(statement, 1) ?: @"";
+                detail.localTranscriptionError = column(statement, 2) ?: @"";
+                detail.localTranscriptionLanguage = column(statement, 3) ?: @"";
             }
             sqlite3_finalize(statement);
         }
@@ -288,6 +327,13 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
             sqlite3_finalize(statement);
         }
         detail.artifacts = artifacts;
+        /* Re-transcription needs the kept stereo archive itself: an imported
+         * channel file is audio to hear but not an M4A to decode again. */
+        NSString* keptAudio = artifacts[@"audio_m4a"];
+        BOOL audioKept = keptAudio.length && [NSFileManager.defaultManager isReadableFileAtPath:keptAudio];
+        detail.canRetranscribe = audioKept && activeJobs == 0 &&
+            ([sessionState isEqual:@"completed"] || [sessionState isEqual:@"failed"]) &&
+            [captureBackend isEqual:@"coreaudio"];
         /* The live translation lives beside the saved transcript, not in the
          * artifacts table; it is the only file that places its words in time. */
         NSString* folder = nil;

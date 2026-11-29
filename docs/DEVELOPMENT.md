@@ -70,7 +70,11 @@ stop confirmation, search in light/dark and the dark panel, Italian copy) for
 comparison with the design board. It writes the Call shell and the call detail's Riassunto, Trascrizione, Attività
 and summary-regeneration states at 1080×720 to `build/history-previews/` (light,
 Italian fixtures, regeneration exercised against the real worker with no
-provider connected). The Trascrizione previews include Originale, Entrambi and
+provider connected). The same suite drives the header's diagnostics menu on
+every tab, the local re-transcription sheet and the queued, running and failed
+Trascrizione rows against a temporary archive: `call-detail-more-menu.png`,
+`call-detail-retranscription.png`, `call-detail-activity-queued.png`,
+`call-detail-activity-failed.png` and `call-detail-diagnostics-copied.png`. The Trascrizione previews include Originale, Entrambi and
 Italiano on a call translated mid-way, a microphone turn that keeps its
 original, a call without live translation, the audio player while playing and
 the list scrolled away from the playing turn. `call-detail-rename.png` shows the
@@ -149,5 +153,6 @@ existing live harnesses remain available for explicit algorithm comparisons.
 16/48 kHz WAV and native M4A AAC, separate version artifacts, unchanged source
 hashes, frozen model/language/vocabulary, duplicate protection, cancellation and
 transaction rollback. macOS codec services must be available outside a restricted
-sandbox. `make test-activity` exercises the actual Transcribe again sheet/buttons
-with mocked enqueue and renders the overview in light/dark appearance.
+sandbox. `make test-activity` renders the single-call list in light/dark appearance and
+checks the Advanced list's retry routing (a failed transcription hands off to
+the call's own choice, a failed summary uses the recap request) and cancellation.

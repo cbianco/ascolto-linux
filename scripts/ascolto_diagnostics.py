@@ -232,7 +232,9 @@ def snapshot(db, config):
     except Exception:
         selection = None
     calls = []
-    sessions = list(db.connection.execute('SELECT id,started_at_ms,ended_at_ms,state,capture_backend,metadata_json FROM sessions ORDER BY started_at_ms DESC,id DESC'))
+    sessions = list(db.connection.execute("SELECT id,started_at_ms,ended_at_ms,state,capture_backend,metadata_json,"
+                                        "coalesce(nullif(call_title,''),nullif(meeting_title,''),'') title "
+                                        "FROM sessions ORDER BY started_at_ms DESC,id DESC"))
     children = {}
     originals = []
     for session in sessions:
@@ -339,7 +341,7 @@ def snapshot(db, config):
         else:
             retry_reason = 'A nonempty, fully exported local transcript is required.'
         label = datetime.fromtimestamp(session['started_at_ms']/1000).astimezone().strftime('%d %b %Y · %H:%M:%S')
-        call = dict(id=sid,label=label,started_at_ms=session['started_at_ms'],state=session['state'],status=status,outcome=outcome,reason=reason,turn_count=count,needs_attention=attention,operations=operations,artifacts=artifacts,attempts=attempts,retry_request=retry,retry_reason=retry_reason,local_transcription=local)
+        call = dict(id=sid,label=label,title=session['title'],started_at_ms=session['started_at_ms'],state=session['state'],status=status,outcome=outcome,reason=reason,turn_count=count,needs_attention=attention,operations=operations,artifacts=artifacts,attempts=attempts,retry_request=retry,retry_reason=retry_reason,local_transcription=local)
         # Explicit allowlist excludes paths, app/calendar labels, content and identity.
         report = {k:call[k] for k in ('id','started_at_ms','state','status','turn_count')}
         report['operations'] = [{k:o[k] for k in ('task','status')} for o in operations]
