@@ -217,6 +217,30 @@ int main(int argc, const char** argv) {
         NSCAssert(retried && [sentRequest[@"action"] isEqual:@"recap"] && [sentRequest[@"session_id"] isEqual:@102],
                   @"A failed summary uses the recap retry request from the snapshot");
 
+        /* A recorded completion whose saved output is gone is never green, and an
+           unrecognised state is not presented as success either. */
+        NSDictionary* lostAttempt = @{@"id": @6, @"task": @"recap", @"phase": @"final", @"attempt": @1,
+            @"status": @"completed", @"output_ready": @NO, @"provider": @"openrouter", @"model": @"fixture/model",
+            @"reason": @"The saved output is no longer readable.",
+            @"queued_at_ms": @(today1456 - 3000), @"started_at_ms": @(today1456 - 2000),
+            @"finished_at_ms": @(today1456), @"progress_events": @[]};
+        NSDictionary* unknownAttempt = @{@"id": @7, @"task": @"transcription", @"phase": @"final", @"attempt": @1,
+            @"status": @"mystery", @"output_ready": @YES, @"provider": @"openrouter", @"model": @"fixture/stt",
+            @"queued_at_ms": @(today1456 - 3000), @"started_at_ms": @(today1456 - 2000),
+            @"finished_at_ms": @(today1456), @"progress_events": @[]};
+        NSDictionary* lostRow = boardRow(@105, @"Output perso", today1456, @"completed", @"needs_attention",
+            @[@{@"task": @"recap", @"status": @"needs_attention"}], @[lostAttempt, unknownAttempt], @YES, nil,
+            @{@"can_retranscribe": @NO, @"language": @"it", @"versions": @[]});
+        [controller setValue:@{@"summary": snapshot[@"summary"], @"calls": @[lostRow, row1]} forKey:@"snapshot"];
+        [controller render];
+        NSArray* operations = [controller operationsForCall:@{@"id": @105, @"state": @"completed",
+            @"attempts": @[lostAttempt, unknownAttempt], @"operations": @[], @"artifacts": @[],
+            @"local_transcription": @{@"can_retranscribe": @NO, @"language": @"it", @"versions": @[]}}];
+        NSCAssert(operations.count == 2, @"Both recorded attempts are described");
+        for (NSDictionary* operation in operations)
+            NSCAssert([operation[@"tone"] integerValue] == AscoltoToneRequired,
+                      @"A completed attempt with missing output, or an unknown state, is never green");
+
         /* Running work is cancellable from the list when the worker offers it. */
         NSMutableDictionary* cancellableAttempt = [runningAttempt mutableCopy];
         cancellableAttempt[@"cancel_request"] = @{@"action": @"cancel_job", @"job_id": @3};

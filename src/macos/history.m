@@ -2,6 +2,7 @@
 #import "strings.h"
 #import <sqlite3.h>
 #include "ascolto/database.h"
+#include "ascolto/live_translation.h"
 #include "ascolto/storage.h"
 
 static dispatch_queue_t history_queue(void) {
@@ -254,7 +255,15 @@ static void load_calls(NSString* config, NSInteger limit, void (^completion)(NSA
                     record.folderPath = record.recapPath.stringByDeletingLastPathComponent;
                 if (record.folderPath.length) {
                     NSString* live = [record.folderPath stringByAppendingPathComponent:@"Live-translation/live-translation.jsonl"];
-                    if ([NSFileManager.defaultManager fileExistsAtPath:live]) record.translationPath = live;
+                    if ([NSFileManager.defaultManager fileExistsAtPath:live]) {
+                        record.translationPath = live;
+                        /* The header exists before any turn: count real captions so
+                           an empty file cannot report a completed translation. */
+                        int ok = 0, unavailable = 0;
+                        ascolto_live_translation_summary(live.fileSystemRepresentation, &ok, &unavailable);
+                        record.translationTurns = ok;
+                        record.translationUnavailable = unavailable;
+                    }
                 }
                 [records addObject:record];
             }

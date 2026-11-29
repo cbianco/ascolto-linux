@@ -491,6 +491,7 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"The original stays visible; live keeps working.": @"L’originale resta visibile; il live continua a funzionare.",
             @"Not shared": @"Non condiviso",
             @"Whole call · %d turns": @"Tutta la call · %d turni",
+            @"%ld turns": @"%ld turni",
             @"SPEAKER %d": @"SPEAKER %d",
             @"Others": @"Altri",
             @"Waiting for a call…": @"In attesa di una call…",

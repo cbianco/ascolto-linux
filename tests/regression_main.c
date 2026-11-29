@@ -1,4 +1,5 @@
 #include "ascolto.h"
+#include "ascolto/live_translation.h"
 
 #include <math.h>
 #include <stdatomic.h>
@@ -369,6 +370,32 @@ static int verify_pause_timeline(const char* directory) {
     return pass ? 0 : 1;
 }
 
+/* A live JSONL header exists before any caption: the summary must count turns,
+   not the file, or an empty translation reads as completed. */
+static int verify_live_summary_counts(const char* directory) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/live-summary.jsonl", directory);
+    FILE* file = fopen(path, "w");
+    if (!file) return 1;
+    fputs("{\"event\":\"live_translation_start\",\"provisional\":true}\n", file);
+    fclose(file);
+    int ok = -1, unavailable = -1;
+    ascolto_live_translation_summary(path, &ok, &unavailable);
+    bool pass = ok == 0 && unavailable == 0;
+    file = fopen(path, "a");
+    if (file) {
+        fputs("{\"event\":\"live_translation\",\"text\":\"one\",\"translation\":{\"status\":\"ok\"}}\n"
+              "{\"event\":\"live_translation\",\"text\":\"two\",\"translation\":{\"status\":\"unavailable\"}}\n"
+              "{\"event\":\"live_translation\",\"text\":\"three\",\"translation\":{\"status\":\"ok\"}}\n", file);
+        fclose(file);
+    }
+    ascolto_live_translation_summary(path, &ok, &unavailable);
+    pass = pass && ok == 2 && unavailable == 1;
+    printf("[%s] Live translation counts captions, not the JSONL header\n", pass ? "PASS" : "FAIL");
+    unlink(path);
+    return pass ? 0 : 1;
+}
+
 /* A live translation that cannot write its artifacts says so and keeps the
    session running; capture must never stop because the disk is broken. */
 static int verify_live_write_failure(const char* directory) {
@@ -405,6 +432,7 @@ int main(void) {
     failures += verify_overflow_time(directory);
     failures += verify_pause_timeline(directory);
     failures += verify_live_write_failure(directory);
+    failures += verify_live_summary_counts(directory);
     printf("Regression result: %d failed\n", failures);
     return failures ? 1 : 0;
 }

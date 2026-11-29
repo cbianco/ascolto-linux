@@ -15,6 +15,9 @@
 @property (nonatomic, copy) NSString* recapPath;
 @property (nonatomic, copy) NSString* folderPath;
 @property (nonatomic, copy) NSString* translationPath;
+/* Caption turns that actually reached the provider, and those that did not. */
+@property (nonatomic, assign) NSInteger translationTurns;
+@property (nonatomic, assign) NSInteger translationUnavailable;
 @property (nonatomic, copy) NSString* snippet;
 /* Every committed turn of this call and of its local retranscription versions. */
 @property (nonatomic, copy) NSString* transcriptText;

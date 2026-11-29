@@ -123,6 +123,10 @@ void ascolto_live_pipeline_skip(ascolto_live_pipeline_t *pipeline, int64_t sampl
 
 void ascolto_live_text_append(char *buffer, size_t capacity, size_t *used, const char *text);
 
+/* Counts the caption events in a call's live JSONL: `ok` reached the provider,
+ * `unavailable` did not. The header alone is zero turns, not a translation. */
+void ascolto_live_translation_summary(const char *path, int *ok, int *unavailable);
+
 /* --------------------------------------------------------------------------
  * Bounded worker. The producer never blocks: overflow is counted and the
  * canonical capture path is untouched. stop() drains queued PCM and flushes

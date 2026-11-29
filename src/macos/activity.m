@@ -225,10 +225,20 @@ static NSTimeInterval stampFrom(NSDictionary* value) {
             info.retryIsRetranscription = [local[@"can_retranscribe"] boolValue];
             info.retranscriptionLanguage = [local[@"language"] isKindOfClass:NSString.class] ? local[@"language"] : @"";
         }
-    } else {
+    } else if (attempt[@"output_ready"] && ![attempt[@"output_ready"] boolValue]) {
+        /* Completed, but its saved output is gone: never a green row. */
+        info.statusText = ASTR(@"Failed");
+        info.tone = AscoltoToneRequired;
+        info.symbol = @"exclamationmark.circle.fill";
+    } else if ([@[@"completed", @"ready", @"ok"] containsObject:status] || !status.length) {
         info.statusText = completedText(info.kind);
         info.tone = AscoltoToneSuccess;
         info.symbol = @"checkmark.circle.fill";
+    } else {
+        /* An unrecognised state is never presented as success. */
+        info.statusText = ASTR(@"Failed");
+        info.tone = AscoltoToneRequired;
+        info.symbol = @"exclamationmark.circle.fill";
     }
     return info;
 }
@@ -269,6 +279,25 @@ static NSTimeInterval stampFrom(NSDictionary* value) {
         return nil;
     }
     return info;
+}
+
+- (NSArray*)operationsForCall:(NSDictionary*)call {
+    NSMutableArray<AscoltoCallOperationInfo*>* infos = [NSMutableArray array];
+    AscoltoCallOperationInfo* local = [self localTranscriptionFor:call];
+    if (local) [infos addObject:local];
+    for (NSDictionary* attempt in call[@"attempts"]) {
+        AscoltoCallOperationInfo* info = [self operationForAttempt:attempt call:call];
+        if (info) [infos addObject:info];
+    }
+    AscoltoCallOperationInfo* transcript = [self transcriptOperationFor:call];
+    if (transcript) [infos addObject:transcript];
+    NSMutableArray* rows = [NSMutableArray array];
+    for (AscoltoCallOperationInfo* info in infos) {
+        [rows addObject:@{@"name": info.name ?: @"", @"status": info.statusText ?: @"",
+                          @"tone": @(info.tone), @"symbol": info.symbol ?: @"",
+                          @"active": @(info.active)}];
+    }
+    return rows;
 }
 
 - (AscoltoCallOperationInfo*)latestOperationForCall:(NSDictionary*)call {

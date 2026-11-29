@@ -4,6 +4,7 @@
 
 #include <ctype.h>
 #include <math.h>
+#include <stdio.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -485,6 +486,23 @@ void ascolto_live_pipeline_skip(ascolto_live_pipeline_t *pipeline, int64_t sampl
 void ascolto_live_pipeline_flush(ascolto_live_pipeline_t *pipeline) {
     if (!pipeline) return;
     ascolto_live_vad_flush(pipeline->vad, pipeline_turn, pipeline);
+}
+
+void ascolto_live_translation_summary(const char *path, int *ok, int *unavailable) {
+    if (ok) *ok = 0;
+    if (unavailable) *unavailable = 0;
+    if (!path || !*path) return;
+    FILE *file = fopen(path, "rb");
+    if (!file) return;
+    char line[4096];
+    /* A bounded scan: a long call must not make the call list quadratic. */
+    for (int lines = 0; lines < 200000 && fgets(line, sizeof(line), file); lines++) {
+        if (!strstr(line, "\"event\":\"live_translation\"")) continue;
+        bool translated = strstr(line, "\"status\":\"ok\"") != NULL;
+        if (translated) { if (ok) (*ok)++; }
+        else if (unavailable) (*unavailable)++;
+    }
+    fclose(file);
 }
 
 /* Drops the oldest complete turn. A cut inside a turn or inside a UTF-8 sequence

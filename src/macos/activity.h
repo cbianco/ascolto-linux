@@ -8,6 +8,9 @@
  * language choice. Arguments: the call and its saved transcription language. */
 @property (nonatomic, copy) void (^openRetranscription)(int64_t sessionID, NSString* language, void (^completion)(BOOL queued, NSString* message));
 - (instancetype)initWithConfig:(NSString*)config;
+/* The operation descriptors the detail card and list render for one call, in
+   order. Exposed so tests can check tone and status without pixel inspection. */
+- (NSArray*)operationsForCall:(NSDictionary*)call;
 - (void)showActivity;
 - (void)stopRefreshing;
 @end

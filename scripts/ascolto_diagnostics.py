@@ -290,9 +290,13 @@ def snapshot(db, config):
             if final:
                 status = 'needs_attention' if final['status']=='failed' else 'cancelled' if final['status']=='cancelled' else 'ready' if final['status']=='completed' else final['status']
                 reason = final['reason']
+                # The attempt states the readability of its own output: a row can
+                # never show a green completion whose saved file is gone.
+                final['output_ready'] = final['status'] != 'completed'
                 if final['status'] == 'completed':
                     output_kind = 'recap_md' if task == 'recap' else 'cloud_md'
                     readable = any(a['recap_job_id'] == final['id'] and a['kind'] == output_kind and Path(a['path']).is_file() for a in raw)
+                    final['output_ready'] = readable
                     if not readable:
                         status = 'needs_attention'
                         reason = 'This attempt completed, but its saved output is no longer readable. Earlier ready artifacts, if any, remain available.'
@@ -307,6 +311,7 @@ def snapshot(db, config):
         provisional = next((j for j in attempts if j['task']=='recap' and j['phase']=='provisional'),None)
         if provisional:
             status = 'needs_attention' if provisional['status']=='failed' else 'ready' if provisional['status']=='completed' else provisional['status']
+            provisional['output_ready'] = status == 'ready'
             operations.append(dict(task='recap_provisional',name='Provisional recap',status=status,reason=provisional['reason']))
         native_versions = [v for v in local['versions'] if v['job_id']]
         if native_versions:

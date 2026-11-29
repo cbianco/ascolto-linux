@@ -518,7 +518,10 @@ static int64_t seed_detail_call(const char *directory, int64_t *files_session) {
       "[00:41\xE2\x80\x93" "01:02 SPEAKER_1; local]\n"
       "- Inviare la demo al cliente \xE2\x80\x94 Owner: Sara; due: 16\n\n"
       "## Open questions\n\n- Serve più tempo per i test di carico?\n");
-  write_text(translation.fileSystemRepresentation, "{\"event\":\"translation\"}\n");
+  /* The runtime was enabled, so the header exists, but no caption ever
+   * succeeded: this must not read as a completed translation. */
+  write_text(translation.fileSystemRepresentation,
+      "{\"event\":\"live_translation_start\",\"provisional\":true}\n");
 
   NSString *other = [root stringByAppendingPathComponent:@"files-call"];
   NSString *note = [other stringByAppendingPathComponent:@"note-cantiere.md"];
@@ -1178,6 +1181,9 @@ static void verify_translation_tab(AscoltoSettingsWindow *mainWindow,
     [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
     open_detail_card(calls, session);
     pump_run_loop(0.6);
+    click_tab(detail, @"detailTabActivity");
+    assert(view_has_text(detail, @"Traduzione live"));
+    assert(view_has_text(detail, @"Completata"));
     click_tab(detail, @"detailTabTranscript");
     NSView *selector = view_with_identifier(detail, @"translationSelector");
     assert(selector && [[calls valueForKey:@"translationMode"] integerValue] == 1);
@@ -1891,7 +1897,8 @@ static void verify_call_detail(AscoltoSettingsWindow *mainWindow,
     assert(view_has_text(detail, @"Cosa è successo a questa call"));
     assert(view_has_text(detail, @"Registrazione"));
     assert(view_has_text(detail, @"Trascrizione"));
-    assert(view_has_text(detail, @"Traduzione live"));
+    /* A header-only live file is not a completed translation. */
+    assert(!view_has_text(detail, @"Traduzione live"));
     assert(view_has_text(detail, @"Riassunto"));
     assert(view_has_text(detail, @"Completata"));
     assert(view_has_text(detail, @"Completato"));

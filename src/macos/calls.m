@@ -38,7 +38,7 @@ static bool retranscriptionCancelled(void* context) {
 
 static NSString* ascolto_status_text(AscoltoCallRecord* record) {
     if (record.recapPath.length) return ASTR(@"Recap ready");
-    if (record.translationPath.length) return ASTR(@"Translated");
+    if (record.translationTurns > 0) return ASTR(@"Translated");
     if (record.transcriptPath.length) return ASTR(@"Transcribed");
     return ASTR(@"Audio only");
 }
@@ -2253,12 +2253,20 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
               @"symbol": live ? @"" : call.failed ? @"exclamationmark.circle.fill" : @"checkmark.circle.fill"},
             [self transcriptionRowFor:call model:model],
         ]];
-        if (ascolto_file_exists(call.translationPath)) {
+        if (call.translationTurns > 0) {
             [rows addObject:@{@"title": ASTR(@"Live translation"),
-                              @"detail": [NSString stringWithFormat:@"Apple Translation · %@", ASTR(@"during the call")],
+                              @"detail": [NSString stringWithFormat:@"Apple Translation · %@",
+                                          [NSString stringWithFormat:ASTR(@"%ld turns"), (long)call.translationTurns]],
                               @"status": ASTR(@"Live translation completed"),
                               @"tone": @(AscoltoToneSuccess),
                               @"symbol": @"checkmark.circle.fill"}];
+        } else if (call.translationUnavailable > 0) {
+            [rows addObject:@{@"title": ASTR(@"Live translation"),
+                              @"detail": [NSString stringWithFormat:@"Apple Translation · %@",
+                                          [NSString stringWithFormat:ASTR(@"%ld turns"), (long)call.translationUnavailable]],
+                              @"status": ASTR(@"Translation unavailable"),
+                              @"tone": @(AscoltoToneRequired),
+                              @"symbol": @"exclamationmark.circle.fill"}];
         }
         NSString* summaryDetail = [self fileTime:call.recapPath] ?: @"";
         BOOL recap = ascolto_file_exists(call.recapPath);

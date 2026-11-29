@@ -222,9 +222,9 @@ clean:
 	rm -f build/local-stt/.ready
 
 .PHONY: test-settings
-bin/ascolto-settings-test: src/macos/activity.m src/macos/activity.h src/local_stt.c src/local_stt_manifest.inc include/ascolto/local_stt.h src/macos/settings.m src/macos/settings_pages.inc src/macos/settings.h src/macos/theme.m src/macos/theme.h src/macos/strings.m src/macos/strings.h src/macos/history.m src/macos/history.h src/macos/calls.m src/macos/calls.h src/macos/player.m src/macos/player.h src/macos/onboarding.m src/macos/onboarding.h src/ai_settings.c src/storage.c src/database.c src/database_schema.inc src/filesystem.c src/macos/retranscribe.c src/deferred_store.c tests/settings_macos.m
+bin/ascolto-settings-test: src/macos/activity.m src/macos/activity.h src/local_stt.c src/local_stt_manifest.inc include/ascolto/local_stt.h src/macos/settings.m src/macos/settings_pages.inc src/macos/settings.h src/macos/theme.m src/macos/theme.h src/macos/strings.m src/macos/strings.h src/macos/history.m src/macos/history.h src/macos/calls.m src/macos/calls.h src/macos/player.m src/macos/player.h src/macos/onboarding.m src/macos/onboarding.h src/ai_settings.c src/storage.c src/database.c src/database_schema.inc src/filesystem.c src/macos/retranscribe.c src/deferred_store.c src/live_translation.c include/ascolto/live_translation.h tests/settings_macos.m
 	@mkdir -p bin
-	$(CC) $(OBJCFLAGS) src/macos/activity.m src/macos/settings.m src/macos/theme.m src/macos/strings.m src/macos/history.m src/macos/calls.m src/macos/player.m src/macos/onboarding.m src/local_stt.c src/ai_settings.c src/storage.c src/database.c src/filesystem.c src/macos/retranscribe.c src/deferred_store.c tests/settings_macos.m -lcurl -lsqlite3 -lpthread -framework Cocoa -framework AudioToolbox -framework CoreFoundation -framework AVFoundation -o $@
+	$(CC) $(OBJCFLAGS) src/macos/activity.m src/macos/settings.m src/macos/theme.m src/macos/strings.m src/macos/history.m src/macos/calls.m src/macos/player.m src/macos/onboarding.m src/local_stt.c src/ai_settings.c src/storage.c src/database.c src/filesystem.c src/macos/retranscribe.c src/deferred_store.c src/live_translation.c src/audio_processing.c tests/settings_macos.m -lcurl -lsqlite3 -lpthread -framework Cocoa -framework AudioToolbox -framework CoreFoundation -framework AVFoundation -o $@
 
 test-settings: bin/ascolto-settings-test
 	ASCOLTO_UI_LANGUAGE=en ./bin/ascolto-settings-test build/settings-previews
@@ -238,9 +238,9 @@ bin/ascolto-app-icon-test: tests/app_icon_macos.m src/macos/app_icon.h
 test-app-icon: bundle bin/ascolto-app-icon-test
 	./bin/ascolto-app-icon-test "$(abspath $(APP_BUNDLE))" build/app-icon-runtime.png
 
-bin/ascolto-activity-test: src/macos/settings.m src/macos/settings_pages.inc src/macos/settings.h src/macos/theme.m src/macos/theme.h src/macos/strings.m src/macos/strings.h src/macos/history.m src/macos/history.h src/macos/calls.m src/macos/calls.h src/local_stt.c src/macos/activity.m src/macos/activity.h tests/activity_macos.m src/ai_settings.c src/storage.c src/database.c src/filesystem.c
+bin/ascolto-activity-test: src/macos/settings.m src/macos/settings_pages.inc src/macos/settings.h src/macos/theme.m src/macos/theme.h src/macos/strings.m src/macos/strings.h src/macos/history.m src/macos/history.h src/macos/calls.m src/macos/calls.h src/local_stt.c src/macos/activity.m src/macos/activity.h tests/activity_macos.m src/ai_settings.c src/storage.c src/database.c src/filesystem.c src/live_translation.c include/ascolto/live_translation.h
 	@mkdir -p bin
-	$(CC) $(OBJCFLAGS) src/macos/settings.m src/macos/theme.m src/macos/strings.m src/macos/history.m src/macos/calls.m src/macos/player.m src/macos/onboarding.m src/local_stt.c src/macos/activity.m src/ai_settings.c src/storage.c src/database.c src/filesystem.c tests/activity_macos.m -lcurl -lsqlite3 -lpthread -framework Cocoa -framework AVFoundation -o $@
+	$(CC) $(OBJCFLAGS) src/macos/settings.m src/macos/theme.m src/macos/strings.m src/macos/history.m src/macos/calls.m src/macos/player.m src/macos/onboarding.m src/local_stt.c src/macos/activity.m src/ai_settings.c src/storage.c src/database.c src/filesystem.c src/live_translation.c src/audio_processing.c tests/activity_macos.m -lcurl -lsqlite3 -lpthread -framework Cocoa -framework AVFoundation -o $@
 
 test-activity: bin/ascolto-activity-test
 	ASCOLTO_UI_LANGUAGE=en ./bin/ascolto-activity-test build/activity-previews

@@ -406,6 +406,11 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(call['operations'][1]['status'],'needs_attention')
         self.assertIn('no longer readable',call['operations'][1]['reason'])
         self.assertFalse(any(a['kind']=='recap_md' for a in call['artifacts']))
+        # The attempt itself says its output is gone, so a native row cannot
+        # paint the completion green from the recorded status alone.
+        attempt = next(a for a in call['attempts'] if a['phase']=='final')
+        self.assertEqual(attempt['status'],'completed')
+        self.assertFalse(attempt['output_ready'])
 
     def test_cancellation_wins_when_provider_returns_error_after_request(self):
         session = self.session()
