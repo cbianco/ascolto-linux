@@ -358,8 +358,8 @@ static int stop_session_unlocked(ascolto_live_app_t* app) {
 
     for (int ch = ASCOLTO_CHANNEL_SYS; ch >= ASCOLTO_CHANNEL_MIC; ch--) {
         if (app->pending_audio_count[ch] > 0) {
-            if (ch == ASCOLTO_CHANNEL_SYS && app->live_runtime)
-                ascolto_live_runtime_feed(app->live_runtime, app->pending_audio[ch], app->pending_audio_count[ch]);
+            /* The live runtime already received these samples when they arrived;
+               feeding the partial frame again would duplicate the tail. */
             process_audio_unlocked(app, (ascolto_channel_t)ch, app->pending_audio[ch], app->pending_audio_count[ch]);
             app->pending_audio_count[ch] = 0;
         }

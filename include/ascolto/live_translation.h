@@ -38,6 +38,10 @@ void ascolto_live_vad_feed(ascolto_live_vad_t *vad, const float *pcm, int count,
                            ascolto_live_turn_cb_t callback, void *ctx);
 void ascolto_live_vad_flush(ascolto_live_vad_t *vad, ascolto_live_turn_cb_t callback,
                             void *ctx);
+/* Lost input still occupies time on the call's timeline. The current turn ends
+   at the gap so no caption bridges it, and later times stay absolute. */
+void ascolto_live_vad_skip(ascolto_live_vad_t *vad, int64_t samples,
+                           ascolto_live_turn_cb_t callback, void *ctx);
 
 /* --------------------------------------------------------------------------
  * Bounded PCM queue. A full queue drops the newest samples and counts them;
@@ -53,6 +57,9 @@ int ascolto_live_queue_push(ascolto_live_queue_t *queue, const float *samples, i
 int ascolto_live_queue_pop(ascolto_live_queue_t *queue, float *samples, int count);
 int ascolto_live_queue_available(const ascolto_live_queue_t *queue);
 uint64_t ascolto_live_queue_dropped(const ascolto_live_queue_t *queue);
+/* Samples lost after everything still queued: returns the gap once, and only
+   when the queue has drained, so the caller can advance its timeline. */
+int64_t ascolto_live_queue_take_gap(ascolto_live_queue_t *queue);
 
 /* --------------------------------------------------------------------------
  * Sentence splitting for the translation backend. No boundary is invented:
@@ -97,6 +104,7 @@ void ascolto_live_pipeline_destroy(ascolto_live_pipeline_t *pipeline);
 void ascolto_live_pipeline_feed(ascolto_live_pipeline_t *pipeline,
                                 const float *pcm, int count);
 void ascolto_live_pipeline_flush(ascolto_live_pipeline_t *pipeline);
+void ascolto_live_pipeline_skip(ascolto_live_pipeline_t *pipeline, int64_t samples);
 
 /* --------------------------------------------------------------------------
  * Bounded worker. The producer never blocks: overflow is counted and the

@@ -34,6 +34,7 @@ struct ascolto_live_queue {
     int head;
     int count;
     uint64_t dropped;
+    int64_t pending_gap; /* Lost after everything still queued. */
 };
 
 ascolto_live_vad_config_t ascolto_live_vad_default_config(void) {
@@ -199,6 +200,25 @@ void ascolto_live_vad_feed(ascolto_live_vad_t *vad, const float *pcm, int count,
     }
 }
 
+void ascolto_live_vad_skip(ascolto_live_vad_t *vad, int64_t samples,
+                           ascolto_live_turn_cb_t callback, void *ctx) {
+    if (!vad || samples <= 0) return;
+    /* Whatever was already captured stays a turn of its own: the gap must not
+       be bridged by one caption, and no pre-roll may cross it. */
+    if (vad->frame_fill > 0) {
+        int count = vad->frame_fill;
+        vad->frame_fill = 0;
+        process_frame(vad, vad->frame, count, callback, ctx);
+    }
+    if (vad->in_turn) {
+        int64_t end = vad->last_voiced_sample + seconds_to_samples(vad->config.pad_s);
+        emit_turn(vad, end, callback, ctx);
+    }
+    vad->history_len = 0;
+    vad->silence_samples = 0;
+    vad->processed_samples += samples;
+}
+
 void ascolto_live_vad_flush(ascolto_live_vad_t *vad, ascolto_live_turn_cb_t callback,
                             void *ctx) {
     if (!vad) return;
@@ -237,6 +257,7 @@ void ascolto_live_queue_reset(ascolto_live_queue_t *queue) {
     queue->head = 0;
     queue->count = 0;
     queue->dropped = 0;
+    queue->pending_gap = 0;
 }
 
 int ascolto_live_queue_push(ascolto_live_queue_t *queue, const float *samples, int count) {
@@ -244,6 +265,7 @@ int ascolto_live_queue_push(ascolto_live_queue_t *queue, const float *samples, i
     int free_space = queue->capacity - queue->count;
     if (free_space <= 0) {
         queue->dropped += (uint64_t)count;
+        queue->pending_gap += count;
         return 0;
     }
     int accepted = count < free_space ? count : free_space;
@@ -253,6 +275,7 @@ int ascolto_live_queue_push(ascolto_live_queue_t *queue, const float *samples, i
     }
     queue->count += accepted;
     queue->dropped += (uint64_t)(count - accepted);
+    queue->pending_gap += count - accepted;
     return accepted;
 }
 
@@ -273,6 +296,15 @@ int ascolto_live_queue_available(const ascolto_live_queue_t *queue) {
 
 uint64_t ascolto_live_queue_dropped(const ascolto_live_queue_t *queue) {
     return queue ? queue->dropped : 0;
+}
+
+int64_t ascolto_live_queue_take_gap(ascolto_live_queue_t *queue) {
+    /* Only once the retained samples have been consumed: the lost input sits
+       after them on the call's timeline. */
+    if (!queue || queue->count > 0 || queue->pending_gap <= 0) return 0;
+    int64_t gap = queue->pending_gap;
+    queue->pending_gap = 0;
+    return gap;
 }
 
 static bool sentence_end(char c) {
@@ -410,6 +442,11 @@ void ascolto_live_pipeline_feed(ascolto_live_pipeline_t *pipeline,
     ascolto_live_vad_feed(pipeline->vad, pcm, count, pipeline_turn, pipeline);
 }
 
+void ascolto_live_pipeline_skip(ascolto_live_pipeline_t *pipeline, int64_t samples) {
+    if (!pipeline || samples <= 0) return;
+    ascolto_live_vad_skip(pipeline->vad, samples, pipeline_turn, pipeline);
+}
+
 void ascolto_live_pipeline_flush(ascolto_live_pipeline_t *pipeline) {
     if (!pipeline) return;
     ascolto_live_vad_flush(pipeline->vad, pipeline_turn, pipeline);
@@ -437,8 +474,12 @@ static void *live_worker_main(void *argument) {
             break;
         }
         int count = ascolto_live_queue_pop(worker->queue, chunk, ASCOLTO_FRAME_SAMPLES);
+        int64_t gap = ascolto_live_queue_take_gap(worker->queue);
         pthread_mutex_unlock(&worker->mutex);
         if (count > 0) ascolto_live_pipeline_feed(worker->pipeline, chunk, count);
+        /* Dropped input keeps its duration so later captions stay on the call's
+           timeline instead of sliding earlier. */
+        if (gap > 0) ascolto_live_pipeline_skip(worker->pipeline, gap);
     }
     ascolto_live_pipeline_flush(worker->pipeline);
     return NULL;

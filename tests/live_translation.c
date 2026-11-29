@@ -1,9 +1,11 @@
 #include "ascolto/live_translation.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int checks;
 
@@ -139,6 +141,13 @@ static void test_queue(void) {
     CHECK(ascolto_live_queue_dropped(queue) == 3);
     CHECK(ascolto_live_queue_pop(queue, output, 16) == 10);
     CHECK(output[0] == 4.0f && output[5] == 9.0f && output[6] == 100.0f && output[9] == 103.0f);
+    /* Lost input is reported only once the retained samples have drained. */
+    float overflow_in[40] = {0};
+    CHECK(ascolto_live_queue_push(queue, overflow_in, 40) == 10);
+    CHECK(ascolto_live_queue_take_gap(queue) == 0);
+    while (ascolto_live_queue_pop(queue, output, 4) > 0) {}
+    CHECK(ascolto_live_queue_take_gap(queue) == 33); /* 2 + 1 + 30 lost */
+    CHECK(ascolto_live_queue_take_gap(queue) == 0);
     ascolto_live_queue_reset(queue);
     CHECK(ascolto_live_queue_available(queue) == 0);
     ascolto_live_queue_destroy(queue);
@@ -190,6 +199,10 @@ typedef struct {
     char language[16];
     bool translated_ok;
     double start_s, end_s;
+    double starts[4], ends[4];
+    pthread_mutex_t gate;
+    pthread_cond_t gate_ready;
+    bool gate_enabled, gate_reached, gate_open;
 } pipeline_log_t;
 
 static int fake_transcribe(void *ctx, const float *pcm, int count, char *text,
@@ -197,6 +210,14 @@ static int fake_transcribe(void *ctx, const float *pcm, int count, char *text,
     (void)pcm; (void)count;
     pipeline_log_t *log = ctx;
     log->transcribe_calls++;
+    if (log->gate_enabled) {
+        /* Holds the worker inside the recognizer so the queue fills on purpose. */
+        pthread_mutex_lock(&log->gate);
+        log->gate_reached = true;
+        pthread_cond_broadcast(&log->gate_ready);
+        while (!log->gate_open) pthread_cond_wait(&log->gate_ready, &log->gate);
+        pthread_mutex_unlock(&log->gate);
+    }
     snprintf(text, text_cap, "Hello. How are you?");
     snprintf(language, language_cap, "en");
     return 0;
@@ -217,6 +238,10 @@ static int fake_translate(void *ctx, const char *text, const char *source_langua
 static void fake_caption(void *ctx, double start_s, double end_s, const char *source,
                          const char *translated, const char *language, bool translated_ok) {
     pipeline_log_t *log = ctx;
+    if (log->captions < 4) {
+        log->starts[log->captions] = start_s;
+        log->ends[log->captions] = end_s;
+    }
     log->captions++;
     log->start_s = start_s;
     log->end_s = end_s;
@@ -313,6 +338,89 @@ static void test_worker_overflow(void) {
     free(samples);
 }
 
+/* Lost input keeps its duration: the next turn lands where it was spoken. */
+static void test_vad_gap_keeps_time(void) {
+    const int second = ASCOLTO_SAMPLE_RATE;
+    float speech[ASCOLTO_SAMPLE_RATE], silence[ASCOLTO_SAMPLE_RATE];
+    memset(silence, 0, sizeof(silence));
+    tone(speech, 0, second);
+    ascolto_live_vad_config_t config = ascolto_live_vad_default_config();
+    ascolto_live_vad_t *vad = ascolto_live_vad_create(&config);
+    CHECK(vad);
+    turn_log_t log = {0};
+    ascolto_live_vad_feed(vad, speech, second, on_turn, &log);
+    ascolto_live_vad_feed(vad, silence, second, on_turn, &log);
+    CHECK(log.turns == 1);
+    /* Three seconds of the question were never delivered. */
+    ascolto_live_vad_skip(vad, 3 * second, on_turn, &log);
+    ascolto_live_vad_feed(vad, speech, second, on_turn, &log);
+    ascolto_live_vad_feed(vad, silence, second, on_turn, &log);
+    CHECK(log.turns == 2);
+    CHECK(fabs(log.starts[1] - 4.88) < 0.15);
+    CHECK(fabs(log.ends[1] - 6.12) < 0.15);
+    ascolto_live_vad_destroy(vad);
+}
+
+/* Waits for room one sample at a time so no fixture sample is folded into the gap. */
+static void feed_waiting(ascolto_live_worker_t *worker, const float *pcm, int count) {
+    for (int i = 0; i < count; i++)
+        while (ascolto_live_worker_feed(worker, pcm + i, 1) != 1) usleep(1000);
+}
+
+static void wait_gate_reached(pipeline_log_t *log) {
+    for (int i = 0; i < 5000; i++) {
+        pthread_mutex_lock(&log->gate);
+        bool reached = log->gate_reached;
+        pthread_mutex_unlock(&log->gate);
+        if (reached) return;
+        usleep(1000);
+    }
+    CHECK(false);
+}
+
+/* A full queue drops the newest samples; the worker must still place the next
+ * turn on the call's timeline instead of sliding it earlier. */
+static void test_worker_overflow_keeps_time(void) {
+    const int second = ASCOLTO_SAMPLE_RATE;
+    float *speech = calloc((size_t)second, sizeof(float));
+    float *silence = calloc((size_t)second, sizeof(float));
+    CHECK(speech && silence);
+    tone(speech, 0, second);
+    pipeline_log_t log = {0};
+    CHECK(!pthread_mutex_init(&log.gate, NULL));
+    CHECK(!pthread_cond_init(&log.gate_ready, NULL));
+    log.gate_enabled = true;
+    ascolto_live_worker_t *worker = ascolto_live_worker_create(
+        NULL, 2 * second, fake_transcribe, fake_translate, fake_caption, &log);
+    CHECK(worker);
+    CHECK(ascolto_live_worker_start(worker) == 0);
+    /* 1s speech + 1s silence reach the recognizer, which then holds the worker. */
+    CHECK(ascolto_live_worker_feed(worker, speech, second) == second);
+    CHECK(ascolto_live_worker_feed(worker, silence, second) == second);
+    wait_gate_reached(&log);
+    /* Four more seconds are offered while nothing is consumed: the queue keeps
+       two and the rest is lost, but all four happened on the call's timeline. */
+    for (int i = 0; i < 4; i++) ascolto_live_worker_feed(worker, silence, second);
+    CHECK(ascolto_live_worker_dropped(worker) >= (uint64_t)second);
+    pthread_mutex_lock(&log.gate);
+    log.gate_open = true;
+    pthread_cond_broadcast(&log.gate_ready);
+    pthread_mutex_unlock(&log.gate);
+    feed_waiting(worker, speech, second);
+    feed_waiting(worker, silence, second);
+    ascolto_live_worker_stop(worker);
+    CHECK(log.captions == 2);
+    /* 1s speech + 1s silence + 4s offered + 1s speech, minus the 120ms pre-roll:
+       the lost input must not slide the second caption earlier. */
+    CHECK(fabs(log.starts[1] - 5.88) < 0.15);
+    CHECK(fabs(log.ends[1] - 7.12) < 0.15);
+    ascolto_live_worker_destroy(worker);
+    pthread_cond_destroy(&log.gate_ready);
+    pthread_mutex_destroy(&log.gate);
+    free(speech);
+    free(silence);
+}
+
 int main(void) {
     test_vad_one_turn();
     test_vad_max_turn();
@@ -324,6 +432,8 @@ int main(void) {
     test_pipeline_translation_failure();
     test_worker();
     test_worker_overflow();
+    test_vad_gap_keeps_time();
+    test_worker_overflow_keeps_time();
     printf("Live translation checks: %d\n", checks);
     return 0;
 }
