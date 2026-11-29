@@ -1,6 +1,6 @@
 # 23: Pause must really pause the recording
 
-Status: needs-info
+Status: ready-for-agent
 Blocked by: None (can start immediately)
 Spec: ../spec.md
 
@@ -13,9 +13,11 @@ Spec: ../spec.md
 
 Found in review on 2026-11-29.
 
-## Proposed behaviour (waiting for approval)
+## Behaviour (approved by the user on 2026-11-29)
 
-While paused the session stays open for both kinds of recording. Incoming audio is discarded and replaced by equal-duration silence on both channels, so the timeline holds; nothing is transcribed or translated. Resume continues the same call. Automatic call end still closes it.
+"Pausa" pauses the current recording, manual or automatic. The session stays open. Incoming audio is discarded and replaced by equal-duration silence on both channels, so files, transcript times, player and translation offsets keep one timeline; nothing from the paused interval is transcribed or translated. Resume continues the same call. Stop works while paused. The automatic end of a call still closes the session. The pause is a state of the session: it is not persisted and a new session starts unpaused.
+
+Automatic start of recordings stays, as the user asked: the "Monitoraggio automatico" switch in Settings > General is unchanged. The old persisted "monitoring suspended" preference has no control left in the macOS v2 interface, so on macOS a stored value must no longer keep automatic start off. The Linux build keeps its current behaviour.
 
 ## Acceptance criteria
 
