@@ -546,18 +546,37 @@ static BOOL path_is_within(NSString* path, NSString* folder) {
     return [path isEqual:folder] || [path hasPrefix:[folder stringByAppendingString:@"/"]];
 }
 
-static BOOL owns_folder(NSString* folder, NSString* configDirectory, NSString* archiveRoot,
-                        NSArray<NSString*>* otherPaths) {
+/* Positive evidence for moving a whole folder: this call registered its own
+ * transcript directly inside it, and nothing that belongs to nobody sits beside
+ * it. A shared archive root that merely happens to contain a Data/ or Audio/
+ * child is not a call folder, and its untouched files must survive a delete that
+ * names one call. */
+static BOOL owns_folder(NSString* folder, NSArray<NSString*>* own, NSString* configDirectory,
+                        NSString* archiveRoot, NSArray<NSString*>* otherPaths) {
     if (folder.pathComponents.count < 3 || [folder isEqual:NSHomeDirectory().stringByStandardizingPath]) return NO;
     if (path_is_within(configDirectory, folder)) return NO;
     if (archiveRoot.length && path_is_within(archiveRoot, folder)) return NO;
     for (NSString* other in otherPaths)
         if (path_is_within(other, folder)) return NO;
-    BOOL isDirectory = NO;
-    for (NSString* child in @[@"Data", @"Audio"])
-        if ([NSFileManager.defaultManager fileExistsAtPath:[folder stringByAppendingPathComponent:child]
-                                               isDirectory:&isDirectory] && isDirectory) return YES;
-    return NO;
+    BOOL owns_transcript = NO;
+    for (NSString* path in own)
+        if ([path.stringByDeletingLastPathComponent isEqual:folder] &&
+            [path.lastPathComponent isEqual:@"transcript.md"]) owns_transcript = YES;
+    if (!owns_transcript) return NO;
+    /* The per-call subfolders are the call's by layout; anything else in the
+       folder has to be one of this call's own registered files. */
+    NSDirectoryEnumerator* entries = [NSFileManager.defaultManager enumeratorAtPath:folder];
+    for (NSString* entry in entries) {
+        NSString* full = [folder stringByAppendingPathComponent:entry].stringByStandardizingPath;
+        BOOL isDirectory = NO;
+        if (![NSFileManager.defaultManager fileExistsAtPath:full isDirectory:&isDirectory]) continue;
+        if (isDirectory) continue;
+        if ([own containsObject:full]) continue;
+        NSString* top = entry.pathComponents.firstObject;
+        if ([top isEqual:@"Data"] || [top isEqual:@"Audio"] || [top isEqual:@"Recap-history"]) continue;
+        return NO;
+    }
+    return YES;
 }
 
 /* Targets for one call and its local retranscription versions: folders first,
@@ -588,7 +607,7 @@ static NSArray<NSString*>* call_trash_targets(sqlite3* db, int64_t sessionID,
     NSMutableArray<NSString*>* candidates = [NSMutableArray array];
     for (NSString* path in own) {
         NSString* folder = folder_for_artifact(path);
-        if (owns_folder(folder, configDirectory, archiveRoot, others)) [candidates addObject:folder];
+        if (owns_folder(folder, own, configDirectory, archiveRoot, others)) [candidates addObject:folder];
     }
     [candidates sortUsingComparator:^NSComparisonResult(NSString* left, NSString* right) {
         return left.length == right.length ? [left compare:right] : left.length < right.length ? NSOrderedAscending : NSOrderedDescending;
@@ -604,21 +623,41 @@ static NSArray<NSString*>* call_trash_targets(sqlite3* db, int64_t sessionID,
         if (![NSFileManager.defaultManager fileExistsAtPath:candidate isDirectory:&isDirectory]) continue;
         /* A directory is moved only when it passed the ownership test, and a
          * file another call also lists stays where it is. */
-        if (isDirectory && !owns_folder(candidate, configDirectory, archiveRoot, others)) continue;
+        if (isDirectory && !owns_folder(candidate, own, configDirectory, archiveRoot, others)) continue;
         if (!isDirectory && [others containsObject:candidate]) continue;
         [targets addObject:candidate];
     }
     return targets;
 }
 
-static BOOL trash_targets(NSArray<NSString*>* targets, NSMutableArray<NSString*>* trashed) {
+/* Moves the selected paths, remembering where each one landed so a later
+ * failure can put it back instead of leaving a visible call without its files. */
+static BOOL trash_targets(NSArray<NSString*>* targets, NSMutableArray<NSString*>* trashed,
+                          NSMutableArray<NSString*>* origins) {
     for (NSString* target in targets) {
         NSURL* result = nil;
         if (![NSFileManager.defaultManager trashItemAtURL:[NSURL fileURLWithPath:target]
                                         resultingItemURL:&result error:NULL]) return NO;
-        if (result.path.length) [trashed addObject:result.path];
+        if (result.path.length) {
+            [trashed addObject:result.path];
+            [origins addObject:target];
+        }
     }
     return YES;
+}
+
+/* Deleting a call is all or nothing: whatever already reached the Trash comes
+ * back, newest first, so the call stays complete and deletable again. */
+static void restore_trashed(NSArray<NSString*>* trashed, NSArray<NSString*>* origins) {
+    NSFileManager* files = NSFileManager.defaultManager;
+    for (NSInteger index = (NSInteger)trashed.count - 1; index >= 0; index--) {
+        NSString* from = trashed[(NSUInteger)index];
+        NSString* to = origins[(NSUInteger)index];
+        if (![files fileExistsAtPath:from] || [files fileExistsAtPath:to]) continue;
+        [files createDirectoryAtPath:to.stringByDeletingLastPathComponent
+         withIntermediateDirectories:YES attributes:nil error:NULL];
+        [files moveItemAtPath:from toPath:to error:NULL];
+    }
 }
 
 void AscoltoRenameCall(NSString* configPath, int64_t sessionID, NSString* title,
@@ -661,9 +700,15 @@ void AscoltoDeleteCall(NSString* configPath, int64_t sessionID,
             sqlite3_close(db);
         }
         /* The rows go last: a file that cannot reach the Trash leaves the call
-         * visible instead of hiding files that are still in the archive. */
-        BOOL deleted = targets && trash_targets(targets, trashed) &&
-                       ascolto_storage_session_delete(config.UTF8String, sessionID) == SQLITE_OK;
+         * visible instead of hiding files that are still in the archive. A
+         * failure on either side puts back whatever already moved. */
+        NSMutableArray<NSString*>* origins = [NSMutableArray array];
+        BOOL deleted = targets && trash_targets(targets, trashed, origins);
+        if (deleted) deleted = ascolto_storage_session_delete(config.UTF8String, sessionID) == SQLITE_OK;
+        if (!deleted) {
+            restore_trashed(trashed, origins);
+            [trashed removeAllObjects];
+        }
         NSArray<NSString*>* moved = trashed.copy;
         dispatch_async(dispatch_get_main_queue(), ^{ completion(deleted, moved); });
     });

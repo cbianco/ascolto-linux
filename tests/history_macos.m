@@ -1484,6 +1484,91 @@ static void verify_delete_flat_legacy(const char *directory) {
   puts("Delete in a shared legacy folder... PASS");
 }
 
+/* A former archive root can hold one call's transcript.md next to files no call
+ * owns. Ownership needs positive evidence: the call's own transcript inside, and
+ * nothing foreign beside it. */
+static void verify_delete_shared_root(const char *directory) {
+  NSFileManager *files = NSFileManager.defaultManager;
+  NSString *root = [@(directory) stringByAppendingPathComponent:@"former-root"];
+  NSString *data = [root stringByAppendingPathComponent:@"Data"];
+  assert([files createDirectoryAtPath:data withIntermediateDirectories:YES attributes:nil error:NULL]);
+  NSString *foreign = [data stringByAppendingPathComponent:@"someone-elses.json"];
+  NSString *notes = [root stringByAppendingPathComponent:@"notes.txt"];
+  NSString *transcript = [root stringByAppendingPathComponent:@"transcript.md"];
+  for (NSString *path in @[foreign, notes, transcript])
+    assert([@"# Fixture\n" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+  sqlite3 *db = open_database(directory);
+  int64_t session = insert_session(db, "Root condivisa", local_day_ms(-4, 9, 0),
+                                   local_day_ms(-4, 9, 5), "{}");
+  insert_artifact(db, session, "transcript_md", transcript.fileSystemRepresentation, "ready");
+  sqlite3_close(db);
+
+  __block BOOL done = NO, deleted = NO;
+  __block NSArray<NSString *> *moved = nil;
+  NSString *config = [@(directory) stringByAppendingPathComponent:@"config.json"];
+  AscoltoDeleteCall(config, session, ^(BOOL ok, NSArray<NSString *> *trashedPaths) {
+    deleted = ok;
+    moved = trashedPaths;
+    done = YES;
+  });
+  NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:10];
+  while (!done && limit.timeIntervalSinceNow > 0) pump_run_loop(0.05);
+  assert(done && deleted);
+  assert(![files fileExistsAtPath:transcript]);
+  assert([files fileExistsAtPath:notes]);
+  assert([files fileExistsAtPath:foreign]);
+  assert(moved.count == 1);
+  for (NSString *path in moved) assert([files removeItemAtPath:path error:NULL]);
+  puts("Delete in a shared root keeps unowned files... PASS");
+}
+
+/* A delete that cannot finish puts back what already reached the Trash, so the
+ * call stays complete and can be deleted again. */
+static void verify_delete_restores_on_failure(const char *directory) {
+  NSFileManager *files = NSFileManager.defaultManager;
+  NSString *folder = [@(directory) stringByAppendingPathComponent:@"restore-call"];
+  assert([files createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL]);
+  NSString *transcript = [folder stringByAppendingPathComponent:@"transcript.md"];
+  NSString *recap = [folder stringByAppendingPathComponent:@"recap.md"];
+  NSString *notes = [folder stringByAppendingPathComponent:@"notes.txt"];
+  for (NSString *path in @[transcript, recap, notes])
+    assert([@"# Fixture\n" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+  sqlite3 *db = open_database(directory);
+  int64_t session = insert_session(db, "Da ripristinare", local_day_ms(-5, 9, 0),
+                                   local_day_ms(-5, 9, 5), "{}");
+  insert_artifact(db, session, "transcript_md", transcript.fileSystemRepresentation, "ready");
+  insert_artifact(db, session, "recap_md", recap.fileSystemRepresentation, "ready");
+  sqlite3_close(db);
+
+  /* The row delete fails after the files already moved: a fixture trigger is the
+     deterministic stand-in for a busy or broken database. */
+  sqlite3 *blocked = open_database(directory);
+  assert(!sqlite3_exec(blocked,
+      "CREATE TRIGGER fixture_block_delete BEFORE DELETE ON sessions "
+      "BEGIN SELECT RAISE(ABORT,'fixture_block_delete'); END", NULL, NULL, NULL));
+  sqlite3_close(blocked);
+  __block BOOL done = NO, deleted = YES;
+  __block NSArray<NSString *> *moved = @[ @"stale" ];
+  NSString *config = [@(directory) stringByAppendingPathComponent:@"config.json"];
+  AscoltoDeleteCall(config, session, ^(BOOL ok, NSArray<NSString *> *trashedPaths) {
+    deleted = ok;
+    moved = trashedPaths;
+    done = YES;
+  });
+  NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:10];
+  while (!done && limit.timeIntervalSinceNow > 0) pump_run_loop(0.05);
+  sqlite3 *unblock = open_database(directory);
+  assert(!sqlite3_exec(unblock, "DROP TRIGGER fixture_block_delete", NULL, NULL, NULL));
+  sqlite3_close(unblock);
+  assert(done && !deleted);
+  assert(moved.count == 0);
+  assert([files fileExistsAtPath:transcript]);
+  assert([files fileExistsAtPath:recap]);
+  assert([files fileExistsAtPath:notes]);
+  assert(stored_title(directory, session) != nil);
+  puts("Failed delete restores the files it already moved... PASS");
+}
+
 static void verify_rename_and_delete(AscoltoSettingsWindow *mainWindow,
                                      AscoltoCallsViewController *calls, NSString *previews,
                                      ascolto_live_app_t *app, const char *directory,
@@ -4346,6 +4431,8 @@ int main(int argc, const char **argv) {
                                        detail_session, files_session, translation_session);
         }];
         verify_delete_flat_legacy(directory);
+        verify_delete_shared_root(directory);
+        verify_delete_restores_on_failure(directory);
         /* Ticket 06: each runtime records where it sat on the recording. */
         verify_live_translation_offset(&app, directory);
       }

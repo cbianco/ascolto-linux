@@ -619,21 +619,8 @@ int ascolto_storage_session_delete(const char *config, int64_t session) {
   if (rc)
     return rc;
   rc = ascolto_db_begin(db);
-  sqlite3_stmt *q = NULL;
   if (!rc)
-    rc = sqlite3_prepare_v2(
-        ascolto_db_sqlite(db),
-        "DELETE FROM sessions WHERE id=?1 OR (CASE WHEN json_valid(metadata_json)"
-        " THEN json_extract(metadata_json,'$.native_transcription_source_session')"
-        " END)=?1",
-        -1, &q, NULL);
-  if (!rc) {
-    sqlite3_bind_int64(q, 1, session);
-    int step = sqlite3_step(q);
-    if (step != SQLITE_DONE)
-      rc = sqlite3_errcode(ascolto_db_sqlite(db));
-  }
-  sqlite3_finalize(q);
+    rc = ascolto_db_session_delete(db, session);
   if (!rc)
     rc = ascolto_db_commit(db);
   else

@@ -1384,7 +1384,8 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
     __weak AscoltoSettingsWindow* weakSelf=self;
     _activity.openRetranscription = ^(int64_t sessionID, NSString* language, void (^completion)(BOOL, NSString*)) {
         AscoltoSettingsWindow* owner=weakSelf; if(!owner) return;
-        [[owner callsController] presentRetranscriptionForSession:sessionID language:language completion:completion];
+        [[owner callsController] presentRetranscriptionForSession:sessionID language:language
+                                                            window:owner.window completion:completion];
     };
 }
 - (NSInteger)attentionCount { return _activity.attentionCount; }

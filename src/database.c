@@ -118,11 +118,18 @@ int ascolto_db_session_create(ascolto_db_t *db,const ascolto_db_session_t *v,int
     if(!rc) { sqlite3_bind_int64(s,1,v->started_at_ms); text(s,2,v->capture_backend); text(s,3,v->call_title); text(s,4,v->meeting_title); text(s,5,v->source_app); text(s,6,v->vocabulary_snapshot_json?v->vocabulary_snapshot_json:"[]"); text(s,7,v->metadata_json?v->metadata_json:"{}"); rc=done(db,s); }
     int64_t row=sqlite3_last_insert_rowid(db->sql); if(!rc) rc=queue_export(db,row); rc=savepoint_end(db,rc); if(!rc&&id) *id=row; return rc;
 }
-int ascolto_db_session_state(ascolto_db_t *db,int64_t id,const char *state,int64_t ended,const char *metadata) {
-    if(!db || ended<0) return SQLITE_MISUSE; int rc=exec(db,"SAVEPOINT ascolto_write"); if(rc) return rc;
+int ascolto_db_session_state(ascolto_db_t *db,int64_t id,const char *state,int64_t ended,const char *metadata) {    if(!db || ended<0) return SQLITE_MISUSE; int rc=exec(db,"SAVEPOINT ascolto_write"); if(rc) return rc;
     sqlite3_stmt *s=NULL; rc=prepare(db,"UPDATE sessions SET state=?,ended_at_ms=?,metadata_json=coalesce(?,metadata_json) WHERE id=?",&s);
     if(!rc) { text(s,1,state); nullable_id(s,2,ended); text(s,3,metadata); sqlite3_bind_int64(s,4,id); rc=done(db,s); if(!rc && sqlite3_changes(db->sql)!=1) rc=SQLITE_NOTFOUND; }
     if(!rc) rc=queue_export(db,id); return savepoint_end(db,rc);
+}
+int ascolto_db_session_delete(ascolto_db_t *db,int64_t id) {
+    if(!db||id<=0) return SQLITE_MISUSE; sqlite3_stmt *s=NULL;
+    /* One statement covers the call and its local retranscription versions; the
+       jobs and segments reference the session, so they go with it. */
+    int rc=prepare(db,"DELETE FROM sessions WHERE id=?1 OR (CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json,'$.native_transcription_source_session') END)=?1",&s);
+    if(!rc) { sqlite3_bind_int64(s,1,id); rc=done(db,s); }
+    return rc;
 }
 int ascolto_db_utterance_append(ascolto_db_t *db,const ascolto_db_utterance_t *v) {
     if(!db||!v) return SQLITE_MISUSE; int rc=exec(db,"SAVEPOINT ascolto_write"); if(rc) return rc;

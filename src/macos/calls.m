@@ -3651,10 +3651,11 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 }
 
 - (void)presentRetranscriptionForSession:(int64_t)sessionID language:(NSString*)language
+                                    window:(NSWindow*)window
                               completion:(void (^)(BOOL queued, NSString* message))completion {
     /* Recovery can start on Advanced > Activity before the Call page was ever
-     * built; the sheet belongs to the shared window either way. */
-    NSWindow* window = self.view.window ?: NSApp.mainWindow ?: NSApp.keyWindow;
+     * built, so the caller names the window the sheet belongs to. */
+    if (!window) window = self.view.window ?: NSApp.mainWindow ?: NSApp.keyWindow;
     if (!window || self.retranscriptionSheet || sessionID <= 0 || self.transcriptionPreparation) return;
 
     ascolto_local_models_snapshot_t snapshot;
@@ -3962,7 +3963,8 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     if (!call || !self.detail.canRetranscribe) return;
     NSString* language = self.detail.localTranscriptionLanguage.length
         ? self.detail.localTranscriptionLanguage : self.detail.language;
-    [self presentRetranscriptionForSession:call.sessionID language:language completion:nil];
+    [self presentRetranscriptionForSession:call.sessionID language:language
+                                     window:self.view.window completion:nil];
 }
 
 - (void)openFolder:(id)sender {

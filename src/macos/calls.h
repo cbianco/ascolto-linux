@@ -27,5 +27,6 @@
 /* Presents the model, precision and language choice for one call. Recovery in
  * the Advanced activity list lands on this same sheet. */
 - (void)presentRetranscriptionForSession:(int64_t)sessionID language:(NSString*)language
+                                    window:(NSWindow*)window
                               completion:(void (^)(BOOL queued, NSString* message))completion;
 @end

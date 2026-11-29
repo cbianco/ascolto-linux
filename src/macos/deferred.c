@@ -254,26 +254,41 @@ static void release_model(ascolto_deferred_worker_t *worker) {
         ascolto_local_stt_end(worker->context->local_models, &worker->context->local_stt);
 }
 
+/* Connects the queue's view of a job with its durable row. A job whose row is
+ * gone (the call was deleted while the job was claimed) and one already settled
+ * elsewhere both finish here: retrying either would stall every later job. */
+static bool finish_once(ascolto_deferred_worker_t *worker, const ascolto_deferred_job_t *job,
+                        const char *state, const char *error) {
+    int rc = ascolto_deferred_finish(worker->store, job->id, state, error);
+    if (rc == SQLITE_NOTFOUND) {
+        pthread_mutex_lock(&worker->lock);
+        snprintf(worker->snapshot.error_code, sizeof(worker->snapshot.error_code), "queue_job_removed");
+        pthread_mutex_unlock(&worker->lock);
+        return true;
+    }
+    if (rc == SQLITE_OK) return true;
+    pthread_mutex_lock(&worker->lock);
+    snprintf(worker->snapshot.error_code, sizeof(worker->snapshot.error_code), "queue_commit_failed");
+    pthread_mutex_unlock(&worker->lock);
+    return false;
+}
+
 static void finish_job(ascolto_deferred_worker_t *worker, const ascolto_deferred_job_t *job, int result) {
     while (!stopping(worker)) {
         drain_commands(worker);
-        int rc = ascolto_deferred_finish(worker->store, job->id,
-            worker->cancel_active ? "cancelled" : result == 0 ? "completed" : "failed",
-            worker->cancel_active || result == 0 ? NULL : "transcription_failed");
-        if (rc == SQLITE_OK) {
-            /* A cancellation from another connection can win inside finish().
-             * Read the durable result before any source cleanup/finalization. */
-            ascolto_deferred_job_t saved = {0};
-            if (ascolto_deferred_get(worker->store, job->id, &saved) == SQLITE_OK &&
-                !strcmp(saved.state, "completed"))
-                ascolto_deferred_finalize_job(worker->context, &saved);
-            ascolto_deferred_job_clear(&saved);
-            return;
+        if (!finish_once(worker, job, worker->cancel_active ? "cancelled" : result == 0 ? "completed" : "failed",
+                         worker->cancel_active || result == 0 ? NULL : "transcription_failed")) {
+            wait_for_work(worker);
+            continue;
         }
-        pthread_mutex_lock(&worker->lock);
-        snprintf(worker->snapshot.error_code, sizeof(worker->snapshot.error_code), "queue_commit_failed");
-        pthread_mutex_unlock(&worker->lock);
-        wait_for_work(worker);
+        /* A cancellation from another connection can win inside finish().
+         * Read the durable result before any source cleanup/finalization. */
+        ascolto_deferred_job_t saved = {0};
+        if (ascolto_deferred_get(worker->store, job->id, &saved) == SQLITE_OK &&
+            !strcmp(saved.state, "completed"))
+            ascolto_deferred_finalize_job(worker->context, &saved);
+        ascolto_deferred_job_clear(&saved);
+        return;
     }
 }
 
@@ -327,7 +342,7 @@ static void *worker_main(void *context) {
         if (rc != 0) {
             release_model(worker);
             /* This failure is actionable; only checking is retried automatically. */
-            while (!stopping(worker) && ascolto_deferred_finish(worker->store, job.id, "failed", "model_unavailable") != SQLITE_OK)
+            while (!stopping(worker) && !finish_once(worker, &job, "failed", "model_unavailable"))
                 wait_for_work(worker);
         } else {
             rc = ascolto_deferred_process_job(worker->context, worker->store, &job, should_stop, worker);
