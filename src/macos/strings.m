@@ -247,6 +247,8 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"The full history lives in the Calls section.": @"Lo storico completo vive nella sezione Call.",
             @"Pause": @"Pausa",
             @"Stop": @"Termina",
+            @"Recording · %@": @"In registrazione · %@",
+            @"Current call": @"Call in corso",
             @"English → Italian · Apple Translation": @"Inglese → Italiano · Apple Translation",
             @"%d turns · %d sentences": @"%d turni · %d frasi",
             @"%d file": @"%d file",

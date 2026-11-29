@@ -197,6 +197,15 @@ static NSColor* tone(NSInteger light, NSInteger dark) {
     }
 }
 
++ (NSColor*)toneBorder:(AscoltoTone)toneKind {
+    switch (toneKind) {
+        case AscoltoToneSuccess: return tone(0xBFDCC8, 0x2F5F42);
+        case AscoltoToneRequired: return tone(0xEFC3BF, 0x6A3B36);
+        case AscoltoToneOptional: return tone(0xEBD6A8, 0x6A5528);
+        default: return tone(0xDDE4DC, 0x3B4C42);
+    }
+}
+
 + (NSColor*)speakerFill:(NSInteger)index {
     static const NSInteger light[] = {0xE7F3EA, 0xE8EAF6, 0xFFF1D6, 0xFBE4EF};
     static const NSInteger dark[] = {0x1B3327, 0x23253C, 0x3A2E14, 0x3A1F2A};

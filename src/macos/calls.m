@@ -258,6 +258,192 @@ static NSString* ascolto_initial(NSString* name) {
     return name.length ? [[name substringToIndex:1] uppercaseString] : @"?";
 }
 
+/* Round action inside the recording card. It draws its own fill and border so
+ * the white pause ring and the red stop stay the same on every appearance. */
+@interface AscoltoRecordingButton : NSButton
+@property (nonatomic, strong) NSColor* fillColor;
+@property (nonatomic, strong) NSColor* strokeColor;
+@property (nonatomic, assign) CGFloat strokeWidth;
+@property (nonatomic, assign) CGFloat cornerRadius;
+@end
+@implementation AscoltoRecordingButton
+- (void)drawRect:(NSRect)dirtyRect {
+    NSBezierPath* path = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5)
+                                                         xRadius:self.cornerRadius yRadius:self.cornerRadius];
+    if (self.fillColor) {
+        [self.fillColor setFill];
+        [path fill];
+    }
+    if (self.strokeColor && self.strokeWidth > 0) {
+        [self.strokeColor setStroke];
+        path.lineWidth = self.strokeWidth;
+        [path stroke];
+    }
+    [super drawRect:dirtyRect];
+}
+@end
+
+/* The call being recorded, first in the list: pink card, elapsed time in the
+ * status line, pause that acts at once and a stop that asks for a second click.
+ * It reads a copied snapshot only, so the list never touches the session. */
+@interface AscoltoRecordingCardView : AscoltoFillView
+@property (nonatomic, copy) void (^pausePressed)(void);
+@property (nonatomic, copy) void (^stopPressed)(void);
+- (instancetype)initWithValues:(NSDictionary*)values;
+- (void)updateWithValues:(NSDictionary*)values;
+- (void)setStopConfirming:(BOOL)confirming;
+@end
+@implementation AscoltoRecordingCardView {
+    NSTextField* _titleLabel;
+    NSTextField* _statusLabel;
+    AscoltoFillView* _dot;
+    AscoltoRecordingButton* _pauseButton;
+    AscoltoRecordingButton* _stopButton;
+    NSLayoutConstraint* _stopWidth;
+    BOOL _stopConfirming;
+}
+- (instancetype)initWithValues:(NSDictionary*)values {
+    self = [super initWithFrame:NSZeroRect];
+    if (!self) return nil;
+    self.identifier = @"recordingCard";
+    self.fillColor = [AscoltoTheme toneFill:AscoltoToneRequired];
+    self.borderColor = [AscoltoTheme toneBorder:AscoltoToneRequired];
+    self.borderWidth = 1;
+    self.cornerRadius = 16;
+    self.topLeftOrigin = YES;
+    self.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _titleLabel = [AscoltoTheme label:@"" font:[AscoltoTheme semiboldFontOfSize:16] color:AscoltoTheme.ink];
+    _titleLabel.identifier = @"recordingTitle";
+    _titleLabel.maximumNumberOfLines = 1;
+    _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    _titleLabel.cell.truncatesLastVisibleLine = YES;
+    _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [_titleLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                          forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    _dot = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
+    _dot.fillColor = [AscoltoTheme toneInk:AscoltoToneRequired];
+    _dot.cornerRadius = 3;
+    _dot.translatesAutoresizingMaskIntoConstraints = NO;
+    [_dot.widthAnchor constraintEqualToConstant:6].active = YES;
+    [_dot.heightAnchor constraintEqualToConstant:6].active = YES;
+
+    _statusLabel = [AscoltoTheme label:@"" font:[AscoltoTheme mediumFontOfSize:12]
+                                 color:[AscoltoTheme toneInk:AscoltoToneRequired]];
+    _statusLabel.identifier = @"recordingStatus";
+    _statusLabel.maximumNumberOfLines = 1;
+    _statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [_statusLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                          forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSStackView* statusRow = [NSStackView stackViewWithViews:@[_dot, _statusLabel]];
+    statusRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    statusRow.alignment = NSLayoutAttributeCenterY;
+    statusRow.spacing = 6;
+    statusRow.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _pauseButton = [[AscoltoRecordingButton alloc] initWithFrame:NSZeroRect];
+    _pauseButton.identifier = @"recordingPause";
+    _pauseButton.bordered = NO;
+    _pauseButton.focusRingType = NSFocusRingTypeNone;
+    _pauseButton.fillColor = AscoltoTheme.card;
+    _pauseButton.strokeColor = [AscoltoTheme toneBorder:AscoltoToneRequired];
+    _pauseButton.strokeWidth = 1.5;
+    _pauseButton.cornerRadius = 17;
+    _pauseButton.imageScaling = NSImageScaleProportionallyDown;
+    _pauseButton.target = self;
+    _pauseButton.action = @selector(pauseAction:);
+    _pauseButton.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _stopButton = [[AscoltoRecordingButton alloc] initWithFrame:NSZeroRect];
+    _stopButton.identifier = @"recordingStop";
+    _stopButton.bordered = NO;
+    _stopButton.focusRingType = NSFocusRingTypeNone;
+    _stopButton.fillColor = [AscoltoTheme toneInk:AscoltoToneRequired];
+    _stopButton.cornerRadius = 17;
+    _stopButton.contentTintColor = NSColor.whiteColor;
+    _stopButton.imageScaling = NSImageScaleProportionallyDown;
+    _stopButton.target = self;
+    _stopButton.action = @selector(stopAction:);
+    _stopButton.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [self addSubview:_titleLabel];
+    [self addSubview:statusRow];
+    [self addSubview:_pauseButton];
+    [self addSubview:_stopButton];
+    _stopWidth = [_stopButton.widthAnchor constraintEqualToConstant:34];
+    [NSLayoutConstraint activateConstraints:@[
+        [_pauseButton.widthAnchor constraintEqualToConstant:34],
+        [_pauseButton.heightAnchor constraintEqualToConstant:34],
+        [_stopButton.heightAnchor constraintEqualToConstant:34],
+        _stopWidth,
+        [_titleLabel.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:20],
+        [_titleLabel.topAnchor constraintEqualToAnchor:self.topAnchor constant:9],
+        [_titleLabel.trailingAnchor constraintEqualToAnchor:_pauseButton.leadingAnchor constant:-12],
+        [statusRow.leadingAnchor constraintEqualToAnchor:_titleLabel.leadingAnchor],
+        [statusRow.topAnchor constraintEqualToAnchor:_titleLabel.bottomAnchor constant:3],
+        [statusRow.trailingAnchor constraintLessThanOrEqualToAnchor:_pauseButton.leadingAnchor constant:-12],
+        [statusRow.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-10],
+        [_stopButton.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-20],
+        [_stopButton.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [_pauseButton.trailingAnchor constraintEqualToAnchor:_stopButton.leadingAnchor constant:-10],
+        [_pauseButton.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+    ]];
+    [self updateWithValues:values];
+    [self setStopConfirming:NO];
+    return self;
+}
+- (void)updateWithValues:(NSDictionary*)values {
+    NSString* title = [values[@"callTitle"] isKindOfClass:NSString.class] ? values[@"callTitle"] : @"";
+    _titleLabel.stringValue = title.length ? title : ASTR(@"Current call");
+    NSInteger state = [values[@"state"] integerValue];
+    NSString* time = ascolto_audio_time([values[@"elapsed"] doubleValue]);
+    _statusLabel.stringValue = state == ASCOLTO_STATE_STOPPING ? ASTR(@"Saving…")
+        : [values[@"paused"] boolValue]
+            ? [NSString stringWithFormat:@"%@ · %@", ASTR(@"Paused"), time]
+            : [NSString stringWithFormat:ASTR(@"Recording · %@"), time];
+    BOOL paused = [values[@"paused"] boolValue];
+    _pauseButton.image = [AscoltoTheme symbolNamed:(paused ? @"play.fill" : @"pause.fill")
+                                          pointSize:13 weight:NSFontWeightBold];
+    _pauseButton.contentTintColor = [AscoltoTheme toneInk:AscoltoToneRequired];
+    NSString* pauseLabel = paused ? ASTR(@"Continue") : ASTR(@"Pause");
+    _pauseButton.toolTip = pauseLabel;
+    _pauseButton.accessibilityLabel = pauseLabel;
+    BOOL saving = state == ASCOLTO_STATE_STOPPING;
+    _pauseButton.enabled = !saving;
+    _stopButton.enabled = !saving;
+    if (saving) [self setStopConfirming:NO];
+    self.accessibilityLabel = [NSString stringWithFormat:@"%@ · %@", _titleLabel.stringValue, _statusLabel.stringValue];
+}
+- (void)setStopConfirming:(BOOL)confirming {
+    if (_stopConfirming == confirming && _stopButton.toolTip.length) return;
+    _stopConfirming = confirming;
+    _stopWidth.constant = confirming ? 108 : 34;
+    _stopButton.cornerRadius = 17;
+    _stopButton.imagePosition = confirming ? NSImageLeft : NSImageOnly;
+    _stopButton.imageHugsTitle = confirming;
+    _stopButton.image = [AscoltoTheme symbolNamed:@"stop.fill" pointSize:(confirming ? 10 : 12)
+                                             weight:(confirming ? NSFontWeightSemibold : NSFontWeightBold)];
+    _stopButton.contentTintColor = NSColor.whiteColor;
+    NSString* title = confirming ? [@"\u2009" stringByAppendingString:ASTR(@"End?")] : @"";
+    _stopButton.attributedTitle = [[NSAttributedString alloc] initWithString:title attributes:@{
+        NSForegroundColorAttributeName: NSColor.whiteColor,
+        NSFontAttributeName: [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold],
+    }];
+    NSString* label = confirming ? ASTR(@"End?") : ASTR(@"Stop");
+    _stopButton.toolTip = label;
+    _stopButton.accessibilityLabel = label;
+}
+- (void)pauseAction:(id)sender {
+    (void)sender;
+    if (self.pausePressed) self.pausePressed();
+}
+- (void)stopAction:(id)sender {
+    (void)sender;
+    if (self.stopPressed) self.stopPressed();
+}
+@end
+
 /* Readings show the words; timing citations stay in the saved recap. */
 static NSString* ascolto_without_citations(NSString* text) {
     NSRegularExpression* expression = [NSRegularExpression regularExpressionWithPattern:@"\\[[0-9][^\\]]*\\]" options:0 error:NULL];
@@ -740,6 +926,10 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 @property (nonatomic, strong) AscoltoRetranscriptionPreparation* transcriptionPreparation;
 @property (nonatomic, copy) NSString* transcriptionFailure;
 @property (nonatomic, assign) int64_t transcriptionFailureSession;
+/* The recording card polls the copied snapshot; it never reads the session. */
+@property (nonatomic, strong) AscoltoRecordingCardView* recordingCard;
+@property (nonatomic, assign) BOOL recordingLive;
+@property (nonatomic, assign) BOOL stopConfirming;
 @end
 
 @implementation AscoltoCallsViewController
@@ -787,6 +977,9 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     self.setupTimer = nil;
     [self dismissDeleteConfirmation];
     [self dismissSpeakerEditor];
+    self.recordingCard = nil;
+    self.recordingLive = NO;
+    self.stopConfirming = NO;
     self.renaming = NO;
     self.titleField = nil;
     [self stopPlayer];
@@ -824,6 +1017,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 }
 
 - (void)refreshSetup {
+    [self refreshRecordingCard];
     [self applyCopy];
     NSInteger missing = [self missingRequiredPermissions];
     self.banner.hidden = missing == 0;
@@ -835,6 +1029,42 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         : microphone ? ASTR(@"Microphone is missing. Without it Ascolto cannot transcribe your voice.")
         : ASTR(@"System audio is missing. You can start with microphone only.");
     self.banner.accessibilityLabel = [NSString stringWithFormat:@"%@. %@", self.bannerTitle.stringValue, self.bannerBody.stringValue];
+}
+
+/* The card follows the session through the copied snapshot: it appears when a
+ * recording starts, and the finished call returns to the archive list. */
+- (void)refreshRecordingCard {
+    NSDictionary* values = self.snapshot ? self.snapshot() : @{};
+    NSInteger state = [values[@"state"] integerValue];
+    BOOL live = state == ASCOLTO_STATE_RECORDING || state == ASCOLTO_STATE_STOPPING;
+    if (live != self.recordingLive) {
+        self.recordingLive = live;
+        if (!live) self.stopConfirming = NO;
+        [self renderList];
+        /* The call that just ended becomes a normal archive row. */
+        if (!live) [self reload];
+        return;
+    }
+    if (state == ASCOLTO_STATE_STOPPING && self.stopConfirming) {
+        self.stopConfirming = NO;
+        [self.recordingCard setStopConfirming:NO];
+    }
+    [self.recordingCard updateWithValues:values];
+}
+
+- (void)recordingPausePressed {
+    if (self.togglePause) self.togglePause();
+}
+
+- (void)recordingStopPressed {
+    if (!self.stopConfirming) {
+        self.stopConfirming = YES;
+        [self.recordingCard setStopConfirming:YES];
+        return;
+    }
+    self.stopConfirming = NO;
+    [self.recordingCard setStopConfirming:NO];
+    if (self.stopRecording) self.stopRecording();
 }
 
 - (void)buildInterface {
@@ -997,7 +1227,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 - (void)startSetupTimer {
     if (self.setupTimer) return;
     __weak AscoltoCallsViewController* weakSelf = self;
-    self.setupTimer = [NSTimer timerWithTimeInterval:1.5 repeats:YES block:^(NSTimer* timer) {
+    self.setupTimer = [NSTimer timerWithTimeInterval:1.0 repeats:YES block:^(NSTimer* timer) {
         (void)timer;
         [weakSelf refreshSetup];
     }];
@@ -1101,14 +1331,25 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         [self.listStack removeArrangedSubview:view];
         [view removeFromSuperview];
     }
+    self.recordingCard = nil;
     self.listPage.hidden = self.selected != nil;
     self.detailContainer.hidden = self.selected == nil;
     if (self.selected) return;
 
-    NSArray<AscoltoCallRecord*>* visible = [self filtered];
-    if (!visible.count) {
-        NSString* text = (self.calls.count || self.search.stringValue.length) ? ASTR(@"No call matches this search.")
-                                                                           : ASTR(@"No calls yet");
+    NSDictionary* values = self.snapshot ? self.snapshot() : @{};
+    NSInteger state = [values[@"state"] integerValue];
+    BOOL live = state == ASCOLTO_STATE_RECORDING || state == ASCOLTO_STATE_STOPPING;
+    int64_t liveSession = [values[@"recordingSessionID"] longLongValue];
+    BOOL searching = self.search.stringValue.length > 0;
+    NSMutableArray<AscoltoCallRecord*>* visible = [NSMutableArray array];
+    for (AscoltoCallRecord* call in [self filtered]) {
+        /* The recording card is this call while it runs, never a second row. */
+        if (live && liveSession > 0 && call.sessionID == liveSession) continue;
+        [visible addObject:call];
+    }
+    if (!visible.count && !live) {
+        NSString* text = (self.calls.count || searching) ? ASTR(@"No call matches this search.")
+                                                        : ASTR(@"No calls yet");
         NSTextField* empty = [AscoltoTheme label:text font:[AscoltoTheme mediumFontOfSize:15] color:AscoltoTheme.muted];
         empty.identifier = @"callListEmpty";
         [self.listStack addArrangedSubview:empty];
@@ -1117,6 +1358,25 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     }
     NSString* previousGroup = nil;
     NSView* previousCard = nil;
+    __weak AscoltoCallsViewController* weakSelf = self;
+    /* The recording stays the first card, inside today's group, and it is not
+     * filtered by the search. */
+    if (live) {
+        NSView* header = [self groupHeader:@"today" title:ASTR(@"Today")];
+        [self.listStack addArrangedSubview:header];
+        [header.widthAnchor constraintEqualToAnchor:self.listStack.widthAnchor].active = YES;
+        [self.listStack setCustomSpacing:5 afterView:header];
+        AscoltoRecordingCardView* card = [[AscoltoRecordingCardView alloc] initWithValues:values];
+        card.pausePressed = ^{ [weakSelf recordingPausePressed]; };
+        card.stopPressed = ^{ [weakSelf recordingStopPressed]; };
+        [card setStopConfirming:self.stopConfirming];
+        [self.listStack addArrangedSubview:card];
+        [card.widthAnchor constraintEqualToAnchor:self.listStack.widthAnchor].active = YES;
+        [self.listStack setCustomSpacing:9 afterView:card];
+        self.recordingCard = card;
+        previousGroup = @"today";
+        previousCard = card;
+    }
     for (AscoltoCallRecord* call in visible) {
         NSString* group = [self groupIdentifierForDate:call.started];
         if (!previousGroup || ![group isEqual:previousGroup]) {
@@ -1128,7 +1388,6 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
             previousGroup = group;
         }
         AscoltoCallCardView* card = [[AscoltoCallCardView alloc] initWithRecord:call time:[self timeTextForDate:call.started group:group]];
-        __weak AscoltoCallsViewController* weakSelf = self;
         card.selection = ^(AscoltoCallRecord* record) {
             AscoltoCallsViewController* strongSelf = weakSelf;
             if (!strongSelf) return;
@@ -1137,6 +1396,14 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         [self.listStack addArrangedSubview:card];
         [card.widthAnchor constraintEqualToAnchor:self.listStack.widthAnchor].active = YES;
         previousCard = card;
+    }
+    if (!visible.count && live && searching) {
+        NSTextField* empty = [AscoltoTheme label:ASTR(@"No call matches this search.")
+                                            font:[AscoltoTheme mediumFontOfSize:15] color:AscoltoTheme.muted];
+        empty.identifier = @"callListEmpty";
+        if (previousCard) [self.listStack setCustomSpacing:13 afterView:previousCard];
+        [self.listStack addArrangedSubview:empty];
+        [empty.widthAnchor constraintEqualToAnchor:self.listStack.widthAnchor].active = YES;
     }
 }
 

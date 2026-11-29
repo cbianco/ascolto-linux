@@ -1,6 +1,6 @@
 # 03: Recording card with confirmed stop
 
-Status: ready-for-agent
+Status: done
 Blocked by: 02
 Spec: ../spec.md
 

@@ -16,9 +16,13 @@
 @property (nonatomic, strong) NSData* localModelsFixture;
 @property (nonatomic, copy) NSMenu* (^localLanguageMenu)(void);
 @property (nonatomic, copy) void (^manageTranscriptionModels)(void);
+/* Session actions of the recording card; the menu controller owns the queue. */
+@property (nonatomic, copy) void (^togglePause)(void);
+@property (nonatomic, copy) void (^stopRecording)(void);
 - (void)reload;
 - (void)stopLoading;
-/* Re-reads copied permission state so the setup banner follows Settings. */
+/* Re-reads copied permission and session state so the setup banner and the
+ * recording card follow Settings. */
 - (void)refreshSetup;
 /* Presents the model, precision and language choice for one call. Recovery in
  * the Advanced activity list lands on this same sheet. */

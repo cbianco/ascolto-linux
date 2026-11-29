@@ -51,6 +51,7 @@
 - (void)controlTextDidChange:(NSNotification*)notification;
 - (void)loadDetailFor:(AscoltoCallRecord*)call;
 - (void)selectCall:(AscoltoCallRecord*)record;
+- (void)refreshRecordingCard;
 @end
 
 @interface AscoltoActivityViewController (HistoryTesting)
@@ -598,6 +599,116 @@ static void write_detail_preview(AscoltoSettingsWindow *mainWindow, NSWindow *wi
   assert(background.redComponent > 0.9 && background.greenComponent > 0.9 &&
          background.blueComponent > 0.85);
   assert([png writeToFile:[previews stringByAppendingPathComponent:name] atomically:YES]);
+}
+
+/* Ticket 03: while a call runs, the card is the first of the list, keeps the
+ * elapsed time, pauses at once, confirms the stop and survives a search. When
+ * the session ends, the call returns to the archive list as a normal row. */
+static void verify_recording_card(AscoltoSettingsWindow *mainWindow,
+                                  AscoltoCallsViewController *calls,
+                                  NSString *previews, ascolto_live_app_t *app,
+                                  int64_t session) {
+  NSWindow *window = mainWindow.window;
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  /* Permission substitute for the reference screen: nothing is missing, so
+   * the setup banner leaves the card on the design's list. */
+  app->microphone_permission = ASCOLTO_PERMISSION_GRANTED;
+  app->audio_capture_permission = ASCOLTO_PERMISSION_GRANTED;
+  app->state = ASCOLTO_STATE_RECORDING;
+  app->files.database_session = session;
+  snprintf(app->call_meta.calendar_title, sizeof(app->call_meta.calendar_title), "Design review");
+  app->session_start_epoch_s = (double)now.tv_sec + (double)now.tv_nsec / 1e9 - 754.0;
+  ascolto_live_app_publish_snapshot(app);
+  [mainWindow refreshNativeValues];
+
+  /* The list follows the copied snapshot on its own timer, without a reload. */
+  pump_run_loop(1.6);
+  NSView *card = [calls valueForKey:@"recordingCard"];
+  assert(card && [card.identifier isEqual:@"recordingCard"]);
+  NSArray<NSView*> *entries = list_entries(calls);
+  NSUInteger today = [entries indexOfObjectPassingTest:^BOOL(NSView *view, NSUInteger index, BOOL *stop) {
+    (void)index; (void)stop;
+    return [view.identifier isEqual:@"group:today"];
+  }];
+  assert(today != NSNotFound && [entries indexOfObject:card] == today + 1);
+  assert(view_contains_text(card, @"Design review"));
+  assert(view_contains_text(card, @"In registrazione · 12:"));
+  /* One call, one card: the archive row waits until the session ends. */
+  assert(!detail_card_for(calls, session));
+  NSButton *pause = (NSButton *)view_with_identifier(card, @"recordingPause");
+  NSButton *stop = (NSButton *)view_with_identifier(card, @"recordingStop");
+  assert(pause && pause.toolTip.length && pause.accessibilityLabel.length);
+  assert(stop && stop.toolTip.length && stop.accessibilityLabel.length);
+
+  /* Pin the design's minute, then draw the real screen for the comparison. */
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  app->session_start_epoch_s = (double)now.tv_sec + (double)now.tv_nsec / 1e9 - 754.0;
+  ascolto_live_app_publish_snapshot(app);
+  [calls refreshRecordingCard];
+  NSTextField *status = (NSTextField *)view_with_identifier(card, @"recordingStatus");
+  assert(status && [status.stringValue isEqual:@"In registrazione · 12:34"]);
+  write_detail_preview(mainWindow, window, @"recording-card.png", previews);
+
+  /* Search never hides the running call. */
+  search_calls(calls, @"Standup");
+  card = [calls valueForKey:@"recordingCard"];
+  assert(card && view_contains_text(card, @"In registrazione ·"));
+  search_calls(calls, @"nessuna call con questo testo");
+  card = [calls valueForKey:@"recordingCard"];
+  assert(card && view_contains_text(card, @"Design review"));
+  search_calls(calls, @"");
+
+  /* Pause acts on the first click and turns into resume. */
+  __block NSInteger pauses = 0;
+  void (^savedPause)(void) = calls.togglePause;
+  calls.togglePause = ^{ pauses++; };
+  pause = (NSButton *)view_with_identifier(card, @"recordingPause");
+  [pause performClick:nil];
+  assert(pauses == 1);
+  app->config.paused = true;
+  ascolto_live_app_publish_snapshot(app);
+  pump_run_loop(1.2);
+  card = [calls valueForKey:@"recordingCard"];
+  assert(card);
+  pause = (NSButton *)view_with_identifier(card, @"recordingPause");
+  assert([pause.accessibilityLabel isEqual:@"Continua"] && [pause.toolTip isEqual:@"Continua"]);
+  assert(view_contains_text(card, @"In pausa ·"));
+  [pause performClick:nil];
+  assert(pauses == 2);
+  app->config.paused = false;
+  ascolto_live_app_publish_snapshot(app);
+  pump_run_loop(1.2);
+  card = [calls valueForKey:@"recordingCard"];
+  assert(card && view_contains_text(card, @"In registrazione ·"));
+
+  /* Stop asks first and only the second click ends the call. */
+  __block NSInteger stops = 0;
+  void (^savedStop)(void) = calls.stopRecording;
+  calls.stopRecording = ^{ stops++; };
+  stop = (NSButton *)view_with_identifier(card, @"recordingStop");
+  [stop performClick:nil];
+  assert(stops == 0);
+  assert([[stop attributedTitle].string containsString:@"Termina?"]);
+  assert([stop.accessibilityLabel containsString:@"Termina?"]);
+  [calls.view layoutSubtreeIfNeeded];
+  write_detail_preview(mainWindow, window, @"recording-card-stop.png", previews);
+  [stop performClick:nil];
+  assert(stops == 1);
+  assert([[stop attributedTitle].string length] == 0);
+  calls.togglePause = savedPause;
+  calls.stopRecording = savedStop;
+
+  /* Ending the session replaces the card with the call's archive row. */
+  app->state = ASCOLTO_STATE_IDLE;
+  app->files.database_session = 0;
+  app->session_start_epoch_s = 0;
+  app->call_meta.calendar_title[0] = '\0';
+  ascolto_live_app_publish_snapshot(app);
+  pump_run_loop(2.5);
+  assert(![calls valueForKey:@"recordingCard"]);
+  NSView *row = detail_card_for(calls, session);
+  assert(row && [row.accessibilityLabel isEqual:@"Design review"]);
 }
 
 /* Ticket 05: the Transcript tab renders the canonical turns, one colour per
@@ -1480,14 +1591,15 @@ static void verify_rename_and_delete(AscoltoSettingsWindow *mainWindow,
   pump_run_loop(0.2);
 
   /* The call being recorded has no delete action at all, and the confirmation
-   * itself refuses to open for it. */
+   * itself refuses to open for it. Its list row becomes the recording card, so
+   * open the detail first and let the reload refresh it in the live state. */
+  open_detail_card(calls, deleteSession);
+  pump_run_loop(0.6);
   app->files.database_session = deleteSession;
   app->state = ASCOLTO_STATE_RECORDING;
   ascolto_live_app_publish_snapshot(app);
   [mainWindow refreshNativeValues];
   [calls reload];
-  pump_run_loop(0.4);
-  open_detail_card(calls, deleteSession);
   pump_run_loop(0.6);
   assert(view_with_identifier(detail, @"detailRename"));
   assert(!view_with_identifier(detail, @"detailDelete"));
@@ -2111,6 +2223,8 @@ static void verify_retranscription_and_menu(AscoltoSettingsWindow *mainWindow,
     /* Recovery from Advanced > Activity lands on the same sheet even when the
      * Call page is not in the window, and never resends the recap request. */
     [mainWindow showActivity];
+    /* The Activity page owns the window; keep it key, as a real click would. */
+    [window makeKeyAndOrderFront:nil];
     pump_run_loop(0.6);
     [mainWindow stopActivityRefresh];
     AscoltoActivityViewController *activity = [mainWindow valueForKey:@"activity"];
@@ -3605,6 +3719,8 @@ int main(int argc, const char **argv) {
         ascolto_live_app_t *liveApp = &app;
         const char *archiveDirectory = directory;
         [original.appearance performAsCurrentDrawingAppearance:^{
+          /* Ticket 03: the call being recorded, first in the list. */
+          verify_recording_card(mainWindow, calls, previewDirectory, liveApp, detail_session);
           verify_call_detail(mainWindow, calls, previewDirectory, detail_session, files_session);
           /* Ticket 13: audio player, highlight follow and the way back. */
           verify_audio_player(mainWindow, calls, previewDirectory, detail_session, player_session);
@@ -3652,6 +3768,11 @@ int main(int argc, const char **argv) {
          "Call list groups one card per call, search covers title/date/transcript "
          "and Italian copy says riassunto; "
          "build/history-previews/call-list.png written in light Italian appearance");
+    puts("Recording card: the running call is the first card under Oggi with "
+         "In registrazione and the elapsed time, search keeps it visible, pause "
+         "acts at once and stop reads Termina? until the second click, then the "
+         "call returns as a normal archive row PASS; "
+         "build/history-previews/recording-card{-stop}.png written");
     puts("Call detail: header date/time/duration/participants/language, "
          "Riassunto, Attività row states, only saved files listed and guarded "
          "summary regeneration PASS");

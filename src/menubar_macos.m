@@ -567,6 +567,15 @@ static NSString* menu_text(const char* text) {
             /* The call list protects the call being recorded from deletion. */
             values[@"sessionID"] = @(snapshot.database_session);
             values[@"paused"] = @(snapshot.config.paused);
+            /* The Call list's recording card drives the same session actions. */
+            values[@"togglePause"] = ^{
+                AscoltoMenuController* current = weakSelf;
+                if (current) [current onTogglePause:nil];
+            };
+            values[@"stopRecording"] = ^{
+                AscoltoMenuController* current = weakSelf;
+                if (current) [current onStopRecording:nil];
+            };
             struct timespec now;
             clock_gettime(CLOCK_MONOTONIC, &now);
             double elapsed = snapshot.session_start_s > 0 && snapshot.state != ASCOLTO_STATE_IDLE

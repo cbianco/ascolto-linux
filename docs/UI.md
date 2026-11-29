@@ -223,6 +223,18 @@ AppKit `make test-history` and GTK `make test-tray` regressions verify actual me
 actions after restart. GTK preview tests assert the official ChatGPT SVG exists
 and decodes successfully, and select built-in Adwaita light/dark variants.
 
+## Call list (macOS v2)
+
+While a call is being recorded it is the first card of the list, under today's
+heading: the title, a red dot with **In registrazione** and the elapsed time, a
+pause button that acts on the first click (and becomes **Continua** while
+paused), and a stop button that reads **Termina?** until a second click. The
+card ignores the search filter, and the same session's archive row stays hidden
+while it runs. The card reads the copied live snapshot and its actions go to the
+same session queue as the menu; when the session ends the card disappears and
+the call returns as a normal archive row. **Salvataggio…** replaces the time
+while the session is stopping.
+
 ## Call detail (macOS v2)
 
 Opening a call replaces the list with its header, the **Riassunto**,

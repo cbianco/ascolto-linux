@@ -618,6 +618,9 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
     _calls.openPath = ^(NSString* path) { [weakSelf openArchivedPath:path]; };
     _calls.openActivity = ^{ [weakSelf showActivity]; };
     _calls.openSettings = ^{ [weakSelf selectCategoryIdentifier:@"General"]; };
+    /* The recording card's session actions stay on the menu controller's queue. */
+    _calls.togglePause = ^{ void (^action)(void) = weakSelf.options()[@"togglePause"]; if (action) action(); };
+    _calls.stopRecording = ^{ void (^action)(void) = weakSelf.options()[@"stopRecording"]; if (action) action(); };
     return _calls;
 }
 
