@@ -151,12 +151,14 @@ static int transcribe_cb(void *context, const float *pcm, int count,
     ascolto_live_runtime_t *runtime = context;
     if (!runtime || !runtime->app->whistle || !runtime->app->whistle->loaded) return -1;
     ascolto_transcript_result_t result = {0};
-    pthread_mutex_lock(&runtime->app->asr_lock);
+    pthread_mutex_t *engine = runtime->app->asr_mutex ? runtime->app->asr_mutex
+                                                     : &runtime->app->asr_lock;
+    pthread_mutex_lock(engine);
     int rc = ascolto_whistle_transcribe(runtime->app->whistle, pcm, count,
                                         runtime->language,
                                         runtime->keywords[0] ? runtime->keywords : NULL,
                                         true, &result);
-    pthread_mutex_unlock(&runtime->app->asr_lock);
+    pthread_mutex_unlock(engine);
     if (rc < 0) return -1;
     snprintf(text, text_cap, "%s", result.text);
     snprintf(language, language_cap, "%s", result.language);

@@ -308,6 +308,11 @@ typedef struct ascolto_live_app_s {
     pthread_cond_t session_cond;
     pthread_mutex_t snapshot_lock;
     pthread_mutex_t asr_lock;
+    /* The recognition engine is a single shared resource. A copied controller
+       (the post-call replay context) points at the owner's lock instead of
+       serializing against itself, so a replay and a live call never enter the
+       engine together. */
+    pthread_mutex_t *asr_mutex;
     pthread_mutex_t live_lock;
     ascolto_live_snapshot_t snapshot;
     struct ascolto_live_runtime *live_runtime;

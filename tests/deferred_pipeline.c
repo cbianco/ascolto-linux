@@ -181,16 +181,28 @@ static int64_t bytes(const char *path) { struct stat info;CHECK(!stat(path,&info
 static char *read_text(const char *path) { FILE *f=fopen(path,"rb");CHECK(f);CHECK(!fseek(f,0,SEEK_END));long size=ftell(f);CHECK(size>=0);rewind(f);char *text=calloc((size_t)size+1,1);CHECK(text);CHECK(fread(text,1,(size_t)size,f)==(size_t)size);fclose(f);return text; }
 static bool pcm_zero(const float *pcm,int from,int to) { for(int i=from;i<to;i++)if(pcm[i]!=0)return false;return true; }
 static bool pcm_signal(const float *pcm,int from,int to) { for(int i=from;i<to;i++)if(fabsf(pcm[i])>.1f)return true;return false; }
+/* One engine, one lock: while the capture side holds it a replay cannot enter
+ * the model, because both use the owner's mutex and not a private copy. */
+static ascolto_live_app_t *blocked_app; static ascolto_deferred_store_t *blocked_store;
+static ascolto_deferred_job_t *blocked_job;
+static void *run_blocked_replay(void *unused) {
+    (void)unused;
+    ascolto_deferred_process_job(blocked_app,blocked_store,blocked_job,stop_replay,NULL);
+    return NULL;
+}
+
 static void *run_pipeline(void *context) {
     (void)context;
     char directory[]="/tmp/ascolto-deferred-pipeline-XXXXXX";CHECK(mkdtemp(directory));
     ascolto_live_app_t *capture=calloc(1,sizeof(*capture)),*replay=calloc(1,sizeof(*replay));CHECK(capture&&replay);
-    pthread_mutex_init(&capture->lock,NULL);pthread_cond_init(&capture->session_cond,NULL);pthread_mutex_init(&capture->snapshot_lock,NULL);
+    pthread_mutex_init(&capture->lock,NULL);pthread_cond_init(&capture->session_cond,NULL);pthread_mutex_init(&capture->snapshot_lock,NULL);pthread_mutex_init(&capture->asr_lock,NULL);capture->asr_mutex=&capture->asr_lock;
     ascolto_config_init_defaults(&capture->config);capture->config.auto_trigger_mic=false;capture->config.save_audio=false;
     snprintf(capture->config.config_path,sizeof(capture->config.config_path),"%s/config.json",directory);snprintf(capture->config.output_dir,sizeof(capture->config.output_dir),"%s/calls",directory);
     capture->deferred_worker=(void*)1;capture->local_models=(void*)1;capture->state=ASCOLTO_STATE_IDLE;
     CHECK(!ascolto_audio_chunker_init(&capture->mic_chunks,ASCOLTO_CHANNEL_MIC));CHECK(!ascolto_audio_chunker_init(&capture->sys_chunks,ASCOLTO_CHANNEL_SYS));
     ascolto_whistle_t whistle={.loaded=true};replay->whistle=&whistle;replay->config=capture->config;replay->local_models=(void*)1;reset_engine(replay);
+    /* ascolto_deferred_start gives the replay context the owner's engine lock. */
+    replay->asr_mutex=&capture->asr_lock;
     ascolto_deferred_store_t *store=NULL;CHECK(!ascolto_deferred_store_open(capture->config.config_path,&store));CHECK(!ascolto_deferred_worker_start(store));
     capture_fixture(capture);ascolto_deferred_job_t job={0};claim(store,&job);
     CHECK(job.sample_count==170*ASCOLTO_FRAME_SAMPLES);CHECK(!strcmp(job.model_id,"fixture-model"));CHECK(scalar(store,"SELECT count(*) FROM utterances")==0);
@@ -321,6 +333,15 @@ static void *run_pipeline(void *context) {
     CHECK(scalar_id(store,"SELECT count(*) FROM native_transcription_segments WHERE job_id=?1",job.id)==2);
     CHECK(!ascolto_deferred_finish(store,job.id,"completed",NULL));
     ascolto_deferred_job_clear(&job);pause_fixture=false;
+    asr_calls=0;fixture_samples=170*ASCOLTO_FRAME_SAMPLES;capture_fixture(capture);claim(store,&job);
+    blocked_app=replay;blocked_store=store;blocked_job=&job;pthread_mutex_lock(&capture->asr_lock);
+    pthread_t blocked_replay;CHECK(!pthread_create(&blocked_replay,NULL,run_blocked_replay,NULL));
+    usleep(200000);
+    CHECK(asr_calls==0);   /* The held engine lock keeps the replay out. */
+    pthread_mutex_unlock(&capture->asr_lock);
+    pthread_join(blocked_replay,NULL);CHECK(asr_calls>=1);
+    printf("Shared engine lock: %d checks passed so far\n",checks);
+    ascolto_deferred_job_clear(&job);
     ascolto_deferred_store_close(store);ascolto_audio_chunker_free(&capture->mic_chunks);ascolto_audio_chunker_free(&capture->sys_chunks);ascolto_audio_chunker_free(&replay->mic_chunks);ascolto_audio_chunker_free(&replay->sys_chunks);pthread_mutex_destroy(&capture->snapshot_lock);pthread_cond_destroy(&capture->session_cond);pthread_mutex_destroy(&capture->lock);free(capture);free(replay);
     printf("Deferred pipeline: %d checks passed\n",checks);return NULL;
 }

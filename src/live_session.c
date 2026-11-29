@@ -109,6 +109,11 @@ struct ascolto_deferred_replay_state {
     int mic_source;
 };
 
+/* One engine, one lock: a context that shares the engine shares its lock. */
+static pthread_mutex_t *engine_lock(ascolto_live_app_t *app) {
+    return app->asr_mutex ? app->asr_mutex : &app->asr_lock;
+}
+
 static int deferred_cached(ascolto_live_app_t *app, ascolto_channel_t channel,
                            const float *pcm, int count, double start, double end,
                            deferred_checkpoint_t *checkpoint) {
@@ -210,7 +215,7 @@ static void on_audio_chunk(ascolto_channel_t channel, const float *pcm,
     ascolto_transcript_result_t *tr = &checkpoint.transcript;
     if (!cached) {
         int tok;
-        pthread_mutex_lock(&app->asr_lock);
+        pthread_mutex_lock(engine_lock(app));
         if (app->local_stt.context) {
             ascolto_stt_text_t result = {0};
             tok = ascolto_local_stt_transcribe(app->local_models, &app->local_stt, pcm, num_samples,
@@ -223,7 +228,7 @@ static void on_audio_chunk(ascolto_channel_t channel, const float *pcm,
             tok = ascolto_whistle_transcribe(app->whistle, pcm, num_samples, app->config.language,
                 keywords && keywords[0] ? keywords : NULL, true, tr);
         }
-        pthread_mutex_unlock(&app->asr_lock);
+        pthread_mutex_unlock(engine_lock(app));
         if (tok < 0 || (app->local_stt.context && tok != 0)) { app->transcription_error = true; return; }
     }
     if (!tr->text[0]) {
@@ -233,9 +238,9 @@ static void on_audio_chunk(ascolto_channel_t channel, const float *pcm,
     if (!checkpoint.voiceprint_ready) {
         float *emb = NULL;
         int n_frames = 0;
-        pthread_mutex_lock(&app->asr_lock);
+        pthread_mutex_lock(engine_lock(app));
         ascolto_whistle_embed_frames(app->whistle, pcm, num_samples, &emb, &n_frames);
-        pthread_mutex_unlock(&app->asr_lock);
+        pthread_mutex_unlock(engine_lock(app));
         ascolto_extract_voiceprint(pcm, num_samples, emb, n_frames, &checkpoint.voiceprint);
         free(emb);
         checkpoint.voiceprint_ready = true;
@@ -257,6 +262,7 @@ int ascolto_live_app_init(ascolto_live_app_t* app, ascolto_whistle_t* whistle, c
     pthread_cond_init(&app->session_cond, NULL);
     pthread_mutex_init(&app->snapshot_lock, NULL);
     pthread_mutex_init(&app->asr_lock, NULL);
+    app->asr_mutex = &app->asr_lock;
     pthread_mutex_init(&app->live_lock, NULL);
 
     ascolto_config_init_defaults(&app->config);
@@ -538,6 +544,7 @@ void ascolto_live_app_set_diarizer_threshold(ascolto_live_app_t* app, float thre
 
 void ascolto_live_app_set_live_translation(ascolto_live_app_t* app, bool enabled) {
     if (!app) return;
+    ascolto_live_runtime_t* stopped = NULL;
     pthread_mutex_lock(&app->lock);
     ascolto_config_t previous = app->config;
     app->config.live_translation = enabled;
@@ -548,10 +555,14 @@ void ascolto_live_app_set_live_translation(ascolto_live_app_t* app, bool enabled
     if (enabled && app->state == ASCOLTO_STATE_RECORDING && !app->live_runtime) {
         app->live_runtime = ascolto_live_runtime_start(app);
     } else if (!enabled && app->live_runtime) {
-        ascolto_live_runtime_stop(app->live_runtime);
+        /* Detach under the lock, join after releasing it: the capture consumer
+           needs the same lock to drain, and a helper stuck in an inference must
+           not turn recorded audio into overflow silence. */
+        stopped = app->live_runtime;
         app->live_runtime = NULL;
     }
     pthread_mutex_unlock(&app->lock);
+    if (stopped) ascolto_live_runtime_stop(stopped);
 }
 
 void ascolto_live_app_copy_live_state(ascolto_live_app_t* app, char* text, size_t text_cap,

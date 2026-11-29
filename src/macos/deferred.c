@@ -370,6 +370,9 @@ ascolto_deferred_worker_t *ascolto_deferred_start(ascolto_live_app_t *app) {
     worker->context->config = app->config;
     worker->context->local_models = app->local_models;
     worker->context->whistle = app->whistle;
+    /* The replay runs on its own thread with the same engine, so it takes the
+       owner's lock rather than an uninitialized copy of its own. */
+    worker->context->asr_mutex = app->asr_mutex ? app->asr_mutex : &app->asr_lock;
     pthread_mutex_init(&worker->lock, NULL);
     pthread_cond_init(&worker->condition, NULL);
     pthread_mutex_init(&worker->context->lock, NULL);
