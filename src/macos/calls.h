@@ -24,6 +24,9 @@
 /* Re-reads copied permission and session state so the setup banner and the
  * recording card follow Settings. */
 - (void)refreshSetup;
+/* The payload the cloud confirmation will send, including the selection it
+   displayed. Exposed so tests can inspect it without uploading. */
+- (NSDictionary*)cloudTranscriptionRequest;
 /* Presents the model, precision and language choice for one call. Recovery in
  * the Advanced activity list lands on this same sheet. */
 - (void)presentRetranscriptionForSession:(int64_t)sessionID language:(NSString*)language

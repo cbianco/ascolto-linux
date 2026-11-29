@@ -2750,6 +2750,35 @@ static void verify_cloud_retranscription(AscoltoSettingsWindow *mainWindow,
     NSButton *send = (NSButton *)view_with_identifier(veil, @"cloudConfirm");
     assert(cancel && [cancel.title isEqual:@"Annulla"]);
     assert(send && [send.title isEqual:@"Invia e trascrivi"]);
+    /* The request carries what the dialog shows, not whatever Settings says when
+       the worker runs: a selection changed afterwards is rejected upstream. */
+    NSDictionary *request = [calls cloudTranscriptionRequest];
+    assert([request[@"action"] isEqual:@"transcription"]);
+    assert([request[@"session_id"] longLongValue] == session);
+    assert([request[@"expected_provider"] isEqual:@"openrouter"]);
+    assert([request[@"expected_model"] isEqual:@"openai/whisper-1"]);
+    {
+      sqlite3 *changed = open_database(directory);
+      sqlite3_stmt *statement = NULL;
+      assert(sqlite3_prepare_v2(changed,
+          "UPDATE transcription_preferences SET model_id='other/model' WHERE id=1",
+          -1, &statement, NULL) == SQLITE_OK);
+      assert(sqlite3_step(statement) == SQLITE_DONE);
+      sqlite3_finalize(statement);
+      sqlite3_close(changed);
+    }
+    NSDictionary *unchanged = [calls cloudTranscriptionRequest];
+    assert([unchanged[@"expected_model"] isEqual:@"openai/whisper-1"]);
+    {
+      sqlite3 *restored = open_database(directory);
+      sqlite3_stmt *statement = NULL;
+      assert(sqlite3_prepare_v2(restored,
+          "UPDATE transcription_preferences SET model_id='openai/whisper-1' WHERE id=1",
+          -1, &statement, NULL) == SQLITE_OK);
+      assert(sqlite3_step(statement) == SQLITE_DONE);
+      sqlite3_finalize(statement);
+      sqlite3_close(restored);
+    }
     write_window_preview(mainWindow, veil, @"call-detail-cloud-confirmation.png", previews);
     /* Nothing is sent before the confirmation is accepted: no job, no session,
      * no artifact and no upload history folder. */
@@ -2764,6 +2793,8 @@ static void verify_cloud_retranscription(AscoltoSettingsWindow *mainWindow,
     [cancel performClick:nil];
     pump_run_loop(0.1);
     assert(!view_with_identifier(content, @"cloudConfirmation"));
+    /* A cancelled confirmation is spent: nothing to send. */
+    assert([calls cloudTranscriptionRequest][@"expected_model"] == nil);
     db = open_database(directory);
     assert(count_rows(db, @"SELECT count(*) FROM sessions") == sessionsBefore);
     assert(count_rows(db, @"SELECT count(*) FROM recap_jobs") == jobsBefore);

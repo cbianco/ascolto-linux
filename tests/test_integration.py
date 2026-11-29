@@ -198,6 +198,30 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(db.connection.execute('SELECT count(*) FROM artifacts WHERE recap_job_id IS NOT NULL').fetchone()[0], 2)
             self.assertEqual(db.task_selection('recap')['model'], 'fixture/text')
 
+    def test_transcription_stays_bound_to_the_confirmed_selection(self):
+        self.session(audio=True); self.select_stt(enabled=False, consent=True)
+        selection = self.manager.database().task_selection('transcription')
+        # A stale confirmation from the sheet must not upload: the displayed
+        # provider or model changed between opening it and clicking Send.
+        for field, value in (('provider', 'other'), ('model', 'changed/model')):
+            request = {'action': 'transcription', 'expected_provider': selection['provider'],
+                       'expected_model': selection['model']}
+            request['expected_' + field] = value
+            with self.assertRaises(WorkflowError) as error:
+                handle_request(self.manager, request)
+            self.assertEqual(error.exception.code, 'selection_changed')
+        self.assertFalse(any(url.endswith('/audio/transcriptions') for url, body in self.transport.calls))
+        with self.manager.database() as db:
+            self.assertEqual(db.connection.execute('SELECT count(*) FROM recap_jobs').fetchone()[0], 0)
+        # The selection the sheet showed is accepted, and only it is submitted.
+        result = handle_request(self.manager, {'action': 'transcription',
+            'expected_provider': selection['provider'], 'expected_model': selection['model']})
+        self.assertTrue(result['job_id'])
+        with self.manager.database() as db:
+            row = db.connection.execute('SELECT provider_code_snapshot,model_id_snapshot FROM recap_jobs WHERE id=?', (result['job_id'],)).fetchone()
+            self.assertEqual(tuple(row), (selection['provider'], selection['model']))
+        self.assertTrue(any(url.endswith('/audio/transcriptions') for url, body in self.transport.calls))
+
     def test_failed_provider_job_retains_originals_and_safe_error(self):
         self.session(); original = (self.folder/'call.jsonl').read_bytes()
         self.transport.fail = True

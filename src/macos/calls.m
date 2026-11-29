@@ -927,6 +927,12 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 @property (nonatomic, strong) NSTextField* retranscriptionPrecisionLabel;
 @property (nonatomic, strong) NSTextField* retranscriptionLanguageLabel;
 @property (nonatomic, assign) int64_t retranscriptionSession;
+/* The cloud confirmation is bound to what it displayed: the session, the
+   provider and the model are captured when it opens, so a selection changed in
+   Settings cannot redirect the upload that the user approved. */
+@property (nonatomic, assign) int64_t cloudSessionID;
+@property (nonatomic, copy) NSString* cloudProviderCode;
+@property (nonatomic, copy) NSString* cloudModelID;
 @property (nonatomic, copy) void (^retranscriptionCompletion)(BOOL queued, NSString* message);
 @property (nonatomic, assign) int64_t preparingTranscriptionSession;
 @property (nonatomic, strong) AscoltoRetranscriptionPreparation* transcriptionPreparation;
@@ -3068,6 +3074,16 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     self.cloudOverlay = nil;
 }
 
+/* What the confirmation showed is what gets sent, checked again by the worker. */
+- (NSDictionary*)cloudTranscriptionRequest {
+    NSMutableDictionary* request = [NSMutableDictionary dictionary];
+    request[@"action"] = @"transcription";
+    request[@"session_id"] = @(self.cloudSessionID);
+    if (self.cloudProviderCode.length) request[@"expected_provider"] = self.cloudProviderCode;
+    if (self.cloudModelID.length) request[@"expected_model"] = self.cloudModelID;
+    return request;
+}
+
 /* Saved audio leaves the Mac, so it confirms first, as the board draws it: what
  * is sent, to whom and with which model. Nothing leaves before this click. */
 - (void)confirmCloudRetranscription:(id)sender {
@@ -3075,6 +3091,9 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     AscoltoCallRecord* call = self.selected;
     if (!call || ![self cloudTranscriptionOffered]) return;
     [self dismissCloudConfirmation];
+    self.cloudSessionID = call.sessionID;
+    self.cloudProviderCode = self.detail.cloudTranscriptionProviderCode;
+    self.cloudModelID = self.detail.cloudTranscriptionModelID;
     if (self.renaming) { self.renaming = NO; self.titleField = nil; [self renderDetail]; }
     NSView* host = self.view.window.contentView ?: self.view;
     NSString* headingText = [NSString stringWithFormat:ASTR(@"Transcribe “%@” in the cloud?"), call.title];
@@ -3194,6 +3213,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 }
 
 - (void)cloudCancel:(id)sender {
+    [self cloudSelectionCleared];
     (void)sender;
     [self dismissCloudConfirmation];
 }
@@ -3201,8 +3221,8 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 - (void)cloudSend:(id)sender {
     (void)sender;
     AscoltoCallRecord* call = self.selected;
+    if (!call || self.cloudRunning || self.cloudSessionID <= 0) { [self dismissCloudConfirmation]; return; }
     [self dismissCloudConfirmation];
-    if (!call || self.cloudRunning) return;
     [self startCloudTranscriptionForCall:call];
 }
 
@@ -3217,8 +3237,9 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         [self renderDetail];
         return;
     }
-    NSData* input = [NSJSONSerialization dataWithJSONObject:@{@"action": @"transcription", @"session_id": @(call.sessionID)}
+    NSData* input = [NSJSONSerialization dataWithJSONObject:[self cloudTranscriptionRequest]
                                                    options:0 error:NULL];
+    [self cloudSelectionCleared];
     NSTask* task = [[NSTask alloc] init];
     task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/env"];
     task.arguments = @[@"PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", @"PYTHONDONTWRITEBYTECODE=1", @(python), @"-B", @(script), @"--config", config];
@@ -3866,6 +3887,12 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     self.retranscriptionLanguageLabel = nil;
     self.retranscriptionConfirm = nil;
     self.retranscriptionSession = 0;
+}
+
+- (void)cloudSelectionCleared {
+    self.cloudSessionID = 0;
+    self.cloudProviderCode = nil;
+    self.cloudModelID = nil;
 }
 
 - (void)retranscriptionCancel:(id)sender {

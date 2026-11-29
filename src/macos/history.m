@@ -300,7 +300,8 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
         /* The per-call cloud action needs a saved selection and the explicit
          * upload consent, both of which live in the transcription row. */
         const char* cloudPreferences =
-            "SELECT p.cloud_audio_opt_in,coalesce(pr.display_name,''),coalesce(p.model_id,'')"
+            "SELECT p.cloud_audio_opt_in,coalesce(pr.display_name,''),coalesce(p.model_id,''),"
+            " coalesce(c.provider_code,'')"
             " FROM transcription_preferences p"
             " LEFT JOIN ai_connections c ON c.id=p.connection_id"
             " LEFT JOIN providers pr ON pr.code=c.provider_code"
@@ -310,6 +311,7 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
                 detail.cloudTranscriptionAllowed = sqlite3_column_int(statement, 0) != 0;
                 detail.cloudTranscriptionProvider = column(statement, 1) ?: @"";
                 detail.cloudTranscriptionModelID = column(statement, 2) ?: @"";
+                detail.cloudTranscriptionProviderCode = column(statement, 3) ?: @"";
             }
             sqlite3_finalize(statement);
         }

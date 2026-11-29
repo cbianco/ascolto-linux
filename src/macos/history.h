@@ -76,6 +76,8 @@ void AscoltoLoadRecentCalls(NSString* configPath, NSInteger limit, void (^comple
  * Transcript tab offers the per-call action beside the audio bar. */
 @property (nonatomic, assign) BOOL cloudTranscriptionAllowed;
 @property (nonatomic, copy) NSString* cloudTranscriptionProvider;
+/* The provider's machine identifier, which the worker compares against. */
+@property (nonatomic, copy) NSString* cloudTranscriptionProviderCode;
 @property (nonatomic, copy) NSString* cloudTranscriptionModelID;
 /* Turns of the newest completed cloud transcription, attached to this same
  * call; empty when none ran. The canonical turns stay the reference. */
