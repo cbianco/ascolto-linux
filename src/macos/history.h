@@ -30,6 +30,11 @@
 @property (nonatomic, assign) int64_t startMS;
 @property (nonatomic, assign) int64_t endMS;
 @property (nonatomic, copy) NSString* text;
+/* The turn comes from the call audio, so live translation can belong to it. */
+@property (nonatomic, assign) BOOL others;
+/* Italian text of the live translation segments whose time overlaps this turn
+ * most; empty when the turn has none. */
+@property (nonatomic, copy) NSString* translation;
 @end
 
 /* Runs the query on a private serial queue and calls back on the main queue. */
@@ -46,6 +51,9 @@ void AscoltoLoadRecentCalls(NSString* configPath, NSInteger limit, void (^comple
 @property (nonatomic, assign) NSInteger turnCount;
 /* Every committed turn in time order; the Transcript tab renders these. */
 @property (nonatomic, copy) NSArray<AscoltoCallTurn*>* turns;
+/* The live translation artifact paired at least one segment to a turn, so the
+ * Transcript tab offers Originale, Entrambi and Italiano. */
+@property (nonatomic, assign) BOOL translated;
 /* Bounded previews read off the UI thread with the rest of the detail. */
 @property (nonatomic, copy) NSString* recapMarkdown;
 @property (nonatomic, copy) NSString* transcriptMarkdown;

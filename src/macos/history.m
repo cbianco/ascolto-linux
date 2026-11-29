@@ -35,6 +35,17 @@ static sqlite3* open_history_database(NSString* config) {
 @implementation AscoltoCallDetail
 @end
 
+/* One translated segment of the live transcript, placed on the recording
+ * timeline. */
+@interface AscoltoCallTranslation : NSObject
+@property (nonatomic, assign) int64_t startMS;
+@property (nonatomic, assign) int64_t endMS;
+@property (nonatomic, copy) NSString* text;
+@end
+
+@implementation AscoltoCallTranslation
+@end
+
 @implementation AscoltoCallRecord
 
 - (NSString*)durationText {
@@ -50,6 +61,82 @@ static sqlite3* open_history_database(NSString* config) {
 }
 
 @end
+
+/* The live translation file is appended to for the whole call, so the detail
+ * reads a bounded prefix and drops a trailing partial line. */
+static NSString* read_bounded_text(NSString* path, NSUInteger cap) {
+    NSData* data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:NULL];
+    if (!data.length) return nil;
+    if (data.length > cap) {
+        NSData* prefix = [data subdataWithRange:NSMakeRange(0, cap)];
+        const char* bytes = prefix.bytes;
+        NSUInteger length = cap;
+        while (length > 0 && bytes[length - 1] != '\n') length--;
+        if (!length) return nil;
+        data = [prefix subdataWithRange:NSMakeRange(0, length)];
+    }
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+}
+
+/* Segment times count from the live runtime's own start. Each start event says
+ * where that runtime sat on the recording, so turning translation on mid-call
+ * (or off and on again) still lands on the right turns. Events written before
+ * the field existed read as the recording's beginning. */
+static NSArray<AscoltoCallTranslation*>* load_translations(NSString* path) {
+    NSMutableArray<AscoltoCallTranslation*>* segments = [NSMutableArray array];
+    NSString* text = read_bounded_text(path, 4 * 1024 * 1024);
+    if (!text.length) return segments;
+    double offsetMS = 0;
+    for (NSString* line in [text componentsSeparatedByString:@"\n"]) {
+        NSData* data = [line dataUsingEncoding:NSUTF8StringEncoding];
+        if (!data.length) continue;
+        id object = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+        if (![object isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary* entry = object;
+        NSString* event = [entry[@"event"] isKindOfClass:NSString.class] ? entry[@"event"] : nil;
+        if ([event isEqual:@"live_translation_start"]) {
+            id start = entry[@"start_offset_s"];
+            offsetMS = [start isKindOfClass:NSNumber.class] ? [start doubleValue] * 1000.0 : 0.0;
+            continue;
+        }
+        if (![event isEqual:@"live_translation"]) continue;
+        id translation = entry[@"translation"];
+        if (![translation isKindOfClass:NSDictionary.class]) continue;
+        id italian = ((NSDictionary*)translation)[@"text"];
+        if (![italian isKindOfClass:NSString.class]) continue;
+        NSString* body = [(NSString*)italian stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        id start = entry[@"start_s"], end = entry[@"end_s"];
+        if (!body.length || ![start isKindOfClass:NSNumber.class] || ![end isKindOfClass:NSNumber.class]) continue;
+        AscoltoCallTranslation* segment = [AscoltoCallTranslation new];
+        segment.startMS = (int64_t)llround([start doubleValue] * 1000.0 + offsetMS);
+        segment.endMS = (int64_t)llround([end doubleValue] * 1000.0 + offsetMS);
+        segment.text = body;
+        [segments addObject:segment];
+        /* A very long call cannot make the detail unbounded. */
+        if (segments.count >= 20000) break;
+    }
+    return segments;
+}
+
+/* Approved pairing rule: a translated segment belongs to the Others' turn it
+ * overlaps most. A segment that overlaps none stays in the artifact only. */
+static void pair_translations(NSArray<AscoltoCallTurn*>* turns,
+                              NSArray<AscoltoCallTranslation*>* segments) {
+    for (AscoltoCallTranslation* segment in segments) {
+        AscoltoCallTurn* best = nil;
+        int64_t bestOverlap = 0;
+        for (AscoltoCallTurn* turn in turns) {
+            if (!turn.others) continue;
+            int64_t overlap = MIN(turn.endMS, segment.endMS) - MAX(turn.startMS, segment.startMS);
+            if (overlap <= 0 || overlap <= bestOverlap) continue;
+            best = turn;
+            bestOverlap = overlap;
+        }
+        if (!best) continue;
+        best.translation = best.translation.length ? [best.translation stringByAppendingFormat:@" %@", segment.text]
+                                                   : segment.text;
+    }
+}
 
 static NSString* column(sqlite3_stmt* statement, int index) {
     const unsigned char* text = sqlite3_column_text(statement, index);
@@ -161,7 +248,7 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
         detail.speakerLabels = labels;
         NSMutableArray<AscoltoCallTurn*>* turns = [NSMutableArray array];
         if (sqlite3_prepare_v2(db,
-            "SELECT coalesce(sp.label,u.channel),u.start_ms,u.end_ms,u.text"
+            "SELECT coalesce(sp.label,u.channel),u.start_ms,u.end_ms,u.text,u.channel"
             " FROM utterances u LEFT JOIN speakers sp ON sp.id=u.speaker_id"
             " WHERE u.session_id=?1 ORDER BY u.start_ms,u.id", -1, &statement, NULL) == SQLITE_OK) {
             sqlite3_bind_int64(statement, 1, (sqlite3_int64)sessionID);
@@ -173,6 +260,8 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
                 turn.startMS = sqlite3_column_int64(statement, 1);
                 turn.endMS = sqlite3_column_int64(statement, 2);
                 turn.text = text;
+                NSString* channel = column(statement, 4) ?: @"";
+                turn.others = [channel caseInsensitiveCompare:@"SYS"] == NSOrderedSame;
                 [turns addObject:turn];
             }
             sqlite3_finalize(statement);
@@ -196,6 +285,19 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
             sqlite3_finalize(statement);
         }
         detail.artifacts = artifacts;
+        /* The live translation lives beside the saved transcript, not in the
+         * artifacts table; it is the only file that places its words in time. */
+        NSString* folder = nil;
+        for (NSString* kind in @[@"transcript_md", @"recap_md", @"audio_m4a", @"audio_mic_flac", @"audio_sys_flac"]) {
+            NSString* path = artifacts[kind];
+            if (path.length) { folder = path.stringByDeletingLastPathComponent; break; }
+        }
+        NSString* translation = folder.length ? [folder stringByAppendingPathComponent:@"Live-translation/live-translation.jsonl"] : nil;
+        if (translation.length && [NSFileManager.defaultManager fileExistsAtPath:translation]) {
+            pair_translations(turns, load_translations(translation));
+            for (AscoltoCallTurn* turn in turns)
+                if (turn.translation.length) { detail.translated = YES; break; }
+        }
         sqlite3_close(db);
         detail.recapMarkdown = AscoltoReadPreview(recapPath, 12000);
         detail.transcriptMarkdown = AscoltoReadPreview(transcriptPath, 12000);

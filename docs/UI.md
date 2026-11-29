@@ -205,7 +205,14 @@ Dettagli lists participants, the transcription model and only the files that
 exist on disk, so a deleted artifact never appears. The transcript tab renders
 the committed turns in time order, each with a speaker avatar, name and start
 time; a speaker keeps one pastel colour across turns and the Dettagli column.
-Archives without committed rows still show their saved Markdown. A call without
+Archives without committed rows still show their saved Markdown. A translated
+call offers **Originale**, **Entrambi** and **Italiano**; Entrambi puts the
+Italian in a quieter line under the original, the single-language views keep one
+line per turn. The selector reads the **Live translation** artifact, so a
+segment joins the canonical turn of the Others it overlaps most and a segment
+over no such turn is not shown; because segment times count from the live
+runtime's start, the artifact's start events record that runtime's offset on the
+recording. A call without
 kept audio shows a quiet **Audio non conservato** note in place of the audio
 bar and the cloud action. Calls with kept audio play from that bar:
 play/pause, ten second skips, a timeline whose segments carry the speaker

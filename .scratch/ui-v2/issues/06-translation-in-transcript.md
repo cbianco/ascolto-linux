@@ -1,6 +1,6 @@
 # 06: Translation inside the Transcript tab
 
-Status: ready-for-agent
+Status: done
 Blocked by: 05
 Spec: ../spec.md
 
@@ -15,8 +15,12 @@ Timing, verified in code: `start_s`/`end_s` in `Live-translation/live-translatio
 ## Acceptance criteria
 
 - [x] Pairing rule decided
-- [ ] Segments pair correctly when translation was turned on mid-call
-- [ ] Selector appears only for translated calls
-- [ ] Single-language views use compact turns
+- [x] Segments pair correctly when translation was turned on mid-call
+- [x] Selector appears only for translated calls
+- [x] Single-language views use compact turns
 
 ## Comments
+
+- Segment offset lives in `live_translation_start` (`start_offset_s`); the
+  call detail applies it when it pairs the artifact with canonical turns.
+  Preview: `build/history-previews/call-detail-transcript-{original,both,italian}.png`.

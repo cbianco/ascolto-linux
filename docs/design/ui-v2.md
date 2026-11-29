@@ -54,7 +54,14 @@ This note holds the rules the screens do not show.
 ### Transcript tab
 
 - Selector Originale / Entrambi / Italiano, only for translated calls. Single
-  language views use compact turns.
+  language views use compact turns: both languages put the Italian in the
+  quieter voice under the original, Originale and Italiano keep one line.
+- The selector reads the **Live translation**, so a translated segment joins the
+  canonical turn of the Others it overlaps most; a segment over no such turn is
+  not shown, while the artifact keeps it. Segment times count from the live
+  runtime's own start, so each `live_translation_start` event carries that
+  runtime's offset on the recording and turning translation on mid-call still
+  lands on the right turns.
 - One colour per speaker, shared by turns, audio timeline and the side column.
 - Audio bar: play/pause, 10 s back and forward, timeline with speaker segments,
   speed. Clicking a turn seeks to it.

@@ -466,6 +466,101 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 
 @end
 
+/* One segment of the Transcript tab's language selector: the selected view is a
+ * white pill inside the track, the others plain text. */
+@interface AscoltoSegmentButton : NSButton
+@property (nonatomic, assign, getter=isSegmentSelected) BOOL segmentSelected;
+@end
+
+@implementation AscoltoSegmentButton
+
+- (void)setSegmentSelected:(BOOL)selected {
+    _segmentSelected = selected;
+    [self applySegmentStyle];
+}
+
+- (void)applySegmentStyle {
+    NSFont* font = [NSFont systemFontOfSize:12 weight:self.segmentSelected ? NSFontWeightSemibold : NSFontWeightMedium];
+    NSMutableParagraphStyle* centred = [[NSMutableParagraphStyle alloc] init];
+    centred.alignment = NSTextAlignmentCenter;
+    self.attributedTitle = [[NSAttributedString alloc] initWithString:self.title ?: @"" attributes:@{
+        NSForegroundColorAttributeName: AscoltoTheme.ink,
+        NSFontAttributeName: font,
+        NSParagraphStyleAttributeName: centred,
+    }];
+    [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        self.layer.backgroundColor = (self.segmentSelected ? AscoltoTheme.card : NSColor.clearColor).CGColor;
+        self.layer.borderWidth = self.segmentSelected ? 1 : 0;
+        self.layer.borderColor = AscoltoTheme.rule.CGColor;
+    }];
+    self.accessibilityValue = self.segmentSelected ? ASTR(@"Selected") : nil;
+}
+
+- (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; [self applySegmentStyle]; }
+- (void)viewDidMoveToWindow { [super viewDidMoveToWindow]; [self applySegmentStyle]; }
+
+@end
+
+/* Originale / Entrambi / Italiano for a call with live translation. The track
+ * and its segments match the board; the buttons are the only controls. */
+@interface AscoltoTranscriptSelector : AscoltoFillView
+@property (nonatomic, assign) NSInteger mode;
+@property (nonatomic, copy) NSArray<AscoltoSegmentButton*>* segments;
+- (instancetype)initWithMode:(NSInteger)mode target:(id)target action:(SEL)action;
+@end
+
+@implementation AscoltoTranscriptSelector
+
+- (instancetype)initWithMode:(NSInteger)mode target:(id)target action:(SEL)action {
+    self = [super initWithFrame:NSZeroRect];
+    if (!self) return nil;
+    self.identifier = @"translationSelector";
+    self.fillColor = AscoltoTheme.field;
+    self.cornerRadius = 16;
+    self.translatesAutoresizingMaskIntoConstraints = NO;
+    NSArray<NSString*>* titles = @[ASTR(@"Original"), ASTR(@"Both"), ASTR(@"Italian")];
+    NSMutableArray<AscoltoSegmentButton*>* buttons = [NSMutableArray array];
+    for (NSInteger index = 0; index < (NSInteger)titles.count; index++) {
+        AscoltoSegmentButton* segment = [[AscoltoSegmentButton alloc] initWithFrame:NSZeroRect];
+        segment.title = titles[index];
+        segment.bordered = NO;
+        segment.wantsLayer = YES;
+        segment.layer.cornerRadius = 13;
+        segment.focusRingType = NSFocusRingTypeNone;
+        segment.translatesAutoresizingMaskIntoConstraints = NO;
+        segment.target = target;
+        segment.action = action;
+        segment.tag = index;
+        segment.identifier = [NSString stringWithFormat:@"translationMode:%ld", (long)index];
+        segment.accessibilityLabel = titles[index];
+        [segment.heightAnchor constraintEqualToConstant:28].active = YES;
+        [segment.widthAnchor constraintGreaterThanOrEqualToConstant:74].active = YES;
+        [buttons addObject:segment];
+    }
+    NSStackView* row = [NSStackView stackViewWithViews:buttons];
+    row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    row.alignment = NSLayoutAttributeCenterY;
+    row.spacing = 0;
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:row];
+    [NSLayoutConstraint activateConstraints:@[
+        [row.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:2],
+        [row.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-2],
+        [row.topAnchor constraintEqualToAnchor:self.topAnchor constant:2],
+        [row.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-2],
+    ]];
+    self.segments = buttons;
+    self.mode = mode;
+    return self;
+}
+
+- (void)setMode:(NSInteger)mode {
+    _mode = mode;
+    for (AscoltoSegmentButton* segment in self.segments) segment.segmentSelected = segment.tag == mode;
+}
+
+@end
+
 @interface AscoltoCallsViewController () <NSTextFieldDelegate>
 @property (nonatomic, strong) NSView* listPage;
 @property (nonatomic, strong) NSStackView* listStack;
@@ -504,6 +599,9 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 @property (nonatomic, assign) BOOL following;
 @property (nonatomic, assign) NSInteger currentTurn;
 @property (nonatomic, assign) BOOL adjustingScroll;
+/* 0 Originale, 1 Entrambi, 2 Italiano; only a translated call shows it. */
+@property (nonatomic, assign) NSInteger translationMode;
+@property (nonatomic, strong) AscoltoTranscriptSelector* translationSelector;
 @end
 
 @implementation AscoltoCallsViewController
@@ -513,6 +611,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     if (!self) return nil;
     _following = YES;
     _currentTurn = -1;
+    _translationMode = 1;
     self.view = [[AscoltoCallsBackground alloc] initWithFrame:NSMakeRect(0, 0, 800, 700)];
     [self buildInterface];
     [self buildFormatters];
@@ -1183,11 +1282,20 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         if (previous) {
             [stack addArrangedSubview:previous];
             [stack.widthAnchor constraintEqualToAnchor:previous.widthAnchor].active = YES;
+            NSView* rule = [AscoltoTheme ruleView];
+            rule.translatesAutoresizingMaskIntoConstraints = NO;
+            rule.identifier = @"transcriptHeaderRule";
+            [stack setCustomSpacing:12 afterView:previous];
+            [stack addArrangedSubview:rule];
+            [stack.widthAnchor constraintEqualToAnchor:rule.widthAnchor].active = YES;
+            [rule.heightAnchor constraintEqualToConstant:1].active = YES;
+            previous = rule;
         }
         if (turns.count) {
             for (NSUInteger index = 0; index < rows.count; index++) {
                 AscoltoTurnView* row = rows[index];
-                if (previous) [stack setCustomSpacing:index ? 6 : 18 afterView:previous];
+                /* The board puts the first turn close under the header rule. */
+                if (previous) [stack setCustomSpacing:index ? 6 : 10 afterView:previous];
                 [stack addArrangedSubview:row];
                 [stack.widthAnchor constraintEqualToAnchor:row.widthAnchor].active = YES;
                 previous = row;
@@ -1213,24 +1321,59 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     return card;
 }
 
-/* The tab's own row. Without kept audio a quiet note takes the place of the
- * audio bar and the cloud action, so neither can appear without an archive. */
+/* The tab's own row: the language selector for a translated call, and the quiet
+ * note when no audio was kept. A rule closes it, as the board draws it. */
 - (NSView*)transcriptHeader {
-    if ([self hasKeptAudio]) return nil;
+    BOOL translated = self.detail.translated && self.detail.turns.count;
+    BOOL noAudio = ![self hasKeptAudio];
+    if (!translated && !noAudio) return nil;
     NSView* row = [[NSView alloc] initWithFrame:NSZeroRect];
+    row.identifier = @"transcriptHeader";
     row.translatesAutoresizingMaskIntoConstraints = NO;
-    NSTextField* status = [AscoltoTheme label:ASTR(@"Audio not kept") font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
-    status.identifier = @"transcriptAudioStatus";
-    status.alignment = NSTextAlignmentRight;
-    status.translatesAutoresizingMaskIntoConstraints = NO;
-    [row addSubview:status];
-    [NSLayoutConstraint activateConstraints:@[
-        [status.leadingAnchor constraintGreaterThanOrEqualToAnchor:row.leadingAnchor],
-        [status.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
-        [status.topAnchor constraintEqualToAnchor:row.topAnchor],
-        [status.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
-    ]];
+    NSMutableArray<NSLayoutConstraint*>* constraints = [NSMutableArray array];
+    AscoltoTranscriptSelector* selector = nil;
+    if (translated) {
+        selector = [[AscoltoTranscriptSelector alloc] initWithMode:self.translationMode
+                                                            target:self action:@selector(changeTranslationMode:)];
+        self.translationSelector = selector;
+        [row addSubview:selector];
+        [constraints addObjectsFromArray:@[
+            [selector.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+            [selector.topAnchor constraintEqualToAnchor:row.topAnchor],
+            [selector.heightAnchor constraintEqualToConstant:32],
+            [selector.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
+        ]];
+    }
+    NSTextField* status = nil;
+    if (noAudio) {
+        status = [AscoltoTheme label:ASTR(@"Audio not kept") font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
+        status.identifier = @"transcriptAudioStatus";
+        status.alignment = NSTextAlignmentRight;
+        status.translatesAutoresizingMaskIntoConstraints = NO;
+        [row addSubview:status];
+        [constraints addObjectsFromArray:@[
+            [status.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+            [status.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+            selector ? [status.leadingAnchor constraintGreaterThanOrEqualToAnchor:selector.trailingAnchor constant:12]
+                     : [status.leadingAnchor constraintGreaterThanOrEqualToAnchor:row.leadingAnchor],
+        ]];
+        if (!selector) {
+            [constraints addObjectsFromArray:@[
+                [status.topAnchor constraintEqualToAnchor:row.topAnchor],
+                [status.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
+            ]];
+        }
+    }
+    [NSLayoutConstraint activateConstraints:constraints];
     return row;
+}
+
+/* Switching the reading view rebuilds the tab; playback keeps its own state. */
+- (void)changeTranslationMode:(NSButton*)sender {
+    if (!sender || sender.tag < 0 || sender.tag > 2) return;
+    if (self.translationMode == sender.tag) return;
+    self.translationMode = sender.tag;
+    [self renderDetail];
 }
 
 /* One colour per speaker, shared with the Dettagli column: a speaker's slot is
@@ -1248,7 +1391,9 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 }
 
 /* A turn: avatar, name and time on one line, the words underneath. The row owns
- * a little padding so the playing turn's fill has room, and a click seeks. */
+ * a little padding so the playing turn's fill has room, and a click seeks. Two
+ * languages add the translation under the original; a single-language view stays
+ * one line, so it is compact. */
 - (AscoltoTurnView*)transcriptTurn:(AscoltoCallTurn*)turn slot:(NSInteger)slot index:(NSInteger)index {
     AscoltoTurnView* row = [[AscoltoTurnView alloc] initWithFrame:NSZeroRect];
     row.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1273,12 +1418,18 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
                                       font:[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular]
                                      color:AscoltoTheme.muted];
     time.translatesAutoresizingMaskIntoConstraints = NO;
-    NSTextField* body = [AscoltoTheme label:turn.text font:[AscoltoTheme bodyFont] color:AscoltoTheme.ink];
+    /* Italiano reads the translation; a turn the live translation never reached
+     * keeps its original words instead of going blank. */
+    NSString* translation = turn.translation;
+    NSString* bodyText = turn.text;
+    if (self.translationMode == 2 && translation.length) bodyText = translation;
+    BOOL twoLanguages = self.translationMode == 1 && translation.length;
+    NSTextField* body = [AscoltoTheme label:bodyText font:[AscoltoTheme bodyFont] color:AscoltoTheme.ink];
     body.maximumNumberOfLines = 0;
     body.selectable = YES;
     body.translatesAutoresizingMaskIntoConstraints = NO;
     for (NSView* view in @[avatar, speaker, time, body]) [row addSubview:view];
-    [NSLayoutConstraint activateConstraints:@[
+    NSMutableArray<NSLayoutConstraint*>* constraints = [NSMutableArray arrayWithArray:@[
         [accent.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:1],
         [accent.topAnchor constraintEqualToAnchor:row.topAnchor constant:6],
         [accent.bottomAnchor constraintEqualToAnchor:row.bottomAnchor constant:-6],
@@ -1293,8 +1444,25 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         [body.leadingAnchor constraintEqualToAnchor:speaker.leadingAnchor],
         [body.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-14],
         [body.topAnchor constraintEqualToAnchor:avatar.bottomAnchor constant:4],
-        [body.bottomAnchor constraintEqualToAnchor:row.bottomAnchor constant:-10],
     ]];
+    if (twoLanguages) {
+        NSTextField* italian = [AscoltoTheme label:translation font:[NSFont systemFontOfSize:13 weight:NSFontWeightRegular]
+                                              color:AscoltoTheme.muted];
+        italian.identifier = [NSString stringWithFormat:@"turnTranslation:%ld", (long)index];
+        italian.maximumNumberOfLines = 0;
+        italian.selectable = YES;
+        italian.translatesAutoresizingMaskIntoConstraints = NO;
+        [row addSubview:italian];
+        [constraints addObjectsFromArray:@[
+            [italian.leadingAnchor constraintEqualToAnchor:body.leadingAnchor],
+            [italian.trailingAnchor constraintEqualToAnchor:body.trailingAnchor],
+            [italian.topAnchor constraintEqualToAnchor:body.bottomAnchor constant:3],
+            [italian.bottomAnchor constraintEqualToAnchor:row.bottomAnchor constant:-10],
+        ]];
+    } else {
+        [constraints addObject:[body.bottomAnchor constraintEqualToAnchor:row.bottomAnchor constant:-10]];
+    }
+    [NSLayoutConstraint activateConstraints:constraints];
     NSClickGestureRecognizer* click = [[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(turnClicked:)];
     [row addGestureRecognizer:click];
     return row;
@@ -1602,6 +1770,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     self.audioBar = nil;
     self.turnViews = nil;
     self.backToPoint = nil;
+    self.translationSelector = nil;
     self.currentTurn = -1;
 }
 
@@ -1917,6 +2086,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     self.detailTab = 0;
     self.summaryMessage = nil;
     self.activityMessage = nil;
+    self.translationMode = 1;
     [self stopPlayer];
     [self renderList];
     [self renderDetail];

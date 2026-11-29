@@ -803,6 +803,341 @@ static void verify_audio_player(AscoltoSettingsWindow *mainWindow,
   }];
 }
 
+/* Ticket 06: live translation is the Live transcript (Others only, its own
+ * segmentation), so segments pair with the canonical Others turn they overlap
+ * most. Segment times count from each runtime's start, so the start event says
+ * where that runtime sat on the recording. */
+static void translation_append_text(NSString *path, NSString *text) {
+  NSFileHandle *file = [NSFileHandle fileHandleForWritingAtPath:path];
+  if (!file) {
+    assert([NSFileManager.defaultManager createFileAtPath:path contents:NSData.data attributes:nil]);
+    file = [NSFileHandle fileHandleForWritingAtPath:path];
+  }
+  assert(file);
+  [file seekToEndOfFile];
+  [file writeData:[text dataUsingEncoding:NSUTF8StringEncoding]];
+  [file closeFile];
+}
+
+static NSString *translation_start_line(double offset_s) {
+  return [NSString stringWithFormat:
+      @"{\"event\":\"live_translation_start\",\"provisional\":true,"
+      @"\"source_language\":\"auto\",\"target_language\":\"it\","
+      @"\"start_offset_s\":%.3f,\"model\":\"apple\"}\n", offset_s];
+}
+
+/* Events written before the offset field existed read as offset 0. */
+static NSString *legacy_translation_start_line(void) {
+  return @"{\"event\":\"live_translation_start\",\"provisional\":true,"
+         @"\"source_language\":\"auto\",\"target_language\":\"it\","
+         @"\"model\":\"apple\"}\n";
+}
+
+static NSString *translation_segment_line(double start_s, double end_s,
+                                          NSString *original, NSString *italian) {
+  return [NSString stringWithFormat:
+      @"{\"event\":\"live_translation\",\"provisional\":true,\"channel\":\"SYS\","
+      @"\"speaker\":\"Altri\",\"start_s\":%.3f,\"end_s\":%.3f,\"text\":\"%@\","
+      @"\"language\":\"en\",\"translation\":{\"target_language\":\"it\","
+      @"\"text\":\"%@\",\"model\":\"apple\",\"status\":\"ok\"}}\n",
+      start_s, end_s, original, italian];
+}
+
+static int64_t insert_speaker_channel(sqlite3 *db, int64_t session, const char *channel,
+                                 const char *label) {
+  sqlite3_stmt *statement = NULL;
+  assert(sqlite3_prepare_v2(db,
+      "INSERT INTO speakers(session_id,channel,label) VALUES(?1,?2,?3)",
+      -1, &statement, NULL) == SQLITE_OK);
+  sqlite3_bind_int64(statement, 1, session);
+  sqlite3_bind_text(statement, 2, channel, -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(statement, 3, label, -1, SQLITE_TRANSIENT);
+  assert(sqlite3_step(statement) == SQLITE_DONE);
+  sqlite3_finalize(statement);
+  return sqlite3_last_insert_rowid(db);
+}
+
+static void insert_utterance_channel(sqlite3 *db, int64_t session, int64_t speaker,
+                                const char *channel, int64_t start_ms, int64_t end_ms,
+                                const char *text, const char *language) {
+  sqlite3_stmt *statement = NULL;
+  assert(sqlite3_prepare_v2(db,
+      "INSERT INTO utterances(session_id,speaker_id,channel,start_ms,end_ms,"
+      "text,language) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+      -1, &statement, NULL) == SQLITE_OK);
+  sqlite3_bind_int64(statement, 1, session);
+  sqlite3_bind_int64(statement, 2, speaker);
+  sqlite3_bind_text(statement, 3, channel, -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(statement, 4, start_ms);
+  sqlite3_bind_int64(statement, 5, end_ms);
+  sqlite3_bind_text(statement, 6, text, -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(statement, 7, language, -1, SQLITE_TRANSIENT);
+  assert(sqlite3_step(statement) == SQLITE_DONE);
+  sqlite3_finalize(statement);
+}
+
+/* The board's call, recorded in English, plus a short call with a microphone
+ * turn that live translation never covers. */
+static int64_t seed_translation_call(const char *directory, int64_t *mic_session) {
+  NSString *root = @(directory);
+  NSString *folder = [root stringByAppendingPathComponent:@"translation-call"];
+  NSString *audio = [folder stringByAppendingPathComponent:@"Audio/recording.m4a"];
+  NSString *transcript = [folder stringByAppendingPathComponent:@"transcript.md"];
+  NSString *translation = [folder stringByAppendingPathComponent:@"Live-translation/live-translation.jsonl"];
+  NSFileManager *files = NSFileManager.defaultManager;
+  assert([files createDirectoryAtPath:[folder stringByAppendingPathComponent:@"Audio"]
+          withIntermediateDirectories:YES attributes:nil error:NULL]);
+  assert([files createDirectoryAtPath:[folder stringByAppendingPathComponent:@"Live-translation"]
+          withIntermediateDirectories:YES attributes:nil error:NULL]);
+  write_text(audio.fileSystemRepresentation, "stereo m4a fixture");
+  write_text(transcript.fileSystemRepresentation,
+      "# Trascrizione\n\n[00:12] Luca: We should ship the beta next week.\n");
+
+  /* Translation was on from 8 s, off, then on again at 60 s. Each runtime's
+   * segment times restart at zero, so the start events place them. */
+  translation_append_text(translation, translation_start_line(8.0));
+  translation_append_text(translation, translation_segment_line(
+      5.0, 10.0, @"We should ship the beta next week.",
+      @"Dovremmo rilasciare la beta la prossima settimana."));
+  translation_append_text(translation, translation_segment_line(
+      34.0, 40.0, @"I need to test the rollback first.",
+      @"Devo prima testare il rollback."));
+  translation_append_text(translation, translation_segment_line(
+      35.0, 37.0, @"I need to test the rollback first.",
+      @"E provo il piano B."));
+  translation_append_text(translation, translation_start_line(60.0));
+  translation_append_text(translation, translation_segment_line(
+      6.0, 12.0, @"Let's make a decision by Friday.",
+      @"Prendiamo una decisione entro venerdì."));
+  translation_append_text(translation, translation_segment_line(
+      33.0, 39.0, @"I can send the client demo on Tuesday.",
+      @"Posso inviare la demo al cliente martedì."));
+  translation_append_text(translation, translation_segment_line(
+      50.0, 55.0, @"Great, let's lock that in.", @"Perfetto, fissiamolo."));
+  /* Fifteen minutes in there is no turn to hold these words. */
+  translation_append_text(translation, translation_segment_line(
+      300.0, 305.0, @"Unmatched segment", @"Questa frase non ha un turno."));
+
+  sqlite3 *db = open_database(directory);
+  int64_t session = insert_session(db, "Design review", local_day_ms(0, 14, 30),
+                                   local_day_ms(0, 14, 54), "{\"local_model\":\"whistle\"}");
+  int64_t me = insert_speaker(db, session, "ME");
+  int64_t luca = insert_speaker(db, session, "SPEAKER_1");
+  int64_t elena = insert_speaker(db, session, "SPEAKER_2");
+  int64_t sara = insert_speaker(db, session, "SPEAKER_3");
+  insert_utterance_lang(db, session, luca, 12000, 16000,
+                        "We should ship the beta next week.", "en");
+  insert_utterance_lang(db, session, me, 41000, 46000,
+                        "I need to test the rollback first.", "en");
+  insert_utterance_lang(db, session, elena, 65000, 70000,
+                        "Let's make a decision by Friday.", "en");
+  insert_utterance_lang(db, session, sara, 92000, 97000,
+                        "I can send the client demo on Tuesday.", "en");
+  insert_utterance_lang(db, session, luca, 108000, 112000,
+                        "Great, let's lock that in.", "en");
+  insert_artifact(db, session, "audio_m4a", audio.fileSystemRepresentation, "ready");
+  insert_artifact(db, session, "transcript_md", transcript.fileSystemRepresentation, "ready");
+
+  /* One microphone turn and one turn of the others: the segment over the
+   * microphone never reaches the transcript view. */
+  NSString *micFolder = [root stringByAppendingPathComponent:@"mic-note-call"];
+  NSString *micTranscript = [micFolder stringByAppendingPathComponent:@"transcript.md"];
+  NSString *micTranslation = [micFolder stringByAppendingPathComponent:@"Live-translation/live-translation.jsonl"];
+  assert([files createDirectoryAtPath:[micFolder stringByAppendingPathComponent:@"Live-translation"]
+          withIntermediateDirectories:YES attributes:nil error:NULL]);
+  write_text(micTranscript.fileSystemRepresentation, "# Nota vocale\n");
+  translation_append_text(micTranslation, legacy_translation_start_line());
+  translation_append_text(micTranslation, translation_segment_line(
+      4.0, 6.0, @"I added the call notes myself.",
+      @"Questa traduzione non deve comparire."));
+  translation_append_text(micTranslation, translation_segment_line(
+      9.5, 12.5, @"Thanks, I will review them.", @"Grazie, le rivedrò."));
+  translation_append_text(micTranslation, translation_segment_line(
+      40.0, 42.0, @"No turn here", @"Nessun turno qui."));
+
+  int64_t note = insert_session(db, "Nota vocale", local_day_ms(0, 11, 0),
+                                local_day_ms(0, 11, 5), NULL);
+  int64_t author = insert_speaker_channel(db, note, "MIC", "ME");
+  int64_t others = insert_speaker_channel(db, note, "SYS", "SPEAKER_1");
+  insert_utterance_channel(db, note, author, "MIC", 3000, 7000,
+                      "I added the call notes myself.", "en");
+  insert_utterance_channel(db, note, others, "SYS", 9000, 13000,
+                      "Thanks, I will review them.", "en");
+  insert_artifact(db, note, "transcript_md", micTranscript.fileSystemRepresentation, "ready");
+  sqlite3_close(db);
+  *mic_session = note;
+  return session;
+}
+
+/* Ticket 06: the selector appears only for translated calls; both languages put
+ * the Italian under the original, a single language stays compact, and the
+ * approved pairing rule holds. */
+static void verify_translation_tab(AscoltoSettingsWindow *mainWindow,
+                                   AscoltoCallsViewController *calls,
+                                   NSString *previews, int64_t session,
+                                   int64_t mic_session, int64_t plain_session) {
+  NSWindow *window = mainWindow.window;
+  window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+  [window.appearance performAsCurrentDrawingAppearance:^{
+    [window setContentSize:NSMakeSize(1080, 720)];
+    [mainWindow layoutSharedWindow];
+    [window.contentView layoutSubtreeIfNeeded];
+    NSView *detail = [calls valueForKey:@"detailContainer"];
+
+    /* A call without live translation keeps the plain turns and no selector. */
+    open_detail_card(calls, plain_session);
+    pump_run_loop(0.6);
+    click_tab(detail, @"detailTabTranscript");
+    assert(!view_with_identifier(detail, @"translationSelector"));
+    assert(view_has_text(detail, @"We should ship the beta next week."));
+
+    /* The translated call offers the three views, Entrambi by default. */
+    [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+    open_detail_card(calls, session);
+    pump_run_loop(0.6);
+    click_tab(detail, @"detailTabTranscript");
+    NSView *selector = view_with_identifier(detail, @"translationSelector");
+    assert(selector && [[calls valueForKey:@"translationMode"] integerValue] == 1);
+    NSButton *originalButton = (NSButton *)view_with_identifier(detail, @"translationMode:0");
+    NSButton *bothButton = (NSButton *)view_with_identifier(detail, @"translationMode:1");
+    NSButton *italianButton = (NSButton *)view_with_identifier(detail, @"translationMode:2");
+    assert(originalButton && bothButton && italianButton);
+    assert([originalButton.title isEqual:@"Originale"]);
+    assert([bothButton.title isEqual:@"Entrambi"]);
+    assert([italianButton.title isEqual:@"Italiano"]);
+    assert([bothButton.accessibilityValue isEqual:@"Selezionato"]);
+    assert(!originalButton.accessibilityValue && !italianButton.accessibilityValue);
+    assert([originalButton.accessibilityLabel isEqual:@"Originale"]);
+
+    /* Both languages: the original, then its Italian in the quieter voice.
+     * Segments pair by the offset of the runtime that wrote them, and two
+     * segments of one turn read together. */
+    assert(view_has_text(detail, @"We should ship the beta next week."));
+    assert(view_has_text(detail, @"I need to test the rollback first."));
+    NSTextField *firstItalian = (NSTextField *)view_with_identifier(detail, @"turnTranslation:0");
+    NSTextField *rollbackItalian = (NSTextField *)view_with_identifier(detail, @"turnTranslation:1");
+    assert(firstItalian && [firstItalian.stringValue isEqual:@"Dovremmo rilasciare la beta la prossima settimana."]);
+    assert(rollbackItalian && [rollbackItalian.stringValue isEqual:@"Devo prima testare il rollback. E provo il piano B."]);
+    assert(firstItalian.font.pointSize < [AscoltoTheme bodyFont].pointSize);
+    __block NSColor *translationInk = nil;
+    [window.appearance performAsCurrentDrawingAppearance:^{
+      translationInk = [firstItalian.textColor colorUsingColorSpace:NSColorSpace.deviceRGBColorSpace];
+    }];
+    /* The translation is the quieter voice under the original, as on the board. */
+    assert(fabs(translationInk.redComponent - 100.0 / 255.0) < 0.02 &&
+           fabs(translationInk.greenComponent - 118.0 / 255.0) < 0.02 &&
+           fabs(translationInk.blueComponent - 109.0 / 255.0) < 0.02);
+    for (NSInteger index = 0; index < 5; index++)
+      assert(view_with_identifier(detail, [NSString stringWithFormat:@"turnTranslation:%ld", (long)index]));
+    assert(view_has_text(detail, @"Prendiamo una decisione entro venerdì."));
+    assert(view_has_text(detail, @"Posso inviare la demo al cliente martedì."));
+    assert(view_has_text(detail, @"Perfetto, fissiamolo."));
+    assert(!view_has_text(detail, @"Questa frase non ha un turno."));
+    [window.contentView layoutSubtreeIfNeeded];
+    [calls.view layoutSubtreeIfNeeded];
+    CGFloat bothHeight = NSHeight(((NSView *)view_with_identifier(detail, @"turnRow:1")).frame);
+    write_detail_preview(mainWindow, window, @"call-detail-transcript-both.png", previews);
+
+    /* Italiano: only the translation, on one compact line per turn. */
+    [italianButton performClick:nil];
+    pump_run_loop(0.1);
+    assert([[calls valueForKey:@"translationMode"] integerValue] == 2);
+    assert(!view_has_text(detail, @"We should ship the beta next week."));
+    assert(!view_has_text(detail, @"I need to test the rollback first."));
+    assert(view_has_text(detail, @"Dovremmo rilasciare la beta la prossima settimana."));
+    assert(view_has_text(detail, @"Devo prima testare il rollback. E provo il piano B."));
+    assert(!view_with_identifier(detail, @"turnTranslation:0"));
+    italianButton = (NSButton *)view_with_identifier(detail, @"translationMode:2");
+    assert([italianButton.accessibilityValue isEqual:@"Selezionato"]);
+    [window.contentView layoutSubtreeIfNeeded];
+    [calls.view layoutSubtreeIfNeeded];
+    assert(NSHeight(((NSView *)view_with_identifier(detail, @"turnRow:1")).frame) < bothHeight - 12);
+    write_detail_preview(mainWindow, window, @"call-detail-transcript-italian.png", previews);
+
+    /* Originale: the English words alone, compact again. */
+    [(NSButton *)view_with_identifier(detail, @"translationMode:0") performClick:nil];
+    pump_run_loop(0.1);
+    assert([[calls valueForKey:@"translationMode"] integerValue] == 0);
+    assert(view_has_text(detail, @"We should ship the beta next week."));
+    assert(!view_has_text(detail, @"Dovremmo rilasciare la beta la prossima settimana."));
+    assert(!view_has_text(detail, @"Devo prima testare il rollback. E provo il piano B."));
+    assert(!view_with_identifier(detail, @"turnTranslation:1"));
+    write_detail_preview(mainWindow, window, @"call-detail-transcript-original.png", previews);
+
+    /* The microphone turn keeps its original: translation covers the others. */
+    [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+    open_detail_card(calls, mic_session);
+    pump_run_loop(0.6);
+    click_tab(detail, @"detailTabTranscript");
+    assert(view_with_identifier(detail, @"translationSelector"));
+    /* No kept audio: the quiet note shares the row with the selector. */
+    NSTextField *note = (NSTextField *)view_with_identifier(detail, @"transcriptAudioStatus");
+    assert(note && [note.stringValue isEqual:@"Audio non conservato"]);
+    [(NSButton *)view_with_identifier(detail, @"translationMode:2") performClick:nil];
+    pump_run_loop(0.1);
+    assert(view_has_text(detail, @"I added the call notes myself."));
+    assert(view_has_text(detail, @"Grazie, le rivedrò."));
+    assert(!view_has_text(detail, @"Questa traduzione non deve comparire."));
+    assert(!view_has_text(detail, @"Nessun turno qui."));
+    write_detail_preview(mainWindow, window, @"call-detail-transcript-mic-turn.png", previews);
+
+    [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+    assert([calls valueForKey:@"player"] == nil);
+  }];
+}
+
+/* Ticket 06: the artifact says where each runtime sat on the recording, so a
+ * call translated from half-way still places its segments on the right turns.
+ * At session start the offset is zero; the file is appended to on every start. */
+static void verify_live_translation_offset(ascolto_live_app_t *app, const char *directory) {
+  NSString *folder = [@(directory) stringByAppendingPathComponent:@"offset-call"];
+  assert([NSFileManager.defaultManager createDirectoryAtPath:folder
+          withIntermediateDirectories:YES attributes:nil error:NULL]);
+  char saved_md[sizeof(app->files.md_path)];
+  snprintf(saved_md, sizeof(saved_md), "%s", app->files.md_path);
+  snprintf(app->files.md_path, sizeof(app->files.md_path), "%s/transcript.md",
+           folder.fileSystemRepresentation);
+
+  app->state = ASCOLTO_STATE_IDLE;
+  ascolto_live_runtime_t *runtime = ascolto_live_runtime_start(app);
+  assert(runtime);
+  ascolto_live_runtime_stop(runtime);
+
+  app->state = ASCOLTO_STATE_RECORDING;
+  app->sys_chunks.total_samples_processed = 30 * ASCOLTO_SAMPLE_RATE;
+  app->pending_audio_count[ASCOLTO_CHANNEL_SYS] = 160;
+  runtime = ascolto_live_runtime_start(app);
+  assert(runtime);
+  ascolto_live_runtime_stop(runtime);
+  app->pending_audio_count[ASCOLTO_CHANNEL_SYS] = 0;
+  app->sys_chunks.total_samples_processed = 60 * ASCOLTO_SAMPLE_RATE;
+  runtime = ascolto_live_runtime_start(app);
+  assert(runtime);
+  ascolto_live_runtime_stop(runtime);
+
+  NSString *jsonl = [folder stringByAppendingPathComponent:@"Live-translation/live-translation.jsonl"];
+  NSString *text = [NSString stringWithContentsOfFile:jsonl encoding:NSUTF8StringEncoding error:NULL];
+  assert(text.length);
+  NSMutableArray<NSNumber *> *offsets = [NSMutableArray array];
+  for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+    if (![line containsString:@"live_translation_start"]) continue;
+    NSDictionary *entry = [NSJSONSerialization JSONObjectWithData:[line dataUsingEncoding:NSUTF8StringEncoding]
+                                                          options:0 error:NULL];
+    assert([entry isKindOfClass:NSDictionary.class]);
+    id offset = entry[@"start_offset_s"];
+    assert([offset isKindOfClass:NSNumber.class]);
+    [offsets addObject:offset];
+  }
+  assert(offsets.count == 3);
+  assert(fabs(offsets[0].doubleValue) < 0.001);
+  assert(fabs(offsets[1].doubleValue - 30.01) < 0.001);
+  assert(fabs(offsets[2].doubleValue - 60.0) < 0.001);
+
+  app->state = ASCOLTO_STATE_IDLE;
+  app->sys_chunks.total_samples_processed = 0;
+  snprintf(app->files.md_path, sizeof(app->files.md_path), "%s", saved_md);
+}
+
 /* Ticket 04: header, Summary, Activity and the Dettagli column on the real
  * window. Regeneration uses the real worker; no provider is connected, so it
  * stops before any network request. */
@@ -1613,6 +1948,9 @@ int main(int argc, const char **argv) {
         int64_t detail_session = seed_detail_call(directory, &files_session);
         /* Ticket 13's own call: a transcript taller than its pane. */
         int64_t player_session = seed_player_call(directory);
+        /* Ticket 06's translated call and its microphone-only companion. */
+        int64_t mic_session = 0;
+        int64_t translation_session = seed_translation_call(directory, &mic_session);
         [calls reload];
         pump_run_loop(0.8);
         original.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
@@ -1621,7 +1959,12 @@ int main(int argc, const char **argv) {
           verify_call_detail(mainWindow, calls, previewDirectory, detail_session, files_session);
           /* Ticket 13: audio player, highlight follow and the way back. */
           verify_audio_player(mainWindow, calls, previewDirectory, detail_session, player_session);
+          /* Ticket 06: translation in the Transcript tab. */
+          verify_translation_tab(mainWindow, calls, previewDirectory, translation_session,
+                                 mic_session, detail_session);
         }];
+        /* Ticket 06: each runtime records where it sat on the recording. */
+        verify_live_translation_offset(&app, directory);
       }
       AscoltoSetUILanguagePreference(@"system");
       [mainWindow stopActivityRefresh];
@@ -1659,6 +2002,11 @@ int main(int argc, const char **argv) {
          "is highlighted and kept in view, scrolling away stops the follow and "
          "\"Torna al punto in ascolto\" returns PASS; build/history-previews/"
          "call-detail-transcript-playing.png and -scrolled.png written");
+    puts("Transcript translation: Originale/Entrambi/Italiano only for a "
+         "translated call, the Italian under the original, compact "
+         "single-language turns and the approved Others pairing rule with the "
+         "runtime's recording offset PASS; build/history-previews/"
+         "call-detail-transcript-{original,both,italian,mic-turn}.png written");
     puts("Live panel: Altri, large translation, follow/return, missing "
          "language settings link and passive focus PASS");
     puts("Live panel search: magnifier focus hand-off, count/arrows over "

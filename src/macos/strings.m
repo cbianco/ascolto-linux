@@ -264,6 +264,10 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"No saved files": @"Nessun file salvato",
             @"No transcript for this call yet.": @"Nessuna trascrizione per questa call.",
             @"Audio not kept": @"Audio non conservato",
+            /* Transcript language selector */
+            @"Original": @"Originale",
+            @"Both": @"Entrambi",
+            @"Selected": @"Selezionato",
             /* Transcript audio player */
             @"Play": @"Riproduci",
             @"10 seconds back": @"10 secondi indietro",

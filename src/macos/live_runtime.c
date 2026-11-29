@@ -22,7 +22,20 @@ struct ascolto_live_runtime {
     FILE *jsonl;
     FILE *md;
     int turns;
+    /* Recording time the runtime started at. Its own segment times count from
+       the first sample it saw, so a reader needs this to place them. */
+    double timeline_offset_s;
 };
+
+/* The runtime can start at session start or mid-call. At session start the
+ * chunkers are reset after this runs, so the offset is zero; mid-call it is the
+ * call audio already captured, which the runtime never sees. */
+static double recording_offset_s(const ascolto_live_app_t *app) {
+    if (!app || app->state != ASCOLTO_STATE_RECORDING) return 0.0;
+    int64_t samples = app->sys_chunks.total_samples_processed +
+                      app->pending_audio_count[ASCOLTO_CHANNEL_SYS];
+    return samples > 0 ? (double)samples / ASCOLTO_SAMPLE_RATE : 0.0;
+}
 
 static void set_status(ascolto_live_runtime_t *runtime, const char *status) {
     if (!runtime) return;
@@ -83,7 +96,8 @@ static void write_start(ascolto_live_runtime_t *runtime) {
     if (ensure_artifact(runtime)) return;
     fprintf(runtime->jsonl, "{\"event\":\"live_translation_start\",\"provisional\":true,"
             "\"source_language\":\"auto\",\"target_language\":\"it\","
-            "\"model\":\"%s\"}\n", runtime->translator ? "apple" : "unavailable");
+            "\"start_offset_s\":%.3f,\"model\":\"%s\"}\n",
+            runtime->timeline_offset_s, runtime->translator ? "apple" : "unavailable");
     fflush(runtime->jsonl);
 }
 
@@ -194,6 +208,7 @@ ascolto_live_runtime_t *ascolto_live_runtime_start(ascolto_live_app_t *app) {
     ascolto_live_runtime_t *runtime = calloc(1, sizeof(*runtime));
     if (!runtime) return NULL;
     runtime->app = app;
+    runtime->timeline_offset_s = recording_offset_s(app);
     snprintf(runtime->language, sizeof(runtime->language), "%s",
              app->config.language[0] ? app->config.language : "auto");
     ascolto_config_load_keywords(&app->config, runtime->keywords, sizeof(runtime->keywords));

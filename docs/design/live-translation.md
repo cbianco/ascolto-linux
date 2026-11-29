@@ -32,6 +32,16 @@ Bergamot fallback are not implemented yet.
 - The live artifact is created when the feature is enabled, even before the
   first turn: `<call>/Live-translation/live-translation.jsonl` and
   `live-translation.md`. One file per call. Pause/resume events document gaps.
+- `start_s`/`end_s` count from the start of the live runtime, not of the
+  recording. Every `live_translation_start` event therefore carries
+  `start_offset_s`, the runtime's offset on the recording timeline, and the
+  reader applies it to the segments that follow. Turning translation on
+  mid-call, or off and on again, appends another start event to the same file;
+  events written before the field existed read as offset 0.
+- The call detail's **Trascrizione** tab reads the same artifact: for a
+  translated call it offers Originale, Entrambi and Italiano, and a translated
+  segment joins the canonical turn of the Others it overlaps most. A segment
+  over no such turn is not shown, while the artifact keeps it.
 - The artifact contains the original text, translation, detected language,
   engine, per-turn speaker label and translation status. A `translation_pending`
   or `translation_unavailable` status is explicit; empty text is never invented.
