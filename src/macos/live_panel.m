@@ -1107,7 +1107,11 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     NSString* label = paused ? ASTR(@"Continue") : ASTR(@"Pause");
     _pauseButton.toolTip = label;
     [_pauseButton setAccessibilityLabel:label];
-    _pauseButton.enabled = snapshot->state != ASCOLTO_STATE_STOPPING;
+    /* Pause and Stop act on an open call; with none they are removed from use
+       instead of pressing into a no-op. */
+    BOOL live = snapshot->state == ASCOLTO_STATE_RECORDING;
+    _pauseButton.enabled = live;
+    _stopButton.enabled = live;
 }
 
 - (NSString*)stateTextForSnapshot:(const ascolto_live_snapshot_t*)snapshot {
