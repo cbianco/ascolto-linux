@@ -776,9 +776,11 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
     if (wide < 100) wide = 584;
     
     int selBits = ascolto_nemotron_bits(snapshot.selected);
+    /* The active model only seeds the first render: a redraw must not pull the
+       precision selector back to it while the user browses the other package. */
     if (selBits) {
         _showExperimental = YES;
-        _nemotronBits = selBits;
+        if (!_nemotronBits) _nemotronBits = selBits;
     }
     if (_nemotronBits && !_showExperimental) {
         _showExperimental = YES;
@@ -860,7 +862,9 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
             cancelBtn.accessibilityLabel = [NSString stringWithFormat:@"%@: %@", ASTR(@"Cancel"), displayName];
             cancelBtn.frame = NSMakeRect(wide - 18 - 74, y + 18, 74, 32);
             [_localRows addSubview:cancelBtn];
-        } else if (model->state == ASCOLTO_MODEL_READY) {
+        } else if (model->state == ASCOLTO_MODEL_READY || (model->state == ASCOLTO_MODEL_INCLUDED && !isSelected)) {
+            /* The bundled engine ships inside the app: it is usable without a
+               download, so it must offer Use like a ready optional one. */
             AscoltoButton* useBtn = [AscoltoButton title:ASTR(@"Use") style:AscoltoButtonStylePrimary target:self action:@selector(localModelAction:)];
             useBtn.identifier = [NSString stringWithFormat:@"use:%s", model->id];
             useBtn.accessibilityLabel = [NSString stringWithFormat:@"%@: %@", ASTR(@"Use"), displayName];
@@ -869,6 +873,9 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
             
             AscoltoButton* removeBtn = [AscoltoButton title:ASTR(@"Remove") style:AscoltoButtonStylePlain target:self action:@selector(localModelAction:)];
             removeBtn.identifier = [NSString stringWithFormat:@"remove:%s", model->id];
+            /* The bundled engine is not removable. */
+            removeBtn.hidden = model->state == ASCOLTO_MODEL_INCLUDED;
+            removeBtn.enabled = model->state != ASCOLTO_MODEL_INCLUDED;
             removeBtn.accessibilityLabel = [NSString stringWithFormat:@"%@: %@", ASTR(@"Remove"), displayName];
             removeBtn.frame = NSMakeRect(wide - 18 - 84, y + 18, 84, 32);
             [_localRows addSubview:removeBtn];

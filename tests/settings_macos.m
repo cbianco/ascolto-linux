@@ -425,6 +425,16 @@ static void verifyTranscriptionSettings(AscoltoSettingsWindow *controller, NSStr
     NSButton *removeBtn = (NSButton *)viewWithIdentifier(sheetView, @"remove:qwen3-asr-1.7b");
     NSCAssert(useBtn && removeBtn && [useBtn.title isEqual:@"Usa"] && [removeBtn.title isEqual:@"Rimuovi"],
               @"State 4: Ready with use and remove is shown");
+    /* The bundled engine ships with the app: switching back to it needs no
+       download, and it is not removable. */
+    modelsPtr->selected[0] = '\0';
+    modelsPtr->models[0].selected = NO;
+    modelsPtr->models[1].selected = YES;
+    [controller performSelector:@selector(renderLocalModels)];
+    NSButton *bundledUse = (NSButton *)viewWithIdentifier(sheetView, @"use:whistle");
+    NSButton *bundledRemove = (NSButton *)viewWithIdentifier(sheetView, @"remove:whistle");
+    NSCAssert(bundledUse && !bundledUse.hidden, @"The bundled engine offers Use when it is not selected");
+    NSCAssert(!bundledRemove || bundledRemove.hidden, @"The bundled engine is not offered for removal");
 
     /* Acceptance Criterion 2: Experimental models grouped separately */
     NSCAssert(containsLabel(sheetView, @"Modelli sperimentali (da 36 GB)"),

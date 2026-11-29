@@ -534,9 +534,12 @@ static NSString* menu_text(const char* text) {
             NSMutableDictionary* values = [owner.settingsMenus mutableCopy];
             values[@"localModelAction"] = ^(NSString* action, NSString* model) {
                 [owner performSessionAction:^(ascolto_live_app_t* app) {
+                    /* Cancel was falling through to download, starting a second
+                       transfer instead of stopping the first. */
                     if ([action isEqual:@"use"]) ascolto_local_models_select(app->local_models, model.UTF8String);
                     else if ([action isEqual:@"remove"]) ascolto_local_models_remove(app->local_models, model.UTF8String);
-                    else ascolto_local_models_download(app->local_models, model.UTF8String);
+                    else if ([action isEqual:@"cancel"]) ascolto_local_models_cancel(app->local_models, model.UTF8String);
+                    else if ([action isEqual:@"download"]) ascolto_local_models_download(app->local_models, model.UTF8String);
                 }];
             };
             values[@"localModels"] = [NSValue valueWithPointer:owner.app->local_models];
