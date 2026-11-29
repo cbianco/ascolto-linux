@@ -185,6 +185,13 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"Summary language": @"Lingua del riassunto",
             @"Summarize automatically": @"Riassumi automaticamente",
             @"At the end of every call": @"Alla fine di ogni call",
+            @"Keep the panel out of screen captures": @"Tieni il pannello fuori dalle catture dello schermo",
+            @"Some capture tools ignore this window flag. Close the panel before sharing anything sensitive.":
+                @"Alcuni strumenti di cattura ignorano questo flag di finestra. Chiudi il pannello prima di condividere qualcosa di riservato.",
+            @"Keep the live panel out of screen captures when the system allows it":
+                @"Tieni il pannello live fuori dalle catture quando il sistema lo consente",
+            @"Runs on your Mac. Downloads only on request. Free space unavailable.":
+                @"Gira sul tuo Mac. Scarica solo su richiesta. Spazio libero non disponibile.",
             @"Automatic summaries use %@": @"I riassunti automatici usano %@",
             @"No provider is selected for automatic summaries": @"Nessun provider selezionato per i riassunti automatici",
             @"Disconnect %@?": @"Disconnettere %@?",

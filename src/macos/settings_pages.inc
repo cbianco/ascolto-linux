@@ -339,9 +339,11 @@ static const CGFloat MainWidth = 468, SideWidth = 256, CardPad = 20;
     hideSwitch.target = self;
     hideSwitch.action = @selector(togglePanelDefaults:);
     hideSwitch.identifier = @"livePanelHideOnShare";
-    hideSwitch.accessibilityLabel = ASTR(@"Hide during screen sharing");
+    hideSwitch.accessibilityLabel = ASTR(@"Keep the live panel out of screen captures when the system allows it");
     [hideSwitch sizeToFit];
-    y = [self transcriptionRow:ASTR(@"Hide during screen sharing") note:nil detail:NULL control:hideSwitch in:card2 y:y];
+    y = [self transcriptionRow:ASTR(@"Keep the panel out of screen captures")
+                          note:ASTR(@"Some capture tools ignore this window flag. Close the panel before sharing anything sensitive.")
+                        detail:NULL control:hideSwitch in:card2 y:y];
     [self rowRuleIn:card2 y:y];
 
     NSSwitch* stayOpenSwitch = [[NSSwitch alloc] initWithFrame:NSZeroRect];

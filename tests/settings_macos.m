@@ -679,7 +679,8 @@ static void verifyTranslationSettings(AscoltoSettingsWindow *controller, NSStrin
     NSCAssert(containsLabel(page, @"Pannello live") &&
               containsLabel(page, @"Dimensione del testo") &&
               containsLabel(page, @"Piccolo") && containsLabel(page, @"Medio") && containsLabel(page, @"Grande") &&
-              containsLabel(page, @"Nascondi durante la condivisione schermo") &&
+              containsLabel(page, @"Tieni il pannello fuori dalle catture dello schermo") &&
+              containsLabel(page, @"Alcuni strumenti di cattura ignorano questo flag di finestra. Chiudi il pannello prima di condividere qualcosa di riservato.") &&
               containsLabel(page, @"Resta aperto dopo lo stop") &&
               containsLabel(page, @"Scorciatoia") && containsLabel(page, @"⌥⌘L"),
               @"Live panel group holds size, sharing, stay open, and shortcut");

@@ -714,9 +714,12 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
     ascolto_local_models_snapshot([self localModels], &snapshot);
     NSData* fixture = _options()[@"localModelsFixture"];
     if (fixture.length == sizeof(snapshot)) memcpy(&snapshot, fixture.bytes, sizeof(snapshot));
+    /* Report what the volume says, or that it is unknown: a placeholder number
+       would read as measured free space. */
     uint64_t freeGB = (uint64_t)round(snapshot.available_bytes / 1e9);
-    if (freeGB == 0) freeGB = 32;
-    NSString* subText = [NSString stringWithFormat:ASTR(@"Runs on your Mac. Downloads only on request. %lld GB free."), (long long)freeGB];
+    NSString* subText = snapshot.available_bytes == 0 || freeGB == 0
+        ? ASTR(@"Runs on your Mac. Downloads only on request. Free space unavailable.")
+        : [NSString stringWithFormat:ASTR(@"Runs on your Mac. Downloads only on request. %lld GB free."), (long long)freeGB];
     NSTextField* subtitle = [NSTextField labelWithString:subText];
     subtitle.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightRegular];
     subtitle.textColor = AscoltoTheme.muted;

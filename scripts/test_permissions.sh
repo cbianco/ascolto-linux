@@ -73,8 +73,15 @@ check_request() {
 microphone_state=$(sed -n 's/.*microphone-state=\([0-9]*\).*/\1/p' "$directory/stdout.log" | tail -1)
 audio_state=$(sed -n 's/.*audio-state=\([0-9]*\).*/\1/p' "$directory/stdout.log" | tail -1)
 
+# ASCOLTO_PERMISSION_GRANTED is 2; 3 is restricted and must never pass.
 granted() {
-    [[ "${1:-}" == "3" ]]
+    case "${1:-}" in
+        2) return 0 ;;
+        0) echo "[permissions] state 0: not determined, the system did not decide" >&2 ; return 1 ;;
+        1) echo "[permissions] state 1: denied" >&2 ; return 1 ;;
+        3) echo "[permissions] state 3: restricted" >&2 ; return 1 ;;
+        *) echo "[permissions] unknown state '${1:-}'" >&2 ; return 1 ;;
+    esac
 }
 
 check_permission() {
