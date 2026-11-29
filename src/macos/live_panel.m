@@ -259,6 +259,9 @@ static NSAttributedString* live_search_attributed(NSString* text, NSFont* font, 
 @property (nonatomic, assign) CGFloat cornerRadius;
 @end
 @implementation AscoltoPanelButton
+/* NSButton reserves bezel margins around its alignment rect; these buttons draw
+ * their own shape, so the constrained size must be the drawn size. */
+- (NSEdgeInsets)alignmentRectInsets { return NSEdgeInsetsZero; }
 - (void)drawRect:(NSRect)dirtyRect {
     NSRect bounds = NSInsetRect(self.bounds, 0.5, 0.5);
     NSBezierPath* path = [NSBezierPath bezierPathWithRoundedRect:bounds

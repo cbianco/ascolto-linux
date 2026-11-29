@@ -374,6 +374,13 @@ static int64_t seed_calls(const char *directory, int64_t *week_session) {
   return version;
 }
 
+/* Round controls must be drawn as circles, not as the bezel-padded frame. */
+static void assert_round(NSView *button) {
+  assert(button);
+  [button.superview layoutSubtreeIfNeeded];
+  assert(fabs(NSWidth(button.frame) - NSHeight(button.frame)) < 0.5);
+}
+
 static NSView *view_with_identifier(NSView *view, NSString *identifier) {
   if ([view.identifier isEqual:identifier])
     return view;
@@ -637,6 +644,8 @@ static void verify_recording_card(AscoltoSettingsWindow *mainWindow,
   /* One call, one card: the archive row waits until the session ends. */
   assert(!detail_card_for(calls, session));
   NSButton *pause = (NSButton *)view_with_identifier(card, @"recordingPause");
+  assert_round(pause);
+  assert_round(view_with_identifier(card, @"recordingStop"));
   NSButton *stop = (NSButton *)view_with_identifier(card, @"recordingStop");
   assert(pause && pause.toolTip.length && pause.accessibilityLabel.length);
   assert(stop && stop.toolTip.length && stop.accessibilityLabel.length);
@@ -887,6 +896,7 @@ static void verify_audio_player(AscoltoSettingsWindow *mainWindow,
     assert(bar && scroll);
 
     NSButton *play = (NSButton *)view_with_identifier(detail, @"audioPlay");
+    assert_round(play);
     NSButton *back = (NSButton *)view_with_identifier(detail, @"audioBack");
     NSButton *forward = (NSButton *)view_with_identifier(detail, @"audioForward");
     NSButton *speed = (NSButton *)view_with_identifier(detail, @"audioSpeed");
@@ -1491,6 +1501,7 @@ static void verify_rename_and_delete(AscoltoSettingsWindow *mainWindow,
   pump_run_loop(0.6);
   NSButton *rename = (NSButton *)view_with_identifier(detail, @"detailRename");
   NSButton *remove = (NSButton *)view_with_identifier(detail, @"detailDelete");
+  assert_round(remove);
   assert(rename && rename.toolTip.length && rename.accessibilityLabel.length);
   assert(remove && remove.toolTip.length && remove.accessibilityLabel.length);
 
@@ -2634,6 +2645,8 @@ static void verify_live_panel(AscoltoMenuController *controller,
   NSView *header = [live valueForKey:@"header"], *footer = [live valueForKey:@"footer"];
   NSButton *pause = (NSButton *)view_with_identifier(content, @"livePause");
   NSButton *stop = (NSButton *)view_with_identifier(content, @"liveStop");
+  assert_round(pause);
+  assert_round(stop);
   NSButton *close = (NSButton *)view_with_identifier(content, @"liveClose");
   assert(pause.superview == footer && stop.superview == footer && close.superview == header);
   assert(pause.toolTip.length && pause.accessibilityLabel.length);

@@ -189,6 +189,9 @@ static NSImage* verticalEllipsisImage(void) {
 @end
 
 @implementation AscoltoIconButton
+/* NSButton reserves bezel margins around its alignment rect; these buttons draw
+ * their own shape, so the constrained size must be the drawn size. */
+- (NSEdgeInsets)alignmentRectInsets { return NSEdgeInsetsZero; }
 + (instancetype)symbol:(NSString*)symbol accessibilityLabel:(NSString*)label target:(id)target action:(SEL)action {
     AscoltoIconButton* button = [AscoltoIconButton buttonWithTitle:@"" target:target action:action];
     button.bordered = NO;
@@ -267,6 +270,9 @@ static NSString* ascolto_initial(NSString* name) {
 @property (nonatomic, assign) CGFloat cornerRadius;
 @end
 @implementation AscoltoRecordingButton
+/* NSButton reserves bezel margins around its alignment rect; these buttons draw
+ * their own shape, so the constrained size must be the drawn size. */
+- (NSEdgeInsets)alignmentRectInsets { return NSEdgeInsetsZero; }
 - (void)drawRect:(NSRect)dirtyRect {
     NSBezierPath* path = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5)
                                                          xRadius:self.cornerRadius yRadius:self.cornerRadius];
