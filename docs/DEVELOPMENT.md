@@ -80,7 +80,13 @@ original, a call without live translation, the audio player while playing and
 the list scrolled away from the playing turn. `call-detail-rename.png` shows the
 in-place title editor and `call-detail-delete.png` the delete confirmation over
 the dimmed window; the suite deletes its own fixture call through the real Trash
-and removes it afterwards. The suite runs with
+and removes it afterwards. `call-detail-transcript-cloud.png` shows
+**Ritrascrivi nel cloud** with cloud transcription configured,
+`call-detail-cloud-confirmation.png` the confirmation that names the audio,
+the provider and the model, and `call-detail-transcript-cloud-result.png` the
+result on the same call. The upload never runs in tests: the confirmation is
+opened and cancelled, and a finished run is represented by the worker's real
+output files and artifact rows. The suite runs with
 `ASCOLTO_SILENT_AUDIO=1`: the player keeps its real timeline on the wall clock
 but never opens an audio device, so the tests make no sound.
 See [LOCAL_STT.md](LOCAL_STT.md) for opt-in native runtime and production-pipeline

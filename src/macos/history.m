@@ -174,6 +174,41 @@ static NSString* column(sqlite3_stmt* statement, int index) {
     return text ? [NSString stringWithUTF8String:(const char*)text] : nil;
 }
 
+/* The optional cloud transcription writes one record per request beside the
+ * local transcript. It belongs to this same call, so the detail reads it as a
+ * second reading of the recording instead of a new call. */
+static NSArray<AscoltoCallTurn*>* load_cloud_turns(NSString* path, NSString** model) {
+    NSMutableArray<AscoltoCallTurn*>* turns = [NSMutableArray array];
+    NSString* text = read_bounded_text(path, 4 * 1024 * 1024);
+    if (!text.length) return turns;
+    for (NSString* line in [text componentsSeparatedByString:@"\n"]) {
+        NSData* data = [line dataUsingEncoding:NSUTF8StringEncoding];
+        if (!data.length) continue;
+        id object = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+        if (![object isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary* entry = object;
+        NSString* event = [entry[@"event"] isKindOfClass:NSString.class] ? entry[@"event"] : nil;
+        if (![event isEqual:@"cloud_transcription"]) continue;
+        NSString* body = [entry[@"text"] isKindOfClass:NSString.class]
+            ? [(NSString*)entry[@"text"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : nil;
+        id start = entry[@"start_s"], end = entry[@"end_s"];
+        if (!body.length || ![start isKindOfClass:NSNumber.class] || ![end isKindOfClass:NSNumber.class]) continue;
+        AscoltoCallTurn* turn = [AscoltoCallTurn new];
+        turn.channel = [entry[@"channel"] isKindOfClass:NSString.class] ? entry[@"channel"] : @"";
+        NSString* speaker = [entry[@"speaker"] isKindOfClass:NSString.class] ? entry[@"speaker"] : @"";
+        turn.speakerLabel = speaker.length ? speaker : turn.channel;
+        turn.others = [turn.channel caseInsensitiveCompare:@"SYS"] == NSOrderedSame;
+        turn.startMS = (int64_t)llround([start doubleValue] * 1000.0);
+        turn.endMS = (int64_t)llround([end doubleValue] * 1000.0);
+        turn.text = body;
+        if (!(*model).length && [entry[@"model"] isKindOfClass:NSString.class]) *model = entry[@"model"];
+        [turns addObject:turn];
+        /* A very long call cannot make the detail unbounded. */
+        if (turns.count >= 20000) break;
+    }
+    return turns;
+}
+
 static void load_calls(NSString* config, NSInteger limit, void (^completion)(NSArray<AscoltoCallRecord*>*)) {
     NSMutableArray<AscoltoCallRecord*>* records = [NSMutableArray array];
     /* The list now shares the archive with rename and delete, so its connection
@@ -255,9 +290,30 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
     detail.localTranscriptionModelID = @"";
     detail.localTranscriptionError = @"";
     detail.localTranscriptionLanguage = @"";
+    detail.cloudTranscriptionProvider = @"";
+    detail.cloudTranscriptionModelID = @"";
+    detail.cloudResultModel = @"";
+    detail.cloudTurns = @[];
     sqlite3* db = open_history_database(config);
     if (db) {
         sqlite3_stmt* statement = NULL;
+        /* The per-call cloud action needs a saved selection and the explicit
+         * upload consent, both of which live in the transcription row. */
+        const char* cloudPreferences =
+            "SELECT p.cloud_audio_opt_in,coalesce(pr.display_name,''),coalesce(p.model_id,'')"
+            " FROM transcription_preferences p"
+            " LEFT JOIN ai_connections c ON c.id=p.connection_id"
+            " LEFT JOIN providers pr ON pr.code=c.provider_code"
+            " WHERE p.id=1";
+        if (sqlite3_prepare_v2(db, cloudPreferences, -1, &statement, NULL) == SQLITE_OK) {
+            if (sqlite3_step(statement) == SQLITE_ROW) {
+                detail.cloudTranscriptionAllowed = sqlite3_column_int(statement, 0) != 0;
+                detail.cloudTranscriptionProvider = column(statement, 1) ?: @"";
+                detail.cloudTranscriptionModelID = column(statement, 2) ?: @"";
+            }
+            sqlite3_finalize(statement);
+        }
+        statement = NULL;
         const char* sql =
             "SELECT coalesce(nullif(json_extract(s.metadata_json,'$.local_model'),''),"
             " (SELECT nullif(json_extract(u.metadata_json,'$.local_model'),'') FROM utterances u"
@@ -365,6 +421,15 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
             sqlite3_finalize(statement);
         }
         detail.artifacts = artifacts;
+        /* A completed cloud transcription registers its files on this same
+         * session; render them under the canonical turns. */
+        NSString* cloudJSONL = artifacts[@"cloud_jsonl"];
+        if (cloudJSONL.length && [NSFileManager.defaultManager isReadableFileAtPath:cloudJSONL]) {
+            NSString* model = @"";
+            NSArray<AscoltoCallTurn*>* cloudTurns = load_cloud_turns(cloudJSONL, &model);
+            detail.cloudTurns = cloudTurns;
+            detail.cloudResultModel = model;
+        }
         /* Re-transcription needs the kept stereo archive itself: an imported
          * channel file is audio to hear but not an M4A to decode again. */
         NSString* keptAudio = artifacts[@"audio_m4a"];

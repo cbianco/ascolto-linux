@@ -936,6 +936,11 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 @property (nonatomic, strong) AscoltoRecordingCardView* recordingCard;
 @property (nonatomic, assign) BOOL recordingLive;
 @property (nonatomic, assign) BOOL stopConfirming;
+/* Optional cloud retranscription of the open call: the confirmation over the
+ * window, then the worker that uploads the saved audio. */
+@property (nonatomic, strong) NSView* cloudOverlay;
+@property (nonatomic, strong) NSTask* cloudTask;
+@property (nonatomic, assign) BOOL cloudRunning;
 @end
 
 @implementation AscoltoCallsViewController
@@ -982,6 +987,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [self.setupTimer invalidate];
     self.setupTimer = nil;
     [self dismissDeleteConfirmation];
+    [self dismissCloudConfirmation];
     [self dismissSpeakerEditor];
     self.recordingCard = nil;
     self.recordingLive = NO;
@@ -993,6 +999,10 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     self.summaryTask = nil;
     self.summaryRunning = NO;
     if (task.running) [task terminate];
+    NSTask* cloud = self.cloudTask;
+    self.cloudTask = nil;
+    self.cloudRunning = NO;
+    if (cloud.running) [cloud terminate];
     /* Closing the window ends an uncommitted audio preparation only: a job
      * already in the queue keeps running. */
     self.transcriptionPreparation.cancelled = YES;
@@ -1741,13 +1751,14 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
                 [stack.widthAnchor constraintEqualToAnchor:row.widthAnchor].active = YES;
                 previous = row;
             }
-            return;
+        } else {
+            /* Imported archives without committed rows still show their Markdown. */
+            NSString* text = self.detail.transcriptMarkdown ?: @"";
+            if (!text.length) text = ASTR(@"No transcript for this call yet.");
+            if (previous) [stack setCustomSpacing:18 afterView:previous];
+            previous = [self detailLabel:text toStack:stack font:[AscoltoTheme bodyFont] color:AscoltoTheme.ink];
         }
-        /* Imported archives without committed rows still show their Markdown. */
-        NSString* text = self.detail.transcriptMarkdown ?: @"";
-        if (!text.length) text = ASTR(@"No transcript for this call yet.");
-        if (previous) [stack setCustomSpacing:18 afterView:previous];
-        [self detailLabel:text toStack:stack font:[AscoltoTheme bodyFont] color:AscoltoTheme.ink];
+        [self appendCloudTranscriptToStack:stack after:previous];
     }];
     card.identifier = @"transcriptTab";
     for (NSView* view in card.subviews)
@@ -1762,12 +1773,14 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     return card;
 }
 
-/* The tab's own row: the language selector for a translated call, and the quiet
- * note when no audio was kept. A rule closes it, as the board draws it. */
+/* The tab's own row: the language selector for a translated call, the cloud
+ * action when it is configured, and the quiet note when no audio was kept. A
+ * rule closes it, as the board draws it. */
 - (NSView*)transcriptHeader {
     BOOL translated = self.detail.translated && self.detail.turns.count;
     BOOL noAudio = ![self hasKeptAudio];
-    if (!translated && !noAudio) return nil;
+    BOOL cloud = [self cloudTranscriptionOffered];
+    if (!translated && !noAudio && !cloud && !self.cloudRunning) return nil;
     NSView* row = [[NSView alloc] initWithFrame:NSZeroRect];
     row.identifier = @"transcriptHeader";
     row.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1785,27 +1798,145 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
             [selector.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
         ]];
     }
-    NSTextField* status = nil;
-    if (noAudio) {
-        status = [AscoltoTheme label:ASTR(@"Audio not kept") font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
+    /* One trailing control: the cloud action, its own progress, or the note of
+     * a call whose audio was not kept. */
+    NSView* trailing = nil;
+    if (self.cloudRunning) {
+        NSTextField* status = [AscoltoTheme label:ASTR(@"Cloud transcription in progress…") font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
+        status.identifier = @"cloudStatus";
+        status.alignment = NSTextAlignmentRight;
+        status.translatesAutoresizingMaskIntoConstraints = NO;
+        trailing = status;
+    } else if (cloud) {
+        trailing = [self cloudTranscriptionButton];
+    } else if (noAudio) {
+        NSTextField* status = [AscoltoTheme label:ASTR(@"Audio not kept") font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
         status.identifier = @"transcriptAudioStatus";
         status.alignment = NSTextAlignmentRight;
         status.translatesAutoresizingMaskIntoConstraints = NO;
-        [row addSubview:status];
+        trailing = status;
+    }
+    if (trailing) {
+        [row addSubview:trailing];
         [constraints addObjectsFromArray:@[
-            [status.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
-            [status.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-            selector ? [status.leadingAnchor constraintGreaterThanOrEqualToAnchor:selector.trailingAnchor constant:12]
-                     : [status.leadingAnchor constraintGreaterThanOrEqualToAnchor:row.leadingAnchor],
+            [trailing.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+            [trailing.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+            selector ? [trailing.leadingAnchor constraintGreaterThanOrEqualToAnchor:selector.trailingAnchor constant:12]
+                     : [trailing.leadingAnchor constraintGreaterThanOrEqualToAnchor:row.leadingAnchor],
         ]];
         if (!selector) {
             [constraints addObjectsFromArray:@[
-                [status.topAnchor constraintEqualToAnchor:row.topAnchor],
-                [status.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
+                [trailing.topAnchor constraintEqualToAnchor:row.topAnchor],
+                [trailing.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
             ]];
         }
     }
     [NSLayoutConstraint activateConstraints:constraints];
+    return row;
+}
+
+/* Offered only for a finished call with kept audio while cloud transcription is
+ * enabled, and never twice at once. */
+- (BOOL)cloudTranscriptionOffered {
+    if (!self.selected || self.cloudRunning) return NO;
+    if (!self.detail.cloudTranscriptionAllowed || !self.detail.cloudTranscriptionProvider.length ||
+        !self.detail.cloudTranscriptionModelID.length) return NO;
+    if (![@[@"completed", @"failed"] containsObject:self.selected.machineState ?: @""]) return NO;
+    if ([self isRecordingCall:self.selected]) return NO;
+    return [self hasKeptAudio];
+}
+
+/* The board's capsule: the cloud symbol with its words, on the right of the
+ * transcript header. */
+- (NSView*)cloudTranscriptionButton {
+    NSString* title = ASTR(@"Retranscribe in the cloud");
+    AscoltoButton* button = [AscoltoButton title:title style:AscoltoButtonStylePlain
+                                          target:self action:@selector(confirmCloudRetranscription:)];
+    button.identifier = @"cloudRetranscribe";
+    button.toolTip = title;
+    button.accessibilityLabel = title;
+    button.image = [AscoltoTheme symbolNamed:@"icloud.and.arrow.up" pointSize:13 weight:NSFontWeightMedium]
+        ?: [AscoltoTheme symbolNamed:@"cloud" pointSize:13 weight:NSFontWeightMedium];
+    button.imagePosition = NSImageLeading;
+    button.imageScaling = NSImageScaleProportionallyDown;
+    button.contentTintColor = AscoltoTheme.ink;
+    button.layer.cornerRadius = 16;
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    CGFloat text = ceil([title sizeWithAttributes:@{NSFontAttributeName: [NSFont systemFontOfSize:13 weight:NSFontWeightMedium]}].width);
+    [NSLayoutConstraint activateConstraints:@[
+        [button.heightAnchor constraintEqualToConstant:32],
+        [button.widthAnchor constraintGreaterThanOrEqualToConstant:text + 46],
+    ]];
+    return button;
+}
+
+/* A completed cloud transcription is a second reading of this same call: it
+ * sits under the canonical turns, named by the model that produced it, and the
+ * local transcript stays where it was. */
+- (void)appendCloudTranscriptToStack:(NSStackView*)stack after:(NSView*)previous {
+    NSArray<AscoltoCallTurn*>* turns = self.detail.cloudTurns ?: @[];
+    if (!turns.count) return;
+    NSString* title = self.detail.cloudResultModel.length
+        ? [NSString stringWithFormat:@"%@ · %@", ASTR(@"Cloud transcription"), self.detail.cloudResultModel]
+        : ASTR(@"Cloud transcription");
+    NSTextField* heading = [AscoltoTheme label:title font:[AscoltoTheme microFont] color:AscoltoTheme.muted];
+    heading.identifier = @"cloudTranscriptHeading";
+    if (previous) [stack setCustomSpacing:22 afterView:previous];
+    [stack addArrangedSubview:heading];
+    [stack.widthAnchor constraintEqualToAnchor:heading.widthAnchor].active = YES;
+    previous = heading;
+    NSDictionary<NSString*, NSNumber*>* slots = [self speakerSlotsForTurns:turns];
+    for (NSUInteger index = 0; index < turns.count; index++) {
+        AscoltoCallTurn* turn = turns[index];
+        NSView* row = [self cloudTurnRow:turn slot:slots[turn.speakerLabel ?: @""].integerValue index:index];
+        [stack setCustomSpacing:6 afterView:previous];
+        [stack addArrangedSubview:row];
+        [stack.widthAnchor constraintEqualToAnchor:row.widthAnchor].active = YES;
+        previous = row;
+    }
+    /* The scroll view ends at the card's edge; keep a little air under the
+     * last cloud turn. */
+    NSView* air = [[NSView alloc] initWithFrame:NSZeroRect];
+    air.translatesAutoresizingMaskIntoConstraints = NO;
+    [stack addArrangedSubview:air];
+    [stack.widthAnchor constraintEqualToAnchor:air.widthAnchor].active = YES;
+    [air.heightAnchor constraintEqualToConstant:8].active = YES;
+}
+
+/* One cloud turn: time, speaker and words, without the rename affordance of a
+ * canonical turn because those names come from the provider's reading. */
+- (NSView*)cloudTurnRow:(AscoltoCallTurn*)turn slot:(NSInteger)slot index:(NSUInteger)index {
+    NSView* row = [[NSView alloc] initWithFrame:NSZeroRect];
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    row.identifier = [NSString stringWithFormat:@"cloudTurn:%lu", (unsigned long)index];
+    NSString* name = AscoltoSpeakerName(turn.speakerLabel);
+    row.accessibilityLabel = [NSString stringWithFormat:@"%@, %@", name, ascolto_turn_time(turn.startMS)];
+    NSTextField* time = [AscoltoTheme label:ascolto_turn_time(turn.startMS)
+                                      font:[NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightRegular]
+                                     color:AscoltoTheme.muted];
+    time.translatesAutoresizingMaskIntoConstraints = NO;
+    [time setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [time setContentCompressionResistancePriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSTextField* speaker = [AscoltoTheme label:name font:[AscoltoTheme semiboldFontOfSize:12.5]
+                                        color:[AscoltoTheme speakerInk:slot]];
+    speaker.translatesAutoresizingMaskIntoConstraints = NO;
+    [speaker setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSTextField* body = [AscoltoTheme label:turn.text font:[AscoltoTheme bodyFont] color:AscoltoTheme.ink];
+    body.maximumNumberOfLines = 0;
+    body.selectable = YES;
+    body.translatesAutoresizingMaskIntoConstraints = NO;
+    for (NSView* view in @[time, speaker, body]) [row addSubview:view];
+    [NSLayoutConstraint activateConstraints:@[
+        [time.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:13],
+        [time.topAnchor constraintEqualToAnchor:row.topAnchor constant:4],
+        [speaker.leadingAnchor constraintEqualToAnchor:time.trailingAnchor constant:8],
+        [speaker.centerYAnchor constraintEqualToAnchor:time.centerYAnchor],
+        [speaker.trailingAnchor constraintLessThanOrEqualToAnchor:row.trailingAnchor constant:-14],
+        [body.leadingAnchor constraintEqualToAnchor:speaker.leadingAnchor],
+        [body.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-14],
+        [body.topAnchor constraintEqualToAnchor:time.bottomAnchor constant:1],
+        [body.bottomAnchor constraintEqualToAnchor:row.bottomAnchor constant:-2],
+    ]];
     return row;
 }
 
@@ -2930,6 +3061,208 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     });
 }
 
+#pragma mark - Cloud retranscription
+
+- (void)dismissCloudConfirmation {
+    [self.cloudOverlay removeFromSuperview];
+    self.cloudOverlay = nil;
+}
+
+/* Saved audio leaves the Mac, so it confirms first, as the board draws it: what
+ * is sent, to whom and with which model. Nothing leaves before this click. */
+- (void)confirmCloudRetranscription:(id)sender {
+    (void)sender;
+    AscoltoCallRecord* call = self.selected;
+    if (!call || ![self cloudTranscriptionOffered]) return;
+    [self dismissCloudConfirmation];
+    if (self.renaming) { self.renaming = NO; self.titleField = nil; [self renderDetail]; }
+    NSView* host = self.view.window.contentView ?: self.view;
+    NSString* headingText = [NSString stringWithFormat:ASTR(@"Transcribe “%@” in the cloud?"), call.title];
+    AscoltoFillView* veil = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
+    veil.identifier = @"cloudConfirmation";
+    veil.fillColor = [AscoltoTheme.ink colorWithAlphaComponent:0.35];
+    veil.accessibilityRole = NSAccessibilityGroupRole;
+    veil.accessibilityLabel = headingText;
+    veil.translatesAutoresizingMaskIntoConstraints = NO;
+    [host addSubview:veil];
+    [NSLayoutConstraint activateConstraints:@[
+        [veil.leadingAnchor constraintEqualToAnchor:host.leadingAnchor],
+        [veil.trailingAnchor constraintEqualToAnchor:host.trailingAnchor],
+        [veil.topAnchor constraintEqualToAnchor:host.topAnchor],
+        [veil.bottomAnchor constraintEqualToAnchor:host.bottomAnchor],
+    ]];
+    self.cloudOverlay = veil;
+
+    AscoltoFillView* card = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
+    card.fillColor = AscoltoTheme.card;
+    card.cornerRadius = 14;
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    [veil addSubview:card];
+
+    NSTextField* heading = [AscoltoTheme label:headingText font:[AscoltoTheme semiboldFontOfSize:17] color:AscoltoTheme.ink];
+    heading.identifier = @"cloudConfirmationTitle";
+    heading.maximumNumberOfLines = 2;
+    heading.translatesAutoresizingMaskIntoConstraints = NO;
+    NSTextField* body = [AscoltoTheme label:ASTR(@"This call's saved audio leaves the Mac.")
+                                       font:[NSFont systemFontOfSize:13 weight:NSFontWeightRegular] color:AscoltoTheme.muted];
+    body.identifier = @"cloudConfirmationBody";
+    body.translatesAutoresizingMaskIntoConstraints = NO;
+
+    /* What is sent, to whom and with which model, one column of facts. */
+    NSArray<NSString*>* labels = @[ASTR(@"What"), ASTR(@"To whom"), ASTR(@"Model")];
+    NSArray<NSString*>* values = @[
+        [NSString stringWithFormat:@"%@ · %@", ASTR(@"Microphone and call audio"), [call durationText]],
+        self.detail.cloudTranscriptionProvider ?: @"",
+        self.detail.cloudTranscriptionModelID ?: @"",
+    ];
+    NSMutableArray<NSView*>* factRows = [NSMutableArray array];
+    NSMutableArray<NSLayoutConstraint*>* factConstraints = [NSMutableArray array];
+    for (NSUInteger index = 0; index < labels.count; index++) {
+        NSTextField* label = [AscoltoTheme label:labels[index] font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
+        [label.widthAnchor constraintEqualToConstant:86].active = YES;
+        [label setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
+        NSTextField* value = [AscoltoTheme label:values[index] font:[AscoltoTheme semiboldFontOfSize:12.5] color:AscoltoTheme.ink];
+        value.lineBreakMode = NSLineBreakByTruncatingTail;
+        [value setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+        NSStackView* fact = [NSStackView stackViewWithViews:@[label, value]];
+        fact.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        fact.alignment = NSLayoutAttributeCenterY;
+        fact.spacing = 0;
+        fact.translatesAutoresizingMaskIntoConstraints = NO;
+        [factRows addObject:fact];
+    }
+    AscoltoFillView* facts = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
+    facts.fillColor = AscoltoTheme.subtle;
+    facts.cornerRadius = 10;
+    facts.translatesAutoresizingMaskIntoConstraints = NO;
+    NSStackView* factsStack = [NSStackView stackViewWithViews:factRows];
+    factsStack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    factsStack.alignment = NSLayoutAttributeLeading;
+    factsStack.spacing = 12;
+    factsStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [facts addSubview:factsStack];
+
+    AscoltoButton* cancel = [AscoltoButton title:ASTR(@"Cancel") style:AscoltoButtonStylePlain target:self action:@selector(cloudCancel:)];
+    cancel.identifier = @"cloudCancel";
+    cancel.accessibilityLabel = ASTR(@"Cancel");
+    AscoltoButton* confirm = [AscoltoButton title:ASTR(@"Send and transcribe") style:AscoltoButtonStylePrimary target:self action:@selector(cloudSend:)];
+    confirm.identifier = @"cloudConfirm";
+    confirm.accessibilityLabel = ASTR(@"Send and transcribe");
+    NSView* gap = [[NSView alloc] initWithFrame:NSZeroRect];
+    [gap setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSStackView* buttons = [NSStackView stackViewWithViews:@[gap, cancel, confirm]];
+    buttons.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    buttons.alignment = NSLayoutAttributeCenterY;
+    buttons.spacing = 12;
+    buttons.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [card addSubview:heading];
+    [card addSubview:body];
+    [card addSubview:facts];
+    [card addSubview:buttons];
+    NSFont* buttonFont = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+    [NSLayoutConstraint activateConstraints:@[
+        [card.centerXAnchor constraintEqualToAnchor:veil.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:veil.centerYAnchor],
+        [card.widthAnchor constraintEqualToConstant:484],
+        [heading.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:24],
+        [heading.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-24],
+        [heading.topAnchor constraintEqualToAnchor:card.topAnchor constant:23],
+        [body.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:24],
+        [body.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-24],
+        [body.topAnchor constraintEqualToAnchor:heading.bottomAnchor constant:10],
+        [facts.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:24],
+        [facts.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-24],
+        [facts.topAnchor constraintEqualToAnchor:body.bottomAnchor constant:17],
+        [factsStack.leadingAnchor constraintEqualToAnchor:facts.leadingAnchor constant:16],
+        [factsStack.trailingAnchor constraintEqualToAnchor:facts.trailingAnchor constant:-16],
+        [factsStack.topAnchor constraintEqualToAnchor:facts.topAnchor constant:15],
+        [factsStack.bottomAnchor constraintEqualToAnchor:facts.bottomAnchor constant:-15],
+        [buttons.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:24],
+        [buttons.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-24],
+        [buttons.topAnchor constraintEqualToAnchor:facts.bottomAnchor constant:20],
+        [buttons.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-21],
+        [cancel.widthAnchor constraintGreaterThanOrEqualToConstant:94],
+        [cancel.heightAnchor constraintEqualToConstant:40],
+        [confirm.widthAnchor constraintGreaterThanOrEqualToConstant:ceil([ASTR(@"Send and transcribe") sizeWithAttributes:@{NSFontAttributeName: buttonFont}].width) + 44],
+        [confirm.heightAnchor constraintEqualToConstant:40],
+    ]];
+    for (NSView* fact in factRows)
+        [factConstraints addObject:[fact.widthAnchor constraintEqualToAnchor:factsStack.widthAnchor]];
+    [NSLayoutConstraint activateConstraints:factConstraints];
+    [self.view.window makeFirstResponder:cancel];
+}
+
+- (void)cloudCancel:(id)sender {
+    (void)sender;
+    [self dismissCloudConfirmation];
+}
+
+- (void)cloudSend:(id)sender {
+    (void)sender;
+    AscoltoCallRecord* call = self.selected;
+    [self dismissCloudConfirmation];
+    if (!call || self.cloudRunning) return;
+    [self startCloudTranscriptionForCall:call];
+}
+
+/* The worker uploads this call's saved audio to the provider selected in
+ * Settings and registers its result on this same session, in the background.
+ * No second call is created and the local transcript is not replaced. */
+- (void)startCloudTranscriptionForCall:(AscoltoCallRecord*)call {
+    NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
+    char script[2300], python[2300];
+    if (!config.length || ascolto_ai_worker_paths("ai_providers.py", script, sizeof(script), python, sizeof(python))) {
+        self.actionMessage = ASTR(@"Cloud transcription is unavailable in this build.");
+        [self renderDetail];
+        return;
+    }
+    NSData* input = [NSJSONSerialization dataWithJSONObject:@{@"action": @"transcription", @"session_id": @(call.sessionID)}
+                                                   options:0 error:NULL];
+    NSTask* task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/env"];
+    task.arguments = @[@"PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", @"PYTHONDONTWRITEBYTECODE=1", @(python), @"-B", @(script), @"--config", config];
+    NSPipe* inPipe = [NSPipe pipe];
+    NSPipe* outPipe = [NSPipe pipe];
+    task.standardInput = inPipe;
+    task.standardOutput = outPipe;
+    task.standardError = [NSFileHandle fileHandleWithNullDevice];
+    self.cloudTask = task;
+    self.cloudRunning = YES;
+    self.actionMessage = nil;
+    [self renderDetail];
+    __weak AscoltoCallsViewController* weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSData* output = nil;
+        @try {
+            if ([task launchAndReturnError:NULL]) {
+                [inPipe.fileHandleForWriting writeData:input];
+                [inPipe.fileHandleForWriting closeFile];
+                output = [outPipe.fileHandleForReading readDataToEndOfFile];
+                [task waitUntilExit];
+            }
+        } @catch (NSException* exception) {
+            (void)exception;
+        }
+        NSDictionary* result = output ? [NSJSONSerialization JSONObjectWithData:output options:0 error:NULL] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            AscoltoCallsViewController* strongSelf = weakSelf;
+            if (!strongSelf || strongSelf.cloudTask != task) return;
+            strongSelf.cloudTask = nil;
+            strongSelf.cloudRunning = NO;
+            if ([result[@"ok"] boolValue]) {
+                /* The result belongs to this call: re-read it, never a new row. */
+                [strongSelf loadDetailFor:call];
+                return;
+            }
+            NSString* message = [result[@"message"] isKindOfClass:NSString.class] ? result[@"message"] : nil;
+            strongSelf.actionMessage = message.length ? message
+                : ASTR(@"Cloud transcription failed. The previous transcript is preserved.");
+            [strongSelf renderDetail];
+        });
+    });
+}
+
 - (void)dismissDeleteConfirmation {
     [self.deleteOverlay removeFromSuperview];
     self.deleteOverlay = nil;
@@ -3077,6 +3410,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 
 - (void)selectCall:(AscoltoCallRecord*)record {
     [self dismissDeleteConfirmation];
+    [self dismissCloudConfirmation];
     [self dismissSpeakerEditor];
     self.renaming = NO;
     self.titleField = nil;
@@ -3281,6 +3615,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [self stopPlayer];
     [self teardownTranscript];
     [self dismissDeleteConfirmation];
+    [self dismissCloudConfirmation];
     self.renaming = NO;
     self.titleField = nil;
     self.actionMessage = nil;

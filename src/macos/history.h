@@ -72,6 +72,15 @@ void AscoltoLoadRecentCalls(NSString* configPath, NSInteger limit, void (^comple
 @property (nonatomic, copy) NSString* localTranscriptionLanguage;
 /* Kept stereo M4A audio, a finished call and no version already running. */
 @property (nonatomic, assign) BOOL canRetranscribe;
+/* Optional cloud transcription of this call: its selection is usable, so the
+ * Transcript tab offers the per-call action beside the audio bar. */
+@property (nonatomic, assign) BOOL cloudTranscriptionAllowed;
+@property (nonatomic, copy) NSString* cloudTranscriptionProvider;
+@property (nonatomic, copy) NSString* cloudTranscriptionModelID;
+/* Turns of the newest completed cloud transcription, attached to this same
+ * call; empty when none ran. The canonical turns stay the reference. */
+@property (nonatomic, copy) NSArray<AscoltoCallTurn*>* cloudTurns;
+@property (nonatomic, copy) NSString* cloudResultModel;
 @end
 
 void AscoltoLoadCallDetail(NSString* configPath, int64_t sessionID, void (^completion)(AscoltoCallDetail* detail));

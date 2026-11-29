@@ -71,8 +71,8 @@ This note holds the rules the screens do not show.
   reads "Audio non conservato".
 - Clicking a speaker name renames it for the whole call, with calendar attendee
   suggestions when available. Giving two speakers the same name merges them.
-- "Retranscribe in cloud" appears only when cloud transcription is enabled and
-  audio exists. Its confirmation states what is sent, to whom and which model.
+- "Retranscribe in cloud" appears only when a cloud model is chosen, upload is allowed and
+  audio exists (the automatic switch is not required). Its confirmation states what is sent, to whom and which model.
 
 ## Settings (screens 03–08)
 
@@ -136,7 +136,7 @@ stop it. Code removal comes later.
 | Audio player synced with turns | No player exists. `utterances.start_ms` / `end_ms` provide timing. |
 | Speaker rename and merge | `speakers.label` is unique per session and channel, so a merge reassigns utterances. |
 | Search in the live panel | Includes the focus hand-off above. |
-| Cloud retranscription of a chosen call | Local retranscription per call exists (`ascolto_retranscribe_enqueue`); cloud actions work on the latest session. |
+| Cloud retranscription of a chosen call | Local retranscription per call exists (`ascolto_retranscribe_enqueue`); the cloud action runs the AI worker for the call and registers its result on the same session. |
 | Legacy switch migration | See above. |
 | Quit confirmation | Extends `applicationShouldTerminate`. |
 

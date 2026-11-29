@@ -2497,6 +2497,266 @@ static void verify_speaker_rename(AscoltoSettingsWindow *mainWindow,
   assert([detail_card_for(calls, session).accessibilityValue containsString:@"3 partecipanti"]);
 }
 
+/* Ticket 15: cloud transcription of one chosen call. A verified OpenRouter
+ * connection and one transcription model make the selection usable, as the
+ * schema requires before the automatic switch may follow it. */
+static void enable_cloud_transcription(const char *directory) {
+  sqlite3 *db = open_database(directory);
+  sqlite3_stmt *statement = NULL;
+  assert(sqlite3_prepare_v2(db,
+      "INSERT INTO ai_connections(provider_code,profile_code,auth_kind,credential_ref,verified_at_ms) "
+      "VALUES('openrouter','default','api_key','fixture-cloud',?1)", -1, &statement, NULL) == SQLITE_OK);
+  sqlite3_bind_int64(statement, 1, ascolto_db_now_ms());
+  assert(sqlite3_step(statement) == SQLITE_DONE);
+  sqlite3_finalize(statement);
+  int64_t connection = sqlite3_last_insert_rowid(db);
+  assert(sqlite3_prepare_v2(db,
+      "INSERT INTO model_catalog(connection_id,model_id,display_name,capabilities_json,server_order,available,refreshed_at_ms) "
+      "VALUES(?1,'openai/whisper-1','Whisper 1','{}',0,1,?2)", -1, &statement, NULL) == SQLITE_OK);
+  sqlite3_bind_int64(statement, 1, connection);
+  sqlite3_bind_int64(statement, 2, ascolto_db_now_ms());
+  assert(sqlite3_step(statement) == SQLITE_DONE);
+  sqlite3_finalize(statement);
+  assert(sqlite3_prepare_v2(db,
+      "UPDATE transcription_preferences SET connection_id=?1,model_id='openai/whisper-1',"
+      "language='it',enabled=0,cloud_audio_opt_in=1 WHERE id=1", -1, &statement, NULL) == SQLITE_OK);
+  sqlite3_bind_int64(statement, 1, connection);
+  assert(sqlite3_step(statement) == SQLITE_DONE);
+  sqlite3_finalize(statement);
+  sqlite3_close(db);
+}
+
+static void remove_cloud_transcription(const char *directory) {
+  sqlite3 *db = open_database(directory);
+  sqlite3_stmt *statement = NULL;
+  /* The cascade also clears the preference row through the model trigger. */
+  assert(sqlite3_prepare_v2(db, "DELETE FROM ai_connections WHERE credential_ref='fixture-cloud'",
+      -1, &statement, NULL) == SQLITE_OK);
+  assert(sqlite3_step(statement) == SQLITE_DONE);
+  sqlite3_finalize(statement);
+  sqlite3_close(db);
+}
+
+static void set_cloud_consent(const char *directory, int enabled) {
+  sqlite3 *db = open_database(directory);
+  sqlite3_stmt *statement = NULL;
+  assert(sqlite3_prepare_v2(db, "UPDATE transcription_preferences SET cloud_audio_opt_in=?1 WHERE id=1",
+      -1, &statement, NULL) == SQLITE_OK);
+  sqlite3_bind_int(statement, 1, enabled ? 1 : 0);
+  assert(sqlite3_step(statement) == SQLITE_DONE);
+  sqlite3_finalize(statement);
+  sqlite3_close(db);
+}
+
+/* The files and artifact rows a finished cloud run really leaves behind, so the
+ * detail can show the result on the same call without any upload. */
+static void write_cloud_result(sqlite3 *db, int64_t session, NSString *folder) {
+  NSString *history = [folder stringByAppendingPathComponent:@"Data/Transcription-history/job-1"];
+  assert([NSFileManager.defaultManager createDirectoryAtPath:history withIntermediateDirectories:YES
+                                                  attributes:nil error:NULL]);
+  NSString *jsonl = [history stringByAppendingPathComponent:@"transcript.cloud.ai.jsonl"];
+  NSString *markdown = [history stringByAppendingPathComponent:@"transcript.cloud.ai.md"];
+  write_text(jsonl.fileSystemRepresentation,
+      "{\"event\":\"utterance\",\"text\":\"Not a cloud record.\"}\n"
+      "{\"event\":\"cloud_transcription\",\"scope\":\"full\",\"channel\":\"SYS\",\"speaker\":\"SPEAKER_1\",\"start_s\":2.0,\"end_s\":4.0,\"text\":\"Remotely transcribed opening.\",\"provider\":\"openrouter\",\"model\":\"openai/whisper-1\"}\n"
+      "{\"event\":\"cloud_transcription\",\"scope\":\"full\",\"channel\":\"MIC\",\"speaker\":\"ME\",\"start_s\":5.0,\"end_s\":6.0,\"text\":\"\",\"provider\":\"openrouter\",\"model\":\"openai/whisper-1\"}\n");
+  write_text(markdown.fileSystemRepresentation,
+      "# Optional cloud transcription\n\n- [00:02–00:04] **SPEAKER_1**: Remotely transcribed opening.\n");
+  insert_artifact(db, session, "cloud_jsonl", jsonl.fileSystemRepresentation, "ready");
+  insert_artifact(db, session, "cloud_md", markdown.fileSystemRepresentation, "ready");
+}
+
+static NSString *session_folder(sqlite3 *db, int64_t session) {
+  sqlite3_stmt *statement = NULL;
+  NSString *path = nil;
+  assert(sqlite3_prepare_v2(db, "SELECT path FROM artifacts WHERE session_id=?1 AND kind='audio_m4a'",
+      -1, &statement, NULL) == SQLITE_OK);
+  sqlite3_bind_int64(statement, 1, session);
+  if (sqlite3_step(statement) == SQLITE_ROW) {
+    const unsigned char *text = sqlite3_column_text(statement, 0);
+    if (text) path = @((const char *)text).stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+  }
+  sqlite3_finalize(statement);
+  return path;
+}
+
+static int count_rows(sqlite3 *db, NSString *query) {
+  sqlite3_stmt *statement = NULL;
+  assert(sqlite3_prepare_v2(db, query.UTF8String, -1, &statement, NULL) == SQLITE_OK);
+  assert(sqlite3_step(statement) == SQLITE_ROW);
+  int value = sqlite3_column_int(statement, 0);
+  sqlite3_finalize(statement);
+  return value;
+}
+
+static void verify_cloud_retranscription(AscoltoSettingsWindow *mainWindow,
+                                         AscoltoCallsViewController *calls,
+                                         NSString *previews, const char *directory,
+                                         int64_t session, int64_t noAudioSession,
+                                         int64_t translatedSession) {
+  NSWindow *window = mainWindow.window;
+  window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+  [window.appearance performAsCurrentDrawingAppearance:^{
+    [window setContentSize:NSMakeSize(1080, 720)];
+    NSView *detail = [calls valueForKey:@"detailContainer"];
+    NSView *content = window.contentView;
+    sqlite3 *db = open_database(directory);
+    int sessionsBefore = count_rows(db, @"SELECT count(*) FROM sessions");
+    int jobsBefore = count_rows(db, @"SELECT count(*) FROM recap_jobs");
+    int cloudBefore = count_rows(db, @"SELECT count(*) FROM artifacts WHERE kind IN ('cloud_md','cloud_jsonl')");
+    NSString *folder = session_folder(db, session);
+    assert(detail && folder && content);
+    sqlite3_close(db);
+
+    if ([calls valueForKey:@"selected"]) [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+    pump_run_loop(0.3);
+    NSUInteger cardsBefore = call_cards(calls).count;
+    open_detail_card(calls, session);
+    pump_run_loop(0.6);
+    click_tab(detail, @"detailTabTranscript");
+    /* Not configured: the action is absent, not disabled with a warning. */
+    assert(!view_with_identifier(detail, @"cloudRetranscribe"));
+
+    enable_cloud_transcription(directory);
+    [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+    pump_run_loop(0.3);
+    open_detail_card(calls, session);
+    pump_run_loop(0.6);
+    click_tab(detail, @"detailTabTranscript");
+    NSButton *cloud = (NSButton *)view_with_identifier(detail, @"cloudRetranscribe");
+    assert(cloud && [cloud.title isEqual:@"Ritrascrivi nel cloud"]);
+    assert(cloud.toolTip.length && cloud.accessibilityLabel.length);
+    write_detail_preview(mainWindow, window, @"call-detail-transcript-cloud.png", previews);
+
+    /* A translated call keeps its selector on the same row, as the board draws
+     * it, with the cloud action beside it. */
+    [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+    pump_run_loop(0.3);
+    open_detail_card(calls, translatedSession);
+    pump_run_loop(0.6);
+    click_tab(detail, @"detailTabTranscript");
+    assert(view_with_identifier(detail, @"translationMode:1"));
+    assert(view_with_identifier(detail, @"cloudRetranscribe"));
+    write_detail_preview(mainWindow, window, @"call-detail-transcript-cloud-translated.png", previews);
+    [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+    pump_run_loop(0.3);
+    open_detail_card(calls, session);
+    pump_run_loop(0.6);
+    click_tab(detail, @"detailTabTranscript");
+    cloud = (NSButton *)view_with_identifier(detail, @"cloudRetranscribe");
+    assert(cloud);
+
+    /* The confirmation says what is sent, to whom and with which model. */
+    [cloud performClick:nil];
+    pump_run_loop(0.2);
+    NSView *veil = view_with_identifier(content, @"cloudConfirmation");
+    assert(veil);
+    assert(view_has_text(veil, @"Trascrivere «Design review» nel cloud?"));
+    assert(view_has_text(veil, @"L’audio salvato di questa call esce dal Mac."));
+    assert(view_has_text(veil, @"Cosa"));
+    assert(view_has_text(veil, @"Microfono e audio della call · 24 min"));
+    assert(view_has_text(veil, @"A chi"));
+    assert(view_has_text(veil, @"OpenRouter"));
+    assert(view_has_text(veil, @"Modello"));
+    assert(view_has_text(veil, @"openai/whisper-1"));
+    NSButton *cancel = (NSButton *)view_with_identifier(veil, @"cloudCancel");
+    NSButton *send = (NSButton *)view_with_identifier(veil, @"cloudConfirm");
+    assert(cancel && [cancel.title isEqual:@"Annulla"]);
+    assert(send && [send.title isEqual:@"Invii e trascrivi"]);
+    write_window_preview(mainWindow, veil, @"call-detail-cloud-confirmation.png", previews);
+    /* Nothing is sent before the confirmation is accepted: no job, no session,
+     * no artifact and no upload history folder. */
+    db = open_database(directory);
+    assert(count_rows(db, @"SELECT count(*) FROM sessions") == sessionsBefore);
+    assert(count_rows(db, @"SELECT count(*) FROM recap_jobs") == jobsBefore);
+    assert(count_rows(db, @"SELECT count(*) FROM artifacts WHERE kind IN ('cloud_md','cloud_jsonl')") == cloudBefore);
+    sqlite3_close(db);
+    assert(![NSFileManager.defaultManager fileExistsAtPath:[folder stringByAppendingPathComponent:@"Data/Transcription-history"]]);
+
+    /* Annulla closes the confirmation and still sends nothing. */
+    [cancel performClick:nil];
+    pump_run_loop(0.1);
+    assert(!view_with_identifier(content, @"cloudConfirmation"));
+    db = open_database(directory);
+    assert(count_rows(db, @"SELECT count(*) FROM sessions") == sessionsBefore);
+    assert(count_rows(db, @"SELECT count(*) FROM recap_jobs") == jobsBefore);
+    sqlite3_close(db);
+
+    /* Withdrawing upload consent in Advanced removes the action again; the
+     * automatic switch stays off throughout. */
+    set_cloud_consent(directory, 0);
+    [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+    pump_run_loop(0.3);
+    open_detail_card(calls, session);
+    pump_run_loop(0.6);
+    click_tab(detail, @"detailTabTranscript");
+    assert(!view_with_identifier(detail, @"cloudRetranscribe"));
+    set_cloud_consent(directory, 1);
+    [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+    pump_run_loop(0.3);
+    open_detail_card(calls, session);
+    pump_run_loop(0.6);
+    click_tab(detail, @"detailTabTranscript");
+    assert(view_with_identifier(detail, @"cloudRetranscribe"));
+
+    /* A finished run attaches its files to this same call: the transcript shows
+     * them under the canonical turns and the list keeps one card. */
+    db = open_database(directory);
+    write_cloud_result(db, session, folder);
+    sqlite3_close(db);
+    [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+    pump_run_loop(0.3);
+    open_detail_card(calls, session);
+    pump_run_loop(0.6);
+    click_tab(detail, @"detailTabTranscript");
+    AscoltoCallDetail *loaded = [calls valueForKey:@"detail"];
+    assert(loaded.cloudTurns.count == 1 && [loaded.cloudResultModel isEqual:@"openai/whisper-1"]);
+    assert(view_has_text(detail, @"Trascrizione cloud · openai/whisper-1"));
+    assert(view_has_text(detail, @"Remotely transcribed opening."));
+    assert(!view_has_text(detail, @"Not a cloud record."));
+    assert(view_with_identifier(detail, @"cloudTurn:0"));
+    /* The canonical transcript is still there, unchanged. */
+    assert(view_has_text(detail, @"We should ship the beta next week."));
+    /* Scroll to the result, which sits under the canonical turns. */
+    [mainWindow layoutSharedWindow];
+    [window.contentView layoutSubtreeIfNeeded];
+    [calls.view layoutSubtreeIfNeeded];
+    pump_run_loop(0.1);
+    [calls.view layoutSubtreeIfNeeded];
+    NSScrollView *transcript = [calls valueForKey:@"transcriptScroll"];
+    assert(transcript && transcript.documentView);
+    CGFloat bottom = MAX(0, NSHeight(transcript.documentView.frame) - NSHeight(transcript.contentView.bounds));
+    [transcript.contentView scrollToPoint:NSMakePoint(0, bottom)];
+    [transcript reflectScrolledClipView:transcript.contentView];
+    pump_run_loop(0.2);
+    write_detail_preview(mainWindow, window, @"call-detail-transcript-cloud-result.png", previews);
+
+    db = open_database(directory);
+    char query[256];
+    assert(count_rows(db, @"SELECT count(*) FROM sessions") == sessionsBefore);
+    snprintf(query, sizeof(query),
+        "SELECT count(*) FROM artifacts WHERE session_id=%lld AND kind IN ('cloud_md','cloud_jsonl')",
+        (long long)session);
+    assert(count_rows(db, @(query)) == cloudBefore + 2);
+    sqlite3_close(db);
+    /* One call, one card: the cloud result is not a second call. */
+    [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+    pump_run_loop(0.3);
+    assert(detail_card_for(calls, session));
+    assert(call_cards(calls).count == cardsBefore);
+    /* A call without kept audio never offers the action, even when cloud
+     * transcription is configured. */
+    open_detail_card(calls, noAudioSession);
+    pump_run_loop(0.6);
+    click_tab(detail, @"detailTabTranscript");
+    assert(!view_with_identifier(detail, @"cloudRetranscribe"));
+    assert(view_has_text(detail, @"Audio non conservato"));
+    [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+    pump_run_loop(0.2);
+    remove_cloud_transcription(directory);
+  }];
+}
+
 /* The panel is part of the agreed seam: the real app driven through its
  * floating window. Assertions cover what a user sees and the actions that
  * change the session or the settings window. */
@@ -3749,6 +4009,9 @@ int main(int argc, const char **argv) {
           /* Ticket 14: rename and merge speakers through the transcript. */
           verify_speaker_rename(mainWindow, calls, previewDirectory, archiveDirectory,
                                 detail_session);
+          /* Ticket 15: cloud retranscription of this call, confirmed first. */
+          verify_cloud_retranscription(mainWindow, calls, previewDirectory, archiveDirectory,
+                                       detail_session, files_session, translation_session);
         }];
         verify_delete_flat_legacy(directory);
         /* Ticket 06: each runtime records where it sat on the recording. */
@@ -3815,6 +4078,12 @@ int main(int argc, const char **argv) {
          "colour, and giving another speaker's name merges them while all five "
          "utterances stay; the archive keeps both changes across a reopen PASS; "
          "build/history-previews/call-detail-speaker-{rename,merged}.png written");
+    puts("Cloud retranscription: Ritrascrivi nel cloud appears only with cloud "
+         "transcription enabled and kept audio, its confirmation names the "
+         "audio, the provider and the model, Annulla sends nothing, and a "
+         "finished run lands on the same call without a second row PASS; "
+         "build/history-previews/call-detail-transcript-cloud{-confirmation,"
+         "-result}.png written");
     puts("Rename and delete: Return saves the title, Escape and an empty title "
          "restore the previous one, delete confirms, drops the call with its "
          "retranscription versions and leaves their files in the Trash, and the "

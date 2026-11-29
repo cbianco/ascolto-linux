@@ -286,7 +286,15 @@ Both actions open the same sheet (model, **8 bit / 16 bit** only for the
 Nemotron family, language) with **Gestisci modelli**, **Annulla** and
 **Ritrascrivi**. The real enqueue decodes the kept M4A off the main thread,
 adds a separate transcript version and a durable job, and never changes the
-saved model or the previous transcript and audio.
+saved model or the previous transcript and audio. While Advanced > Cloud
+transcription has a model and upload consent and the call kept its audio, the transcript
+header also offers **Ritrascrivi nel cloud**. It confirms first, naming what
+is sent (microphone and call audio with the call's duration), to whom (the
+provider) and with which model; **Annulla** closes it and sends nothing. The
+confirmed run starts the AI worker for that session in the background, so the
+result registers on the same call in `Data/Transcription-history/` and shows
+under the canonical turns as a **Trascrizione cloud** section with its model;
+it never becomes a second call and the local transcript is not replaced.
 
 The header of every tab carries an overflow button (three vertical dots) left of
 the folder action, with tooltip and accessibility label. Its **Copia
