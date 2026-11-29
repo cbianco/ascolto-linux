@@ -10,10 +10,12 @@ The app reports system audio and accessibility as granted when they are. Grants 
 
 ## Acceptance criteria
 
-- [x] Bundle signed with the chosen identity; designated requirement no longer tied to the binary hash
+- [ ] Bundle signed with the chosen identity; designated requirement no longer tied to the binary hash
 - [ ] After re-granting and rebuilding, both permissions still read as granted
 - [x] Checked whether the system-audio status also needs to recognise the audio-only grant, and fixed if so
 
 ## Comments
 
 2026-11-29: identity chosen by the user, stored in the untracked `Makefile.local`. The audio-only grant was not recognised and now is. Left for the user: quit and relaunch, re-grant once, rebuild, confirm both permissions still read as granted. The chosen certificate expires 2027-01-03.
+
+2026-11-29, later: the chosen certificate (659W28U98Z) turned out to be revoked and macOS trashed the app as malware. The user chose to drop certificate signing; `Makefile.local` removed, builds are ad-hoc again, so grants break on rebuild. The audio-only grant fix stays.
