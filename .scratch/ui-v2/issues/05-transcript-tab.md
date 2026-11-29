@@ -1,6 +1,6 @@
 # 05: Transcript tab with coloured speakers
 
-Status: ready-for-agent
+Status: done
 Blocked by: 04
 Spec: ../spec.md
 

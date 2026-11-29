@@ -5,6 +5,7 @@
 #import "../src/macos/calls.h"
 #import "../src/macos/history.h"
 #import "../src/macos/strings.h"
+#import "../src/macos/theme.h"
 #import "../src/macos/live_panel.h"
 #include <assert.h>
 #include <math.h>
@@ -464,12 +465,22 @@ static int64_t seed_detail_call(const char *directory, int64_t *files_session) {
   sqlite3 *db = open_database(directory);
   int64_t session = insert_session(db, "Design review", local_day_ms(0, 14, 30),
                                    local_day_ms(0, 14, 54), "{\"local_model\":\"whistle\"}");
-  insert_speaker(db, session, "ME");
+  int64_t me = insert_speaker(db, session, "ME");
   int64_t luca = insert_speaker(db, session, "SPEAKER_1");
-  insert_speaker(db, session, "SPEAKER_2");
-  insert_speaker(db, session, "SPEAKER_3");
+  int64_t elena = insert_speaker(db, session, "SPEAKER_2");
+  int64_t sara = insert_speaker(db, session, "SPEAKER_3");
   insert_utterance_lang(db, session, luca, 12000, 16000,
                         "We should ship the beta next week.", "en");
+  /* Ticket 05: the design's five turns, inserted out of time order so the
+   * Transcript tab has to sort them and a speaker returns a second time. */
+  insert_utterance_lang(db, session, sara, 92000, 97000,
+                        "I can send the client demo on Tuesday.", "en");
+  insert_utterance_lang(db, session, me, 41000, 46000,
+                        "I need to test the rollback first.", "en");
+  insert_utterance_lang(db, session, luca, 108000, 112000,
+                        "Great, let's lock that in.", "en");
+  insert_utterance_lang(db, session, elena, 65000, 70000,
+                        "Let's make a decision by Friday.", "en");
   insert_artifact(db, session, "audio_m4a", audio.fileSystemRepresentation, "ready");
   insert_artifact(db, session, "transcript_md", transcript.fileSystemRepresentation, "ready");
   insert_artifact(db, session, "recap_md", recap.fileSystemRepresentation, "ready");
@@ -478,8 +489,14 @@ static int64_t seed_detail_call(const char *directory, int64_t *files_session) {
    * list only files that exist. */
   int64_t stale = insert_session(db, "Cantiere sito", local_day_ms(0, 12, 10),
                                  local_day_ms(0, 12, 28), NULL);
-  insert_speaker(db, stale, "ME");
-  insert_speaker(db, stale, "SPEAKER_1");
+  int64_t surveyor = insert_speaker(db, stale, "ME");
+  int64_t foreman = insert_speaker(db, stale, "SPEAKER_1");
+  /* Kept turns without a kept recording: the Transcript tab reads them and
+   * says the audio was not kept instead of offering controls. */
+  insert_utterance(db, stale, surveyor, 7000, 11000,
+                   "Il sopralluogo e' confermato per giovedi'.");
+  insert_utterance(db, stale, foreman, 24000, 28000,
+                   "Porto io le planimetrie aggiornate.");
   insert_artifact(db, stale, "transcript_md", note.fileSystemRepresentation, "ready");
   NSString *missing = [other stringByAppendingPathComponent:@"recap-cantiere.md"];
   insert_artifact(db, stale, "recap_md", missing.fileSystemRepresentation, "ready");
@@ -523,6 +540,101 @@ static void write_detail_preview(AscoltoSettingsWindow *mainWindow, NSWindow *wi
   assert(background.redComponent > 0.9 && background.greenComponent > 0.9 &&
          background.blueComponent > 0.85);
   assert([png writeToFile:[previews stringByAppendingPathComponent:name] atomically:YES]);
+}
+
+/* Ticket 05: the Transcript tab renders the canonical turns, one colour per
+ * speaker shared with the Dettagli column, and a call without kept audio says
+ * so instead of offering audio or cloud controls. */
+static NSString *avatar_colour(NSView *view) {
+  NSColor *fill = [(AscoltoFillView *)view fillColor];
+  __block NSString *text = nil;
+  [[NSAppearance appearanceNamed:NSAppearanceNameAqua] performAsCurrentDrawingAppearance:^{
+    NSColor *rgb = [fill colorUsingColorSpace:NSColorSpace.deviceRGBColorSpace];
+    text = [NSString stringWithFormat:@"%.2f/%.2f/%.2f", rgb.redComponent,
+                                      rgb.greenComponent, rgb.blueComponent];
+  }];
+  return text;
+}
+
+static void collect_avatars(NSView *view, NSString *prefix,
+                            NSMutableArray<NSString *> *labels,
+                            NSMutableArray<NSString *> *colours) {
+  if ([view.identifier hasPrefix:prefix]) {
+    [labels addObject:[view.identifier substringFromIndex:prefix.length]];
+    [colours addObject:avatar_colour(view)];
+  }
+  for (NSView *child in view.subviews) collect_avatars(child, prefix, labels, colours);
+}
+
+static NSInteger button_count(NSView *view) {
+  NSInteger count = [view isKindOfClass:NSButton.class] ? 1 : 0;
+  for (NSView *child in view.subviews) count += button_count(child);
+  return count;
+}
+
+static void verify_transcript_tab(AscoltoSettingsWindow *mainWindow,
+                                  AscoltoCallsViewController *calls,
+                                  NSString *previews, int64_t session,
+                                  int64_t no_audio_session) {
+  NSView *detail = [calls valueForKey:@"detailContainer"];
+  click_tab(detail, @"detailTabTranscript");
+
+  /* Turns in time order: the fixture inserted them shuffled and one speaker
+   * speaks twice. */
+  NSMutableArray<NSString *> *turnLabels = [NSMutableArray array];
+  NSMutableArray<NSString *> *turnColours = [NSMutableArray array];
+  collect_avatars(detail, @"turnAvatar:", turnLabels, turnColours);
+  assert(turnLabels.count == 5);
+  assert(([turnLabels isEqual:@[@"SPEAKER_1", @"ME", @"SPEAKER_2", @"SPEAKER_3", @"SPEAKER_1"]]));
+  assert(view_has_text(detail, @"Parlante 1") && view_has_text(detail, @"Parlante 3"));
+  assert(view_has_text(detail, @"Tu"));
+  for (NSString *time in @[@"00:12", @"00:41", @"01:05", @"01:32", @"01:48"])
+    assert(view_has_text(detail, time));
+  assert(view_has_text(detail, @"Great, let's lock that in."));
+
+  /* One colour per speaker, and the Dettagli column uses the same ones. */
+  assert([turnColours[0] isEqual:turnColours[4]]);
+  assert(![turnColours[0] isEqual:turnColours[2]]);
+  NSMutableDictionary<NSString *, NSString *> *colourByLabel = [NSMutableDictionary dictionary];
+  for (NSUInteger index = 0; index < turnLabels.count; index++)
+    colourByLabel[turnLabels[index]] = turnColours[index];
+  NSMutableArray<NSString *> *columnLabels = [NSMutableArray array];
+  NSMutableArray<NSString *> *columnColours = [NSMutableArray array];
+  collect_avatars(detail, @"detailAvatar:", columnLabels, columnColours);
+  assert(columnLabels.count == 4);
+  for (NSUInteger index = 0; index < columnLabels.count; index++)
+    assert([columnColours[index] isEqual:colourByLabel[columnLabels[index]]]);
+
+  /* A kept recording needs no explanation line. */
+  assert(!view_with_identifier(detail, @"transcriptAudioStatus"));
+  assert(!view_has_text(detail, @"Audio non conservato"));
+  write_detail_preview(mainWindow, mainWindow.window, @"call-detail-transcript.png", previews);
+
+  /* No kept audio: a quiet note, no audio bar and no cloud action. */
+  [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+  open_detail_card(calls, no_audio_session);
+  pump_run_loop(0.6);
+  click_tab(detail, @"detailTabTranscript");
+  assert(view_has_text(detail, @"Cantiere sito"));
+  assert(view_has_text(detail, @"Il sopralluogo"));
+  assert(view_has_text(detail, @"Porto io le planimetrie aggiornate."));
+  NSTextField *status = (NSTextField *)view_with_identifier(detail, @"transcriptAudioStatus");
+  assert(status && [status.stringValue isEqual:@"Audio non conservato"]);
+  NSView *pane = view_with_identifier(detail, @"transcriptTab");
+  assert(pane && button_count(pane) == 0);
+  write_detail_preview(mainWindow, mainWindow.window, @"call-detail-transcript-no-audio.png", previews);
+
+  /* Leave the call the rest of the detail checks continue with open, and check
+   * that reopening it keeps the same order and colours. */
+  [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+  open_detail_card(calls, session);
+  pump_run_loop(0.6);
+  click_tab(detail, @"detailTabTranscript");
+  NSMutableArray<NSString *> *againLabels = [NSMutableArray array];
+  NSMutableArray<NSString *> *againColours = [NSMutableArray array];
+  collect_avatars(detail, @"turnAvatar:", againLabels, againColours);
+  assert(([againLabels isEqual:turnLabels]));
+  assert(([againColours isEqual:turnColours]));
 }
 
 /* Ticket 04: header, Summary, Activity and the Dettagli column on the real
@@ -588,9 +700,10 @@ static void verify_call_detail(AscoltoSettingsWindow *mainWindow,
     assert(!view_has_text(detail, @"SPEAKER_1; local"));
     write_detail_preview(mainWindow, window, @"call-detail-summary.png", previews);
 
-    /* Transcript tab keeps the reading view (ticket 05 restyles the turns). */
+    /* Transcript tab keeps the reading view (ticket 05 renders its turns). */
     click_tab(detail, @"detailTabTranscript");
     assert(view_has_text(detail, @"We should ship the beta next week."));
+    verify_transcript_tab(mainWindow, calls, previews, session, files_session);
 
     /* Activity: what happened, with a diagnostics copy that has no audio and
      * no call text. */
@@ -611,7 +724,7 @@ static void verify_call_detail(AscoltoSettingsWindow *mainWindow,
     assert([copied containsString:@"Ascolto call diagnostics"]);
     assert([copied containsString:@"Session: "]);
     assert([copied containsString:@"Language: en"]);
-    assert([copied containsString:@"Turns: 1"]);
+    assert([copied containsString:@"Turns: 5"]);
     assert(![copied containsString:@"Design review"]);
     assert(![copied containsString:@"We should ship the beta"]);
     assert(![copied containsString:@".m4a"]);
@@ -1368,6 +1481,10 @@ int main(int argc, const char **argv) {
     puts("Call detail: header date/time/duration/participants/language, "
          "Riassunto, Attività diagnostics copy without audio or call text, "
          "only saved files listed and guarded summary regeneration PASS");
+    puts("Transcript tab: canonical turns in time order with one colour per "
+         "speaker shared with Dettagli, and Audio non conservato without audio "
+         "or cloud controls PASS; build/history-previews/call-detail-transcript"
+         "(-no-audio).png written");
     puts("Live panel: Altri, large translation, follow/return, missing "
          "language settings link and passive focus PASS");
     puts("Live panel search: magnifier focus hand-off, count/arrows over "

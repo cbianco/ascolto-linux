@@ -164,7 +164,9 @@ static NSString* ascolto_day_text(NSDate* date, NSDateFormatter* medium) {
 /* Stable archive labels ("ME", "SPEAKER_2") become readable participant names. */
 static NSString* ascolto_speaker_name(NSString* label) {
     if (!label.length) return @"—";
-    if ([label isEqual:@"ME"]) return ASTR(@"You");
+    /* Imported turns fall back to the capture channel when no speaker row exists. */
+    if ([label isEqual:@"ME"] || [label isEqual:@"MIC"]) return ASTR(@"You");
+    if ([label isEqual:@"SYS"]) return ASTR(@"Others");
     NSMutableString* digits = [NSMutableString string];
     for (NSUInteger index = 0; index < label.length; index++) {
         unichar character = [label characterAtIndex:index];
@@ -172,6 +174,12 @@ static NSString* ascolto_speaker_name(NSString* label) {
     }
     if (digits.length) return [NSString stringWithFormat:ASTR(@"Speaker %@"), digits];
     return label;
+}
+
+/* Turn times are offsets inside the recording, like the audio timeline. */
+static NSString* ascolto_turn_time(int64_t milliseconds) {
+    NSInteger seconds = (NSInteger)MAX((int64_t)0, milliseconds / 1000);
+    return [NSString stringWithFormat:@"%02ld:%02ld", (long)(seconds / 60), (long)(seconds % 60)];
 }
 
 static NSString* ascolto_initial(NSString* name) {
@@ -844,16 +852,102 @@ static NSString* ascolto_summary_heading(NSString* heading) {
 }
 
 - (NSView*)transcriptTabFor:(AscoltoCallRecord*)call {
-    (void)call;
-    return [self cardWithScroll:^(NSStackView* stack) {
+    NSView* card = [self cardWithScroll:^(NSStackView* stack) {
+        NSView* previous = [self transcriptHeader];
+        if (previous) {
+            [stack addArrangedSubview:previous];
+            [stack.widthAnchor constraintEqualToAnchor:previous.widthAnchor].active = YES;
+        }
+        NSArray<AscoltoCallTurn*>* turns = self.detail.turns ?: @[];
+        if (turns.count) {
+            NSDictionary<NSString*, NSNumber*>* slots = [self speakerSlotsForTurns:turns];
+            for (NSUInteger index = 0; index < turns.count; index++) {
+                AscoltoCallTurn* turn = turns[index];
+                NSString* label = turn.speakerLabel ?: @"";
+                NSView* row = [self transcriptTurn:turn slot:slots[label].integerValue];
+                if (previous) [stack setCustomSpacing:index ? 26 : 18 afterView:previous];
+                [stack addArrangedSubview:row];
+                [stack.widthAnchor constraintEqualToAnchor:row.widthAnchor].active = YES;
+                previous = row;
+            }
+            return;
+        }
+        /* Imported archives without committed rows still show their Markdown. */
         NSString* text = self.detail.transcriptMarkdown ?: @"";
         if (!text.length) text = ASTR(@"No transcript for this call yet.");
-        NSTextField* body = [AscoltoTheme label:text font:[AscoltoTheme bodyFont] color:AscoltoTheme.ink];
-        body.maximumNumberOfLines = 0;
-        body.selectable = YES;
-        [stack addArrangedSubview:body];
-        [stack.widthAnchor constraintEqualToAnchor:body.widthAnchor].active = YES;
+        if (previous) [stack setCustomSpacing:18 afterView:previous];
+        [self detailLabel:text toStack:stack font:[AscoltoTheme bodyFont] color:AscoltoTheme.ink];
     }];
+    card.identifier = @"transcriptTab";
+    return card;
+}
+
+/* The tab's own row. Without kept audio a quiet note takes the place of the
+ * audio bar and the cloud action, so neither can appear without an archive. */
+- (NSView*)transcriptHeader {
+    if ([self hasKeptAudio]) return nil;
+    NSView* row = [[NSView alloc] initWithFrame:NSZeroRect];
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    NSTextField* status = [AscoltoTheme label:ASTR(@"Audio not kept") font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
+    status.identifier = @"transcriptAudioStatus";
+    status.alignment = NSTextAlignmentRight;
+    status.translatesAutoresizingMaskIntoConstraints = NO;
+    [row addSubview:status];
+    [NSLayoutConstraint activateConstraints:@[
+        [status.leadingAnchor constraintGreaterThanOrEqualToAnchor:row.leadingAnchor],
+        [status.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+        [status.topAnchor constraintEqualToAnchor:row.topAnchor],
+        [status.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
+    ]];
+    return row;
+}
+
+/* One colour per speaker, shared with the Dettagli column: a speaker's slot is
+ * its place in the call's speaker list, and any label outside that list keeps
+ * its own slot instead of borrowing someone else's colour. */
+- (NSDictionary<NSString*, NSNumber*>*)speakerSlotsForTurns:(NSArray<AscoltoCallTurn*>*)turns {
+    NSMutableDictionary<NSString*, NSNumber*>* slots = [NSMutableDictionary dictionary];
+    NSArray<NSString*>* labels = self.detail.speakerLabels ?: @[];
+    for (NSUInteger index = 0; index < labels.count; index++) slots[labels[index]] = @(index);
+    for (AscoltoCallTurn* turn in turns) {
+        NSString* label = turn.speakerLabel ?: @"";
+        if (!slots[label]) slots[label] = @(slots.count);
+    }
+    return slots;
+}
+
+/* A turn: avatar, name and time on one line, the words underneath. */
+- (NSView*)transcriptTurn:(AscoltoCallTurn*)turn slot:(NSInteger)slot {
+    NSView* row = [[NSView alloc] initWithFrame:NSZeroRect];
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    NSString* name = ascolto_speaker_name(turn.speakerLabel);
+    NSView* avatar = [self avatarForName:name index:slot];
+    avatar.identifier = [@"turnAvatar:" stringByAppendingString:turn.speakerLabel ?: @""];
+    NSTextField* speaker = [AscoltoTheme label:name font:[AscoltoTheme semiboldFontOfSize:13] color:AscoltoTheme.ink];
+    speaker.translatesAutoresizingMaskIntoConstraints = NO;
+    NSTextField* time = [AscoltoTheme label:ascolto_turn_time(turn.startMS)
+                                      font:[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular]
+                                     color:AscoltoTheme.muted];
+    time.translatesAutoresizingMaskIntoConstraints = NO;
+    NSTextField* body = [AscoltoTheme label:turn.text font:[AscoltoTheme bodyFont] color:AscoltoTheme.ink];
+    body.maximumNumberOfLines = 0;
+    body.selectable = YES;
+    body.translatesAutoresizingMaskIntoConstraints = NO;
+    for (NSView* view in @[avatar, speaker, time, body]) [row addSubview:view];
+    [NSLayoutConstraint activateConstraints:@[
+        [avatar.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [avatar.topAnchor constraintEqualToAnchor:row.topAnchor],
+        [speaker.leadingAnchor constraintEqualToAnchor:avatar.trailingAnchor constant:11],
+        [speaker.centerYAnchor constraintEqualToAnchor:avatar.centerYAnchor],
+        [time.leadingAnchor constraintEqualToAnchor:speaker.trailingAnchor constant:10],
+        [time.centerYAnchor constraintEqualToAnchor:speaker.centerYAnchor],
+        [time.trailingAnchor constraintLessThanOrEqualToAnchor:row.trailingAnchor],
+        [body.leadingAnchor constraintEqualToAnchor:speaker.leadingAnchor],
+        [body.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+        [body.topAnchor constraintEqualToAnchor:avatar.bottomAnchor constant:4],
+        [body.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
+    ]];
+    return row;
 }
 
 - (NSView*)statusView:(NSString*)text tone:(AscoltoTone)tone {
@@ -994,6 +1088,15 @@ static NSString* ascolto_summary_heading(NSString* heading) {
     return ascolto_file_exists(call.transcriptPath);
 }
 
+/* Kept audio is a saved archive on disk, not a database row: playback, skips
+ * and the cloud action all depend on the file being there. */
+- (BOOL)hasKeptAudio {
+    NSDictionary<NSString*, NSString*>* artifacts = self.detail.artifacts ?: @{};
+    for (NSString* kind in @[@"audio_m4a", @"audio_mic_flac", @"audio_sys_flac"])
+        if (ascolto_file_exists(artifacts[kind])) return YES;
+    return NO;
+}
+
 - (NSString*)transcriptionDetailFor:(AscoltoCallRecord*)call model:(NSString*)model {
     NSString* time = [self fileTime:call.transcriptPath];
     NSMutableArray<NSString*>* parts = [NSMutableArray array];
@@ -1094,6 +1197,7 @@ static NSString* ascolto_summary_heading(NSString* heading) {
         for (NSUInteger index = 0; index < labels.count; index++) {
             NSString* name = ascolto_speaker_name(labels[index]);
             NSView* avatar = [self avatarForName:name index:(NSInteger)index];
+            avatar.identifier = [@"detailAvatar:" stringByAppendingString:labels[index]];
             NSTextField* nameLabel = [AscoltoTheme label:name font:[AscoltoTheme mediumFontOfSize:13] color:AscoltoTheme.ink];
             NSStackView* row = [NSStackView stackViewWithViews:@[avatar, nameLabel]];
             row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
@@ -1437,8 +1541,7 @@ static NSString* ascolto_summary_heading(NSString* heading) {
     [lines addObject:[NSString stringWithFormat:@"Transcript: %@", ascolto_file_exists(call.transcriptPath) ? @"present" : @"absent"]];
     [lines addObject:[NSString stringWithFormat:@"Summary: %@", ascolto_file_exists(call.recapPath) ? @"present" : @"absent"]];
     [lines addObject:[NSString stringWithFormat:@"Live translation: %@", ascolto_file_exists(call.translationPath) ? @"present" : @"absent"]];
-    NSDictionary<NSString*, NSString*>* artifacts = self.detail.artifacts ?: @{};
-    BOOL audio = ascolto_file_exists(artifacts[@"audio_m4a"]) || ascolto_file_exists(artifacts[@"audio_mic_flac"]) || ascolto_file_exists(artifacts[@"audio_sys_flac"]);
+    BOOL audio = [self hasKeptAudio];
     [lines addObject:[NSString stringWithFormat:@"Audio kept: %@", audio ? @"yes" : @"no"]];
     [lines addObject:[NSString stringWithFormat:@"Generated: %@", [iso stringFromDate:NSDate.date]]];
     return [lines componentsJoinedByString:@"\n"];

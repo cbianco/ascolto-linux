@@ -194,10 +194,15 @@ Opening a call replaces the list with its header, the **Riassunto**,
 carries the title, date, start time, duration, participant count and the
 language of the committed turns; the folder action shows the call in Finder.
 Dettagli lists participants, the transcription model and only the files that
-exist on disk, so a deleted artifact never appears. The summary tab renders the
-saved recap Markdown with Italian section names and keeps its timing citations
-in the file; **Rigenera riassunto** runs the AI worker for that session in the
-background, shows progress and cannot run twice at once. Activity summarises
+exist on disk, so a deleted artifact never appears. The transcript tab renders
+the committed turns in time order, each with a speaker avatar, name and start
+time; a speaker keeps one pastel colour across turns and the Dettagli column.
+Archives without committed rows still show their saved Markdown. A call without
+kept audio shows a quiet **Audio non conservato** note in place of the audio
+bar and the cloud action. The summary tab renders the saved recap Markdown
+with Italian section names and keeps its timing citations in the file;
+**Rigenera riassunto** runs the AI worker for that session in the background,
+shows progress and cannot run twice at once. Activity summarises
 recording, transcription, live translation and summary, and copies an
 allowlisted diagnostic report that contains no audio, transcript or title text.
 `src/macos/history.m` loads these facts and the bounded file previews off the UI

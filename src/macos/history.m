@@ -20,6 +20,9 @@ static sqlite3* open_history_database(NSString* config) {
     return db;
 }
 
+@implementation AscoltoCallTurn
+@end
+
 @implementation AscoltoCallDetail
 @end
 
@@ -114,6 +117,7 @@ void AscoltoLoadRecentCalls(NSString* configPath, NSInteger limit, void (^comple
 static void load_detail(NSString* config, int64_t sessionID, void (^completion)(AscoltoCallDetail*)) {
     AscoltoCallDetail* detail = [AscoltoCallDetail new];
     detail.speakerLabels = @[];
+    detail.turns = @[];
     detail.artifacts = @{};
     detail.language = @"";
     detail.transcriptionModelID = @"";
@@ -146,6 +150,25 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
             sqlite3_finalize(statement);
         }
         detail.speakerLabels = labels;
+        NSMutableArray<AscoltoCallTurn*>* turns = [NSMutableArray array];
+        if (sqlite3_prepare_v2(db,
+            "SELECT coalesce(sp.label,u.channel),u.start_ms,u.end_ms,u.text"
+            " FROM utterances u LEFT JOIN speakers sp ON sp.id=u.speaker_id"
+            " WHERE u.session_id=?1 ORDER BY u.start_ms,u.id", -1, &statement, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(statement, 1, (sqlite3_int64)sessionID);
+            while (sqlite3_step(statement) == SQLITE_ROW) {
+                NSString* text = [(column(statement, 3) ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if (!text.length) continue;
+                AscoltoCallTurn* turn = [AscoltoCallTurn new];
+                turn.speakerLabel = column(statement, 0) ?: @"";
+                turn.startMS = sqlite3_column_int64(statement, 1);
+                turn.endMS = sqlite3_column_int64(statement, 2);
+                turn.text = text;
+                [turns addObject:turn];
+            }
+            sqlite3_finalize(statement);
+        }
+        detail.turns = turns;
         NSMutableDictionary<NSString*, NSString*>* artifacts = [NSMutableDictionary dictionary];
         NSString* recapPath = nil;
         NSString* transcriptPath = nil;

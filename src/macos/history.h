@@ -23,8 +23,18 @@
 - (NSString*)participantsText;
 @end
 
+/* One committed turn of the canonical transcript. Times are offsets inside the
+ * recording, the same timeline the audio bar uses. */
+@interface AscoltoCallTurn : NSObject
+@property (nonatomic, copy) NSString* speakerLabel;
+@property (nonatomic, assign) int64_t startMS;
+@property (nonatomic, assign) int64_t endMS;
+@property (nonatomic, copy) NSString* text;
+@end
+
 /* Runs the query on a private serial queue and calls back on the main queue. */
 void AscoltoLoadRecentCalls(NSString* configPath, NSInteger limit, void (^completion)(NSArray<AscoltoCallRecord*>* calls));
+
 /* Facts that belong to one call and are read only when its detail opens. */
 @interface AscoltoCallDetail : NSObject
 @property (nonatomic, copy) NSArray<NSString*>* speakerLabels;
@@ -34,6 +44,8 @@ void AscoltoLoadRecentCalls(NSString* configPath, NSInteger limit, void (^comple
 /* Every recorded artifact kind and path; callers show only existing files. */
 @property (nonatomic, copy) NSDictionary<NSString*, NSString*>* artifacts;
 @property (nonatomic, assign) NSInteger turnCount;
+/* Every committed turn in time order; the Transcript tab renders these. */
+@property (nonatomic, copy) NSArray<AscoltoCallTurn*>* turns;
 /* Bounded previews read off the UI thread with the rest of the detail. */
 @property (nonatomic, copy) NSString* recapMarkdown;
 @property (nonatomic, copy) NSString* transcriptMarkdown;

@@ -237,6 +237,7 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"Summary completed": @"Completato",
             @"No saved files": @"Nessun file salvato",
             @"No transcript for this call yet.": @"Nessuna trascrizione per questa call.",
+            @"Audio not kept": @"Audio non conservato",
             @"Not generated": @"Non generato",
             @"Unavailable": @"Non disponibile",
             @"during the call": @"durante la call",
