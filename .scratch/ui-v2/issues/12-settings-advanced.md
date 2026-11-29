@@ -16,4 +16,4 @@ Advanced holds keywords and two subpages with breadcrumbs: Cloud transcription, 
 
 ## Comments
 
-The Activity subpage embeds the previous Activity view (English, two panes), not the compact list of board 08b. Waiting for the user to choose.
+The Activity subpage embeds the previous Activity view (English, two panes), not the compact list of board 08b. The user chose the designed list: ticket 20.
