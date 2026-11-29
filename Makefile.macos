@@ -41,6 +41,7 @@ REGRESSION := $(BIN_DIR)/ascolto-regression
 CONTROL  := $(BIN_DIR)/ascoltoctl
 APP_BIN  := $(BIN_DIR)/ascolto
 APP_BUNDLE := $(BIN_DIR)/Ascolto.app
+APP_VERSION := 2.0
 TRANSLATE_HELPER := $(BIN_DIR)/ascolto-translate
 BUNDLE_STAMP := $(APP_BUNDLE)/Contents/.packaged
 SIGN_STAMP := build/macos/codesign-identity
@@ -144,7 +145,7 @@ $(BUNDLE_STAMP): $(APP_BIN) models/whistle.cact $(RUNTIME_FILES) assets/chatgpt-
 		'  <key>CFBundleDisplayName</key><string>Ascolto</string>' \
 		'  <key>CFBundleIconFile</key><string>Ascolto</string>' \
 		'  <key>CFBundlePackageType</key><string>APPL</string>' \
-		'  <key>CFBundleShortVersionString</key><string>1.0</string>' \
+		'  <key>CFBundleShortVersionString</key><string>$(APP_VERSION)</string>' \
 		'  <key>LSUIElement</key><true/>' \
 		'  <key>NSMicrophoneUsageDescription</key><string>Ascolto usa il microfono per trascrivere la tua voce durante le call.</string>' \
 		'  <key>NSAudioCaptureUsageDescription</key><string>Ascolto cattura l audio di sistema della call per distinguere e trascrivere gli altri partecipanti.</string>' \

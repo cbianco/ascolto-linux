@@ -221,16 +221,16 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
         sidebar.autoresizingMask = NSViewHeightSizable;
         [window.contentView addSubview:sidebar];
 
-        AscoltoFillView* earMark = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
-        earMark.fillColor = AscoltoTheme.primaryButton;
-        earMark.cornerRadius = 8;
+        /* The app icon itself; unbundled test binaries have no icon resource. */
+        NSImageView* earMark = [[NSImageView alloc] initWithFrame:NSZeroRect];
+        NSString* iconPath = [NSBundle.mainBundle pathForResource:@"Ascolto" ofType:@"icns"];
+        earMark.image = iconPath ? [[NSImage alloc] initWithContentsOfFile:iconPath]
+                                 : [NSImage imageNamed:NSImageNameApplicationIcon];
+        earMark.imageScaling = NSImageScaleProportionallyUpOrDown;
+        earMark.identifier = @"sidebarBrandIcon";
+        earMark.accessibilityElement = NO;
         earMark.translatesAutoresizingMaskIntoConstraints = NO;
         [sidebar addSubview:earMark];
-        NSTextField* earGlyph = [self label:@"◉" size:13 bold:YES];
-        earGlyph.textColor = NSColor.whiteColor;
-        earGlyph.alignment = NSTextAlignmentCenter;
-        earGlyph.translatesAutoresizingMaskIntoConstraints = NO;
-        [sidebar addSubview:earGlyph];
         NSTextField* brand = [self label:@"Ascolto" size:17 bold:YES];
         brand.textColor = AscoltoTheme.ink;
         brand.translatesAutoresizingMaskIntoConstraints = NO;
@@ -285,7 +285,9 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
         }
         _pageNavigation = pageNav;
         _pageButtons = pageButtons;
-        NSTextField* footer = [self label:@"Menu bar · v1.0" size:10 bold:NO];
+        NSString* version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+        NSTextField* footer = [self label:version ? [@"Menu bar · v" stringByAppendingString:version] : @"Menu bar"
+                                     size:10 bold:NO];
         footer.textColor = AscoltoTheme.muted;
         footer.translatesAutoresizingMaskIntoConstraints = NO;
         [sidebar addSubview:footer];
@@ -313,13 +315,11 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
         _settingsBadgeCenter = [badge.centerYAnchor constraintEqualToAnchor:((NSButton*)navigation[1]).centerYAnchor];
 
         [NSLayoutConstraint activateConstraints:@[
-            [earMark.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:16],
+            [earMark.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:14],
             [earMark.topAnchor constraintEqualToAnchor:sidebar.topAnchor constant:34],
-            [earMark.widthAnchor constraintEqualToConstant:28],
-            [earMark.heightAnchor constraintEqualToConstant:28],
-            [earGlyph.centerXAnchor constraintEqualToAnchor:earMark.centerXAnchor],
-            [earGlyph.centerYAnchor constraintEqualToAnchor:earMark.centerYAnchor],
-            [brand.leadingAnchor constraintEqualToAnchor:earMark.trailingAnchor constant:12],
+            [earMark.widthAnchor constraintEqualToConstant:32],
+            [earMark.heightAnchor constraintEqualToConstant:32],
+            [brand.leadingAnchor constraintEqualToAnchor:earMark.trailingAnchor constant:10],
             [brand.topAnchor constraintEqualToAnchor:earMark.topAnchor constant:-3],
             [subtitle.leadingAnchor constraintEqualToAnchor:brand.leadingAnchor],
             [subtitle.topAnchor constraintEqualToAnchor:brand.bottomAnchor constant:-2],

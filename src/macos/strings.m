@@ -142,7 +142,6 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"Calls": @"Call",
             @"Settings": @"Impostazioni",
             @"on this Mac": @"sul Mac",
-            @"Menu bar · v1.0": @"Menu bar · v1.0",
             @"Live translation": @"Traduzione live",
             @"Activity & diagnostics": @"Attività e diagnostica",
             @"General": @"Generali",
