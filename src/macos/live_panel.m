@@ -114,11 +114,15 @@ void ascolto_live_last_pair(ascolto_live_app_t* app, NSString** original,
     if (translation) *translation = last.translation;
 }
 
-/* A turn shows its translation only when one exists and the language pack
- * is installed; search follows what the panel reads. */
+/* A turn shows the translation it actually has. One missing pack must not hide
+ * translations that succeeded earlier in the same call, so the current badge
+ * state is never applied to a finished turn. */
 static BOOL live_turn_translated(AscoltoLiveTurn* turn, BOOL languageMissing) {
-    if (languageMissing || !turn.translation.length) return NO;
-    return ![turn.translation isEqualToString:ASTR(@"Translation unavailable")];
+    (void)languageMissing;
+    if (!turn.translation.length) return NO;
+    NSString* unavailable = ASTR(@"Translation unavailable");
+    return ![turn.translation isEqualToString:unavailable] &&
+           ![turn.translation isEqualToString:@"Traduzione non disponibile"];
 }
 
 static NSArray<AscoltoLiveSearchMatch*>* ascolto_live_search_matches(
@@ -1142,9 +1146,11 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     BOOL translated = live_turn_translated(turn, _languageMissing);
     NSString* primary = translated ? turn.translation : turn.original;
     /* Original only is quieter than a translation, as in the design. */
-    NSFont* mainFont = _languageMissing
-        ? [NSFont systemFontOfSize:MAX(11, _textSize - 2) weight:NSFontWeightRegular]
-        : [NSFont systemFontOfSize:_textSize weight:NSFontWeightSemibold];
+    /* The type follows the turn, not the current pack: a translated turn keeps
+       its translation in the reading size even while a later pack is missing. */
+    NSFont* mainFont = translated
+        ? [NSFont systemFontOfSize:_textSize weight:NSFontWeightSemibold]
+        : [NSFont systemFontOfSize:MAX(11, _textSize - 2) weight:NSFontWeightRegular];
     NSFont* secondaryFont = [AscoltoTheme captionFont];
 
     NSMutableArray<NSValue*>* primaryRanges = [NSMutableArray array];

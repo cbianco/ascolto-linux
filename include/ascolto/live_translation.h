@@ -74,6 +74,15 @@ int ascolto_translation_split_sentences(
     char segments[][ASCOLTO_TRANSLATION_SEGMENT_MAX],
     int max_segments);
 
+/* Same split, plus the unwritten remainder: a caller that stops at max_segments
+ * can consume the rest instead of presenting a partial translation. `rest` is
+ * NULL when the whole text was returned. */
+int ascolto_translation_split_sentences_ex(
+    const char *text,
+    char segments[][ASCOLTO_TRANSLATION_SEGMENT_MAX],
+    int max_segments,
+    const char **rest);
+
 /* --------------------------------------------------------------------------
  * Turn -> ASR -> sentence split -> translation. The caller supplies the
  * backends; the pipeline owns no model, process or file.
@@ -105,6 +114,14 @@ void ascolto_live_pipeline_feed(ascolto_live_pipeline_t *pipeline,
                                 const float *pcm, int count);
 void ascolto_live_pipeline_flush(ascolto_live_pipeline_t *pipeline);
 void ascolto_live_pipeline_skip(ascolto_live_pipeline_t *pipeline, int64_t samples);
+
+/* --------------------------------------------------------------------------
+ * Bounded caption text for a panel. Evicts whole turns, never half a character:
+ * a truncated UTF-8 sequence makes Foundation decode nil and blank the panel.
+ * `used` is the current length, updated in place.
+ * -------------------------------------------------------------------------- */
+
+void ascolto_live_text_append(char *buffer, size_t capacity, size_t *used, const char *text);
 
 /* --------------------------------------------------------------------------
  * Bounded worker. The producer never blocks: overflow is counted and the

@@ -22,6 +22,7 @@ struct ascolto_live_runtime {
     FILE *jsonl;
     FILE *md;
     int turns;
+    bool write_failed; /* Persistent: reported once, capture keeps running. */
     /* Recording time the runtime started at. Its own segment times count from
        the first sample it saw, so a reader needs this to place them. */
     double timeline_offset_s;
@@ -48,18 +49,8 @@ static void append_live_text(ascolto_live_runtime_t *runtime, const char *text) 
     if (!runtime || !text || !text[0]) return;
     pthread_mutex_lock(&runtime->app->live_lock);
     size_t used = strlen(runtime->app->live_text);
-    size_t add = strlen(text);
-    if (used + add + 1 >= sizeof(runtime->app->live_text)) {
-        size_t keep = sizeof(runtime->app->live_text) / 2;
-        if (used > keep) {
-            memmove(runtime->app->live_text, runtime->app->live_text + used - keep, keep);
-            used = keep;
-            runtime->app->live_text[used] = '\0';
-        }
-    }
-    if (used + add + 1 < sizeof(runtime->app->live_text)) {
-        memcpy(runtime->app->live_text + used, text, add + 1);
-    }
+    ascolto_live_text_append(runtime->app->live_text, sizeof(runtime->app->live_text),
+                             &used, text);
     pthread_mutex_unlock(&runtime->app->live_lock);
 }
 
@@ -92,21 +83,29 @@ static int ensure_artifact(ascolto_live_runtime_t *runtime) {
     return 0;
 }
 
-static void write_start(ascolto_live_runtime_t *runtime) {
-    if (ensure_artifact(runtime)) return;
-    fprintf(runtime->jsonl, "{\"event\":\"live_translation_start\",\"provisional\":true,"
-            "\"source_language\":\"auto\",\"target_language\":\"it\","
-            "\"start_offset_s\":%.3f,\"model\":\"%s\"}\n",
-            runtime->timeline_offset_s, runtime->translator ? "apple" : "unavailable");
-    fflush(runtime->jsonl);
+static void write_failure(ascolto_live_runtime_t *runtime) {
+    if (!runtime) return;
+    runtime->write_failed = true;
+    set_status(runtime, "Impossibile salvare la traduzione live");
 }
 
-static void write_caption(ascolto_live_runtime_t *runtime, double start_s, double end_s,
+static void write_start(ascolto_live_runtime_t *runtime) {
+    if (ensure_artifact(runtime)) { write_failure(runtime); return; }
+    if (fprintf(runtime->jsonl, "{\"event\":\"live_translation_start\",\"provisional\":true,"
+                "\"source_language\":\"auto\",\"target_language\":\"it\","
+                "\"start_offset_s\":%.3f,\"model\":\"%s\"}\n",
+                runtime->timeline_offset_s, runtime->translator ? "apple" : "unavailable") < 0 ||
+        fflush(runtime->jsonl) != 0) write_failure(runtime);
+}
+
+/* Returns whether the caption reached both artifacts; the display is written
+ * either way, because losing the panel does not help a broken disk. */
+static bool write_caption(ascolto_live_runtime_t *runtime, double start_s, double end_s,
                           const char *source, const char *translated,
                           const char *language, bool translated_ok) {
     if (ensure_artifact(runtime)) {
-        set_status(runtime, "Impossibile scrivere il file della traduzione");
-        return;
+        write_failure(runtime);
+        return false;
     }
     char time[16];
     timestamp(start_s, time, sizeof(time));
@@ -121,28 +120,38 @@ static void write_caption(ascolto_live_runtime_t *runtime, double start_s, doubl
     fprintf(runtime->jsonl, ",\"model\":\"%s\",\"status\":\"%s\"}}\n",
             runtime->translator ? "apple" : "unavailable",
             translated_ok ? "ok" : "unavailable");
-    fflush(runtime->jsonl);
+    bool ok = fflush(runtime->jsonl) == 0;
 
-    fprintf(runtime->md, "## [%s] Altri\n\n%s\n\n", time, source);
-    if (translated_ok && translated && translated[0]) fprintf(runtime->md, "%s\n\n", translated);
-    else fprintf(runtime->md, "_Traduzione non disponibile._\n\n");
-    fflush(runtime->md);
+    if (fprintf(runtime->md, "## [%s] Altri%s%s\n\n%s\n\n", time,
+                language && language[0] ? " · " : "", language ? language : "", source) < 0)
+        ok = false;
+    if (translated_ok && translated && translated[0]) {
+        if (fprintf(runtime->md, "%s\n\n", translated) < 0) ok = false;
+    } else if (fprintf(runtime->md, "_Traduzione non disponibile._\n\n") < 0) {
+        ok = false;
+    }
+    if (fflush(runtime->md) != 0) ok = false;
+    if (!ok) write_failure(runtime);
 
     char block[4096];
-    snprintf(block, sizeof(block), "[%s] Altri%s\n%s\n", time,
-             language && language[0] ? " · " : "", source);
+    /* The detected language belongs on the header, and a failed translation is a
+       status, never text: a localized UI must not show an Italian sentence where
+       a translation goes. */
+    snprintf(block, sizeof(block), "[%s] Altri%s%s\n%s\n", time,
+             language && language[0] ? " · " : "", language ? language : "", source);
     append_live_text(runtime, block);
     if (translated_ok && translated && translated[0]) {
         snprintf(block, sizeof(block), "→ %s\n\n", translated);
         append_live_text(runtime, block);
     } else {
-        append_live_text(runtime, "→ Traduzione non disponibile\n\n");
+        append_live_text(runtime, "\n");
     }
+    if (!ok) return false;
     runtime->turns++;
     char status[128];
-    if (translated_ok) snprintf(status, sizeof(status), "Traduzione live · %d turni", runtime->turns);
-    else snprintf(status, sizeof(status), "Traduzione non disponibile · originale visibile");
+    snprintf(status, sizeof(status), "Traduzione live · %d turni", runtime->turns);
     set_status(runtime, status);
+    return true;
 }
 
 static int transcribe_cb(void *context, const float *pcm, int count,
@@ -239,7 +248,8 @@ ascolto_live_runtime_t *ascolto_live_runtime_start(ascolto_live_app_t *app) {
     pthread_mutex_lock(&app->live_lock);
     app->live_active = true;
     app->live_language_missing = false;
-    app->live_text[0] = '\0';
+    /* Turning translation off and on keeps the call's earlier turns: only a new
+       session starts with an empty panel. */
     snprintf(app->live_status, sizeof(app->live_status), "%s",
              runtime->translator ? "Traduzione live attiva" : "Motore di traduzione non disponibile");
     pthread_mutex_unlock(&app->live_lock);
@@ -248,6 +258,8 @@ ascolto_live_runtime_t *ascolto_live_runtime_start(ascolto_live_app_t *app) {
     if (ascolto_live_worker_start(runtime->worker)) {
         ascolto_live_worker_destroy(runtime->worker);
         ascolto_translation_destroy(runtime->translator);
+        if (runtime->jsonl) fclose(runtime->jsonl);
+        if (runtime->md) fclose(runtime->md);
         pthread_mutex_lock(&app->live_lock);
         app->live_active = false;
         snprintf(app->live_status, sizeof(app->live_status), "Impossibile avviare la traduzione live");

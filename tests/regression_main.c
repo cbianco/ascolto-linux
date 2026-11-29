@@ -369,6 +369,33 @@ static int verify_pause_timeline(const char* directory) {
     return pass ? 0 : 1;
 }
 
+/* A live translation that cannot write its artifacts says so and keeps the
+   session running; capture must never stop because the disk is broken. */
+static int verify_live_write_failure(const char* directory) {
+    ascolto_live_app_t app;
+    if (init_app(&app, directory, "live-write")) return 1;
+    char blocker[1024];
+    snprintf(blocker, sizeof(blocker), "%s/live-blocker", directory);
+    FILE* file = fopen(blocker, "w");
+    if (!file) { ascolto_live_app_free(&app); return 1; }
+    fputs("not a directory", file);
+    fclose(file);
+    /* The call folder cannot be created below a regular file. */
+    snprintf(app.files.md_path, sizeof(app.files.md_path), "%s/sub/transcript.md", blocker);
+    ascolto_live_runtime_t* runtime = ascolto_live_runtime_start(&app);
+    char status[128] = {0}, text[128] = {0};
+    bool active = false;
+    if (runtime) ascolto_live_app_copy_live_state(&app, text, sizeof(text), status, sizeof(status), &active, NULL);
+    bool pass = runtime != NULL && active &&
+                strcmp(status, "Impossibile salvare la traduzione live") == 0;
+    ascolto_live_runtime_stop(runtime);
+    pass = pass && !app.live_active;
+    printf("[%s] Live translation reports an unwritable artifact and keeps recording\n",
+           pass ? "PASS" : "FAIL");
+    ascolto_live_app_free(&app);
+    return pass ? 0 : 1;
+}
+
 int main(void) {
     char directory[] = "/tmp/ascolto-regression.XXXXXX";
     if (!mkdtemp(directory)) return 1;
@@ -377,6 +404,7 @@ int main(void) {
     failures += verify_committed_stop(directory, true);
     failures += verify_overflow_time(directory);
     failures += verify_pause_timeline(directory);
+    failures += verify_live_write_failure(directory);
     printf("Regression result: %d failed\n", failures);
     return failures ? 1 : 0;
 }

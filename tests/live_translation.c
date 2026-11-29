@@ -186,6 +186,37 @@ static void test_sentences(void) {
     CHECK(count == 2);
     for (int i = 0; i < count; i++)
         CHECK(strlen(segments[i]) < ASCOLTO_TRANSLATION_SEGMENT_MAX);
+
+    /* More sentences than the caller asked for: the remainder is reported. */
+    char many[4096] = {0};
+    for (int i = 0; i < 40; i++) strcat(many, "Yes. ");
+    strcat(many, "Last sentence. ");
+    const char *rest = NULL;
+    count = ascolto_translation_split_sentences_ex(many, segments, ASCOLTO_TRANSLATION_SEGMENTS_MAX, &rest);
+    CHECK(count == ASCOLTO_TRANSLATION_SEGMENTS_MAX);
+    CHECK(rest && strstr(rest, "Last sentence."));
+    count = ascolto_translation_split_sentences(many, segments, ASCOLTO_TRANSLATION_SEGMENTS_MAX);
+    CHECK(count == ASCOLTO_TRANSLATION_SEGMENTS_MAX);
+
+    /* A long word with multibyte characters keeps every byte sequence whole. */
+    char wide[1400];
+    int used = 0;
+    for (int i = 0; i < 400 && used + 2 < (int)sizeof(wide); i++) {
+        wide[used++] = (char)0xC3; /* "è" */
+        wide[used++] = (char)0xA8;
+    }
+    wide[used] = '\0';
+    count = ascolto_translation_split_sentences(wide, segments, ASCOLTO_TRANSLATION_SEGMENTS_MAX);
+    CHECK(count >= 1);
+    size_t total = 0;
+    for (int i = 0; i < count; i++) {
+        size_t length = strlen(segments[i]);
+        CHECK((length % 2) == 0);
+        for (size_t n = 0; n < length; n += 2)
+            CHECK((unsigned char)segments[i][n] == 0xC3 && (unsigned char)segments[i][n + 1] == 0xA8);
+        total += length;
+    }
+    CHECK(total == (size_t)used);
 }
 
 
@@ -251,6 +282,15 @@ static void fake_caption(void *ctx, double start_s, double end_s, const char *so
     log->translated_ok = translated_ok;
 }
 
+static char long_text_buffer[8192];
+static int long_text_transcribe(void *ctx, const float *pcm, int count, char *text,
+                                size_t text_cap, char *language, size_t language_cap) {
+    (void)ctx; (void)pcm; (void)count;
+    snprintf(text, text_cap, "%s", long_text_buffer);
+    snprintf(language, language_cap, "en");
+    return 0;
+}
+
 static void test_pipeline(void) {
     const int total = ASCOLTO_SAMPLE_RATE * 3 / 2;
     float *samples = calloc((size_t)total, sizeof(float));
@@ -273,6 +313,28 @@ static void test_pipeline(void) {
     CHECK(log.end_s > 1.0 && log.end_s < 1.2);
     ascolto_live_pipeline_destroy(pipeline);
     free(samples);
+}
+
+/* 33 sentences must not be published as a complete translation of 32. */
+static void test_pipeline_long_text(void) {
+    pipeline_log_t log = {0};
+    ascolto_live_pipeline_t *pipeline = ascolto_live_pipeline_create(
+        NULL, long_text_transcribe, fake_translate, fake_caption, &log);
+    CHECK(pipeline);
+    float samples[ASCOLTO_SAMPLE_RATE];
+    tone(samples, 0, ASCOLTO_SAMPLE_RATE);
+    ascolto_live_pipeline_feed(pipeline, samples, ASCOLTO_SAMPLE_RATE);
+    ascolto_live_pipeline_flush(pipeline);
+    CHECK(log.captions == 1);
+    /* All 34 sentences passed the translator, not the first 32. */
+    CHECK(log.translate_calls == 34);
+    CHECK(log.translated_ok);
+    int ciao = 0, last = 0;
+    for (const char *found = log.translated; (found = strstr(found, "Ciao.")) != NULL; found++) ciao++;
+    for (const char *found = log.translated; (found = strstr(found, "Come stai?")) != NULL; found++) last++;
+    CHECK(ciao == 0);
+    CHECK(last == 34);   /* 33 "Yes." plus "Last sentence." */
+    ascolto_live_pipeline_destroy(pipeline);
 }
 
 static void test_pipeline_translation_failure(void) {
@@ -421,6 +483,46 @@ static void test_worker_overflow_keeps_time(void) {
     free(silence);
 }
 
+/* Every byte sequence left in the panel must be a whole character. */
+static bool valid_utf8(const char *text) {
+    const unsigned char *p = (const unsigned char *)text;
+    while (*p) {
+        int extra = *p < 0x80 ? 0 : (*p & 0xE0) == 0xC0 ? 1 : (*p & 0xF0) == 0xE0 ? 2 : (*p & 0xF8) == 0xF0 ? 3 : -1;
+        if (extra < 0) return false;
+        p++;
+        for (int i = 0; i < extra; i++, p++)
+            if ((*p & 0xC0) != 0x80) return false;
+    }
+    return true;
+}
+
+/* A full panel drops whole turns, in valid UTF-8, keeping the newest ones. */
+static void test_panel_text_keeps_whole_turns(void) {
+    char buffer[256] = {0};
+    size_t used = 0;
+    for (int i = 0; i < 40; i++) {
+        char block[128];
+        snprintf(block, sizeof(block), "[00:%02d] Altri · it\nSeduta è finita 🎙️ %d\n→ Riunione è chiusa %d\n\n",
+                 i, i, i);
+        ascolto_live_text_append(buffer, sizeof(buffer), &used, block);
+        CHECK(used == strlen(buffer) && used < sizeof(buffer));
+        CHECK(valid_utf8(buffer));
+        CHECK(used == 0 || buffer[0] == '[');
+    }
+    /* The newest turn survives; the oldest were dropped whole. */
+    CHECK(strstr(buffer, "Riunione è chiusa 39"));
+    CHECK(!strstr(buffer, "[00:00]"));
+    /* Longest single turn that cannot fit on its own is cut at a character. */
+    char big[512];
+    memset(big, 0, sizeof(big));
+    for (int i = 0; i < 200; i++) strcat(big, "è");
+    char small[64] = {0};
+    size_t small_used = 0;
+    ascolto_live_text_append(small, sizeof(small), &small_used, big);
+    CHECK(small_used < sizeof(small) && valid_utf8(small));
+    CHECK(small_used % 2 == 0);
+}
+
 int main(void) {
     test_vad_one_turn();
     test_vad_max_turn();
@@ -428,12 +530,17 @@ int main(void) {
     test_vad_flush();
     test_queue();
     test_sentences();
+    memset(long_text_buffer, 0, sizeof(long_text_buffer));
+    for (int i = 0; i < 33; i++) strcat(long_text_buffer, "Yes. ");
+    strcat(long_text_buffer, "Last sentence.");
     test_pipeline();
+    test_pipeline_long_text();
     test_pipeline_translation_failure();
     test_worker();
     test_worker_overflow();
     test_vad_gap_keeps_time();
     test_worker_overflow_keeps_time();
+    test_panel_text_keeps_whole_turns();
     printf("Live translation checks: %d\n", checks);
     return 0;
 }

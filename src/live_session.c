@@ -331,6 +331,11 @@ static int start_session_unlocked(ascolto_live_app_t* app, bool is_manual) {
         return -1;
     }
 
+    /* A new call starts with an empty panel: earlier turns belong to the call
+       that produced them, and only that one. */
+    pthread_mutex_lock(&app->live_lock);
+    app->live_text[0] = '\0';
+    pthread_mutex_unlock(&app->live_lock);
     if (app->config.live_translation && !app->live_runtime)
         app->live_runtime = ascolto_live_runtime_start(app);
     ascolto_diarizer_init(&app->diarizer, app->config.diarizer_threshold);

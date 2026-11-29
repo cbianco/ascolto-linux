@@ -311,10 +311,24 @@ static bool sentence_end(char c) {
     return c == '.' || c == '?' || c == '!';
 }
 
-int ascolto_translation_split_sentences(
+/* A byte cut that would split a UTF-8 sequence moves back to its first byte,
+ * and forward again when that leaves nothing to copy. */
+static const char *utf8_back(const char *position, const char *start) {
+    while (position > start && ((unsigned char)*position & 0xC0) == 0x80) position--;
+    return position;
+}
+
+static const char *utf8_forward(const char *position) {
+    while (((unsigned char)*position & 0xC0) == 0x80) position++;
+    return position;
+}
+
+int ascolto_translation_split_sentences_ex(
     const char *text,
     char segments[][ASCOLTO_TRANSLATION_SEGMENT_MAX],
-    int max_segments) {
+    int max_segments,
+    const char **rest) {
+    if (rest) *rest = NULL;
     if (!text || !segments || max_segments <= 0) return 0;
     if (max_segments > ASCOLTO_TRANSLATION_SEGMENTS_MAX)
         max_segments = ASCOLTO_TRANSLATION_SEGMENTS_MAX;
@@ -335,9 +349,11 @@ int ascolto_translation_split_sentences(
                 break;
             }
             if ((size_t)(cursor - start) >= ASCOLTO_TRANSLATION_SEGMENT_MAX - 1) {
-                const char *split = cursor;
+                /* Prefer a word boundary, but never split a character. */
+                const char *split = utf8_back(cursor, start);
                 while (split > start && !isspace((unsigned char)split[-1])) split--;
-                if (split == start) split = cursor;
+                if (split == start) split = utf8_back(cursor, start);
+                if (split == start) split = utf8_forward(cursor);
                 segment_end = split;
                 cursor = split;
                 break;
@@ -359,7 +375,16 @@ int ascolto_translation_split_sentences(
         cursor = segment_end;
         while (*cursor && isspace((unsigned char)*cursor)) cursor++;
     }
+    /* Whatever is left is reported, not silently dropped. */
+    if (rest && *cursor) *rest = cursor;
     return count;
+}
+
+int ascolto_translation_split_sentences(
+    const char *text,
+    char segments[][ASCOLTO_TRANSLATION_SEGMENT_MAX],
+    int max_segments) {
+    return ascolto_translation_split_sentences_ex(text, segments, max_segments, NULL);
 }
 
 struct ascolto_live_pipeline {
@@ -380,30 +405,40 @@ static void pipeline_turn(const float *pcm, int count, double start_s, double en
         return;
 
     char segments[ASCOLTO_TRANSLATION_SEGMENTS_MAX][ASCOLTO_TRANSLATION_SEGMENT_MAX];
-    int segment_count = ascolto_translation_split_sentences(text, segments,
-                                                            ASCOLTO_TRANSLATION_SEGMENTS_MAX);
-    if (segment_count == 0) return;
-
     char translated[4096] = {0};
     bool complete = true;
+    bool any = false;
     const char *source_language = language[0] ? language : "auto";
-    for (int i = 0; i < segment_count; i++) {
-        char part[ASCOLTO_TRANSLATION_SEGMENT_MAX * 2] = {0};
-        char error[128] = {0};
-        if (pipeline->translate(pipeline->ctx, segments[i], source_language,
-                                part, sizeof(part), error, sizeof(error)) != 0 || !part[0]) {
-            complete = false;
-            break;
+    /* Long dictation arrives in batches, but every sentence is translated:
+       stopping at the array bound would publish a partial translation as whole. */
+    const char *remaining = text;
+    while (remaining && *remaining && complete) {
+        const char *rest = NULL;
+        int segment_count = ascolto_translation_split_sentences_ex(
+            remaining, segments, ASCOLTO_TRANSLATION_SEGMENTS_MAX, &rest);
+        if (segment_count <= 0) { complete = false; break; }
+        for (int i = 0; i < segment_count; i++) {
+            char part[ASCOLTO_TRANSLATION_SEGMENT_MAX * 2] = {0};
+            char error[128] = {0};
+            if (pipeline->translate(pipeline->ctx, segments[i], source_language,
+                                    part, sizeof(part), error, sizeof(error)) != 0 || !part[0]) {
+                complete = false;
+                break;
+            }
+            size_t used = strlen(translated);
+            size_t add = strlen(part);
+            if (used + add + (any || i > 0 ? 1 : 0) >= sizeof(translated)) {
+                complete = false;
+                break;
+            }
+            if ((any || i > 0)) translated[used++] = ' ';
+            memcpy(translated + used, part, add + 1);
+            any = true;
         }
-        size_t used = strlen(translated);
-        size_t add = strlen(part);
-        if (used + add + (i > 0 ? 1 : 0) >= sizeof(translated)) {
-            complete = false;
-            break;
-        }
-        if (i > 0) translated[used++] = ' ';
-        memcpy(translated + used, part, add + 1);
+        if (!rest) break;
+        remaining = rest;
     }
+    if (!any) return;
     if (!complete) translated[0] = '\0';
     pipeline->caption(pipeline->ctx, start_s, end_s, text, translated,
                       source_language, complete);
@@ -450,6 +485,39 @@ void ascolto_live_pipeline_skip(ascolto_live_pipeline_t *pipeline, int64_t sampl
 void ascolto_live_pipeline_flush(ascolto_live_pipeline_t *pipeline) {
     if (!pipeline) return;
     ascolto_live_vad_flush(pipeline->vad, pipeline_turn, pipeline);
+}
+
+/* Drops the oldest complete turn. A cut inside a turn or inside a UTF-8 sequence
+ * makes the panel decode nothing at all, so whole readable turns are kept. */
+static void evict_oldest_turn(char *buffer, size_t *used) {
+    size_t cut = 0;
+    char *boundary = strstr(buffer, "\n\n");
+    if (boundary) cut = (size_t)(boundary - buffer) + 2;
+    if (cut == 0 || cut > *used) {
+        cut = *used / 2;
+        while (cut < *used && ((unsigned char)buffer[cut] & 0xC0) == 0x80) cut++;
+    }
+    if (cut == 0 || cut > *used) return;
+    memmove(buffer, buffer + cut, *used - cut + 1);
+    *used -= cut;
+}
+
+void ascolto_live_text_append(char *buffer, size_t capacity, size_t *used, const char *text) {
+    if (!buffer || !capacity || !used || !text || !text[0]) return;
+    if (*used >= capacity) *used = capacity - 1;
+    size_t add = strlen(text);
+    while (*used + add + 1 > capacity) {
+        size_t before = *used;
+        evict_oldest_turn(buffer, used);
+        if (*used == before) break;
+    }
+    if (*used + add + 1 > capacity) {
+        add = capacity - *used - 1;
+        while (add > 0 && ((unsigned char)text[add] & 0xC0) == 0x80) add--;
+    }
+    memcpy(buffer + *used, text, add);
+    buffer[*used + add] = '\0';
+    *used += add;
 }
 
 struct ascolto_live_worker {

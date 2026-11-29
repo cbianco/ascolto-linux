@@ -2971,11 +2971,13 @@ static void verify_live_panel(AscoltoMenuController *controller,
   assert(language && !language.hidden && language.toolTip.length && language.accessibilityLabel.length);
   assert(view_has_text(panel.contentView, @"Solo originale"));
   assert(view_has_text(panel.contentView, @"English sentence 0 about the rollback."));
-  assert(!view_has_text(panel.contentView, @"Frase italiana 0 sul rollback."));
+  /* Translations that succeeded before the pack went missing stay readable:
+     the badge describes the pack, not what was already translated. */
+  assert(view_has_text(panel.contentView, @"Frase italiana 0 sul rollback."));
   write_panel_preview(live, previews, @"missing-language.png");
-  /* Original only drops to a quieter size and weight. */
+  /* A turn without a translation is quieter than a translated one. */
   NSTextField *original = (NSTextField *)view_with_identifier(panel.contentView, @"livePrimary");
-  assert(original.font.pointSize == 14);
+  assert(original.font.pointSize == 16);
   AscoltoSettingsWindow *settings = [controller valueForKey:@"settingsWindow"];
   [settings setValue:@YES forKey:@"busy"];
   [language performClick:nil];
