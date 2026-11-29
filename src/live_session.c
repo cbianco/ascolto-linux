@@ -752,8 +752,11 @@ static int deferred_job_metadata(ascolto_live_app_t *app, ascolto_deferred_store
             snprintf(dest[i], cap[i], "%s", value ? value : "");
         }
         app->files.retain_audio = sqlite3_column_int(q, 5) != 0;
-        app->config.cloud_recap = sqlite3_column_int(q, 6) != 0;
-        app->config.recap_tts = sqlite3_column_int(q, 7) != 0;
+        /* The legacy cloud recap and TTS switches are retired. A job queued
+         * before the upgrade still carries them, and finishing it must not
+         * upload audio or speak through a flow that no longer has a UI. */
+        app->config.cloud_recap = false;
+        app->config.recap_tts = false;
         const char *python = (const char *)sqlite3_column_text(q, 8);
         if (python && strlen(python) < sizeof(app->config.recap_python))
             snprintf(app->config.recap_python, sizeof(app->config.recap_python), "%s", python);

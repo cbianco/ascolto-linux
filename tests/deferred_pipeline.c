@@ -333,6 +333,21 @@ static void *run_pipeline(void *context) {
     CHECK(scalar_id(store,"SELECT count(*) FROM native_transcription_segments WHERE job_id=?1",job.id)==2);
     CHECK(!ascolto_deferred_finish(store,job.id,"completed",NULL));
     ascolto_deferred_job_clear(&job);pause_fixture=false;
+    /* An upgraded installation can still finish a job queued by an older build:
+       its metadata must not bring the retired cloud switches back. */
+    archive_calls=0;asr_calls=0;fixture_samples=170*ASCOLTO_FRAME_SAMPLES;capture_fixture(capture);
+    sqlite3 *jobs=ascolto_db_sqlite(ascolto_deferred_store_database(store));
+    CHECK(!sqlite3_exec(jobs,"UPDATE native_transcription_jobs SET metadata_json=json_patch(metadata_json,"
+        "'{\"retain_audio\":true,\"cloud_recap\":true,\"recap_tts\":true}') WHERE state='queued'",NULL,NULL,NULL));
+    claim(store,&job);
+    CHECK(!ascolto_deferred_process_job(replay,store,&job,stop_replay,NULL));
+    CHECK(replay->files.retain_audio);
+    CHECK(!replay->config.cloud_recap&&!replay->config.recap_tts);
+    CHECK(!ascolto_deferred_finish(store,job.id,"completed",NULL));
+    ascolto_deferred_finalize_job(replay,&job);
+    CHECK(archive_calls==1);                 /* Local archiving still runs once. */
+    CHECK(!replay->config.cloud_recap);      /* No legacy upload or TTS was launched. */
+    ascolto_deferred_job_clear(&job);
     asr_calls=0;fixture_samples=170*ASCOLTO_FRAME_SAMPLES;capture_fixture(capture);claim(store,&job);
     blocked_app=replay;blocked_store=store;blocked_job=&job;pthread_mutex_lock(&capture->asr_lock);
     pthread_t blocked_replay;CHECK(!pthread_create(&blocked_replay,NULL,run_blocked_replay,NULL));
