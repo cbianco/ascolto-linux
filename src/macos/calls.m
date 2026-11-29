@@ -883,6 +883,8 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 @property (nonatomic, strong) NSDateFormatter* weekTimeFormatter;
 @property (nonatomic, strong) NSDateFormatter* groupKeyFormatter;
 @property (nonatomic, assign) BOOL loading;
+/* Monotonic list request id: only the newest answer may render. */
+@property (nonatomic, assign) NSUInteger loadGeneration;
 @property (nonatomic, assign) NSInteger detailTab;
 @property (nonatomic, strong) AscoltoCallDetail* detail;
 @property (nonatomic, strong) NSArray<NSString*>* detailTabTitles;
@@ -1236,11 +1238,15 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [self startSetupTimer];
     [self refreshSetup];
     if (!config.length) { [self renderCalls:@[]]; return; }
+    /* Overlapping reloads each carry their own generation: the newest request
+       wins even when an older answer arrives last, which a shared flag lost. */
     self.loading = YES;
+    self.loadGeneration = self.loadGeneration + 1;
+    NSUInteger generation = self.loadGeneration;
     __weak AscoltoCallsViewController* weakSelf = self;
     AscoltoLoadRecentCalls(config, 200, ^(NSArray<AscoltoCallRecord*>* calls) {
         AscoltoCallsViewController* strongSelf = weakSelf;
-        if (!strongSelf || !strongSelf.loading) return;
+        if (!strongSelf || generation != strongSelf.loadGeneration) return;
         strongSelf.loading = NO;
         [strongSelf renderCalls:calls];
     });
