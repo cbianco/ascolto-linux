@@ -1,7 +1,8 @@
 # Live translation
 
-Status: protocol foundation implemented. The live capture/UI integration and the
-Bergamot fallback are not implemented yet.
+Status: implemented on macOS through Apple Translation, wired into capture, the
+menu and the floating panel. The Bergamot fallback is not implemented; a Mac
+without the translation toolchain keeps the original live text and says so.
 
 ## Product decisions
 

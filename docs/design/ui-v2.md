@@ -1,9 +1,10 @@
 # macOS UI v2: behavior and implementation plan
 
-Status: design agreed screen by screen on 2026-11-28; **not implemented**. The
-reference is the FigCraft page **Ascolto / v2 (macOS)** in `ascolto.figcraft`.
-It supersedes the UI shown on the other two pages and the surfaces described in
-[redesign.md](redesign.md), which remains the record of what the code does today.
+Status: design agreed screen by screen on 2026-11-28 and **implemented** on the
+macOS app (see the tickets in `.scratch/ui-v2/issues/`). The reference is the
+FigCraft page **Ascolto / v2 (macOS)** in `ascolto.figcraft`. It supersedes the
+UI shown on the other two pages and the surfaces described in
+[redesign.md](redesign.md), which remains the record of the pre-v2 UI.
 Linux keeps its current UI.
 
 This note holds the rules the screens do not show.
@@ -22,6 +23,16 @@ This note holds the rules the screens do not show.
   why quietly in the nearby status line.
 - Destructive or data-leaving actions need confirmation.
 - Icon-only buttons have a tooltip and an accessibility label.
+
+## Shortcuts and upgrade
+
+- ⌘L toggles live translation and ⌥⌘L shows the live panel, both from the
+  Ascolto status menu while it is open. They are menu shortcuts, not global
+  hotkeys; the live panel footer shows ⌥⌘L because that is where the panel is
+  raised from.
+- A macOS profile that stored the old "monitoring suspended" preference keeps
+  no control for it: automatic start is not suppressed by that value. Live
+  speaker relabelling and pause/resume events remain deferred.
 
 ## Call list (screens 01)
 

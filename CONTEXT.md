@@ -13,7 +13,9 @@ The authoritative text of a call, covering both the user and the **Others**.
 _Avoid_: final transcript, post-call text
 
 **Live translation**:
-An optional Italian rendering of the **Live transcript**. The live transcript exists with or without it.
+An optional Italian rendering of the **Live transcript**. The live transcript is
+shown while translation is on; with translation off the call is still recorded and
+transcribed after the call, but no live text is produced.
 
 **Others**:
 Every participant in a call except the user.

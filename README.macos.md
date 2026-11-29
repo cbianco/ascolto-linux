@@ -17,7 +17,7 @@ and the boundaries between the two implementations.
 - Microphone and system audio capture permissions; Accessibility and Calendar
   permissions are optional and supply call metadata.
 - A stable signing identity for permission prompts (Developer ID or Apple
-  Development). Ad-hoc builds can capture the microphone but macOS refuses to
+  Development, chosen once in an untracked `Makefile.local`). Ad-hoc builds can capture the microphone but macOS refuses to
   prompt them for Screen & System Audio Recording; add those builds manually
   with `+` in System Settings.
 
