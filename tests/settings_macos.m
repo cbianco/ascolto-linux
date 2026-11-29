@@ -813,6 +813,48 @@ static void verifySummariesSettings(AscoltoSettingsWindow *controller, NSString 
               containsLabel(page, @"Viene inviato solo il testo trascritto. L’audio resta sul Mac."),
               @"Summary group holds model, language, automatic switch and quiet note");
 
+    /* The switch is bound to this page: browsing another provider and pressing
+       it must not enable a route the user is not looking at. */
+    NSCAssert(containsLabel(page, @"I riassunti automatici usano openrouter / openrouter/auto"),
+              @"The page names the route automatic summaries use");
+    NSDictionary *bound = [controller automaticSummariesRequestForEnabled:YES];
+    NSCAssert([bound[@"provider"] isEqual:@"openrouter"] &&
+              [bound[@"model"] isEqual:@"openrouter/auto"] &&
+              [bound[@"automatic_recaps"] boolValue] &&
+              [bound[@"action"] isEqual:@"preferences"],
+              @"Enabling automatic summaries submits the displayed provider and model");
+    NSDictionary *off = [controller automaticSummariesRequestForEnabled:NO];
+    NSCAssert([off[@"automatic_recaps"] boolValue] == NO, @"Switching it off keeps the same bound pair");
+
+    NSDictionary *zenProfile = @{
+        @"connected": @YES,
+        @"model": @"zen/one",
+        @"models": @[@{@"id": @"zen/one", @"name": @"Zen One"}]
+    };
+    NSDictionary *zenFixture = @{
+        @"automatic_recaps": @YES,
+        @"selected_provider": @"openrouter",
+        @"automatic_route": @{@"provider": @"openrouter", @"model": @"openrouter/auto"},
+        @"language": @"Italian",
+        @"runtime_ready": @YES,
+        @"profiles": @{@"openrouter": profile, @"opencode-zen": zenProfile}
+    };
+    [controller setValue:zenFixture forKey:@"settings"];
+    [controller setValue:@"opencode-zen" forKey:@"provider"];
+    [controller buildPage];
+    [controller.window.contentView layoutSubtreeIfNeeded];
+    NSView *zenPage = [controller valueForKey:@"page"];
+    NSCAssert(containsLabel(zenPage, @"I riassunti automatici usano openrouter / openrouter/auto"),
+              @"A browsed but inactive provider is never claimed as the enabled route");
+    NSDictionary *zenBound = [controller automaticSummariesRequestForEnabled:YES];
+    NSCAssert([zenBound[@"provider"] isEqual:@"opencode-zen"] && [zenBound[@"model"] isEqual:@"zen/one"],
+              @"The OpenCode page binds its own provider and model");
+    [controller setValue:@"openrouter" forKey:@"provider"];
+    [controller setValue:connectedFixture forKey:@"settings"];
+    [controller buildPage];
+    [controller.window.contentView layoutSubtreeIfNeeded];
+    page = [controller valueForKey:@"page"];
+
     NSString *connectedPNG = [directory stringByAppendingPathComponent:@"settings-it-ai-summaries-connected.png"];
     NSCAssert([windowPNG(controller) writeToFile:connectedPNG atomically:YES],
               @"AI summaries connected preview must render");

@@ -841,6 +841,35 @@ static const CGFloat MainWidth = 468, SideWidth = 256, CardPad = 20;
         [autoSwitch sizeToFit];
         y2 = [self transcriptionRow:ASTR(@"Summarize automatically") note:ASTR(@"At the end of every call") detail:NULL control:autoSwitch in:card2 y:y2];
 
+        /* Which route the switch actually uses, named from the committed state so
+           the page cannot imply that a merely browsed provider is active. */
+        NSDictionary* route = [_settings[@"automatic_route"] isKindOfClass:NSDictionary.class]
+            ? _settings[@"automatic_route"] : nil;
+        if (!route) {
+            /* A worker that predates automatic_route still names its selection. */
+            NSString* selected = [_settings[@"selected_provider"] isKindOfClass:NSString.class]
+                ? _settings[@"selected_provider"] : @"";
+            NSDictionary* active = selected.length ? _settings[@"profiles"][selected] : nil;
+            route = @{@"provider": selected, @"model": active[@"model"] ?: @""};
+        }
+        NSString* routeText = @"";
+        if (route[@"provider"] && [route[@"provider"] length]) {
+            NSString* name = route[@"provider"];
+            NSDictionary* active = _settings[@"profiles"][route[@"provider"]];
+            NSArray* models = active[@"models"];
+            for (NSDictionary* model in models)
+                if ([model[@"id"] isEqual:route[@"model"]]) name = [NSString stringWithFormat:@"%@ / %@", route[@"provider"], model[@"name"] ?: model[@"id"]];
+            if ([name isEqual:route[@"provider"]] && [route[@"model"] length])
+                name = [NSString stringWithFormat:@"%@ / %@", route[@"provider"], route[@"model"]];
+            routeText = [NSString stringWithFormat:ASTR(@"Automatic summaries use %@"), name];
+        } else {
+            routeText = ASTR(@"No provider is selected for automatic summaries");
+        }
+        NSTextField* routeLabel = [self text:routeText in:card2 x:CardPad y:y2 + 2 width:card2.frame.size.width - 2 * CardPad size:11 weight:NSFontWeightRegular color:AscoltoTheme.muted];
+        routeLabel.identifier = @"automaticSummariesRoute";
+        [routeLabel sizeToFit];
+        y2 = NSMaxY(routeLabel.frame) + 12;
+
         top = [self closeCard:card2 at:y2] + 16;
 
         NSTextField* quietNote = [self text:ASTR(@"Only transcript text is sent. Audio stays on the Mac.") in:root x:PageMargin y:top width:PageWidth size:12.5 weight:NSFontWeightRegular color:AscoltoTheme.muted];

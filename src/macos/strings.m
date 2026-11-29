@@ -185,6 +185,8 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"Summary language": @"Lingua del riassunto",
             @"Summarize automatically": @"Riassumi automaticamente",
             @"At the end of every call": @"Alla fine di ogni call",
+            @"Automatic summaries use %@": @"I riassunti automatici usano %@",
+            @"No provider is selected for automatic summaries": @"Nessun provider selezionato per i riassunti automatici",
             @"Disconnect %@?": @"Disconnettere %@?",
             @"The key is removed and automatic summaries are turned off. Transcripts and summaries already created remain.": @"La chiave viene rimossa e i riassunti automatici si spengono. Trascrizioni e riassunti già creati restano.",
             /* Status words */

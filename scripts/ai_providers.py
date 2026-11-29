@@ -350,8 +350,13 @@ class ProviderManager:
             raise ProviderError("settings_error", "The settings database could not be updated. The previous committed settings have been kept.") from None
 
     def status(self, settings):
+        selected_provider = settings.get("selected_provider", "")
+        selected_model = settings.get("profiles", {}).get(selected_provider, {}).get("model", "") if selected_provider else ""
         result = {"automatic_recaps": bool(settings.get("automatic_recaps")),
-                  "selected_provider": settings.get("selected_provider", ""),
+                  "selected_provider": selected_provider,
+                  # One place names the route the switch will use, so a page cannot
+                  # claim a provider it is not bound to.
+                  "automatic_route": {"provider": selected_provider, "model": selected_model},
                   "language": settings.get("language", "Italian"), "transcription": settings.get("transcription", {}), "profiles": {},
                   "accounts": settings.get("accounts", []), "secure_store": "available",
                   "runtime_ready": all(importlib.util.find_spec(module) for module in ("numpy", "requests", "jwt", "cryptography"))}
@@ -667,7 +672,27 @@ class ProviderManager:
                 if language not in LANGUAGES:
                     raise ProviderError("invalid_request", "Choose a supported recap language.")
                 automatic = bool(request.get("automatic_recaps", settings["automatic_recaps"]))
-                if automatic:
+                # A page that sends its displayed pair binds the switch to it in one
+                # step: the enabled route is the one the user is looking at, and a
+                # failure leaves both the previous pair and the toggle untouched.
+                binds = "provider" in request or "model" in request
+                requested = request.get("provider") or settings.get("selected_provider") or ""
+                if automatic and binds:
+                    if requested not in PROVIDERS:
+                        raise ProviderError("invalid_request", "Choose a provider from the list.")
+                    profile = settings["profiles"].get(requested)
+                    if not profile:
+                        raise ProviderError("not_selected", "Connect this provider before using it for recaps.")
+                    model = request.get("model") or profile.get("model", "")
+                    if not model or not any(m["id"] == model for m in profile.get("models", [])):
+                        raise ProviderError("model_required", "Choose a model loaded from this provider before enabling automatic summaries.")
+                    if requested == "opencode-go" and not request.get("acknowledge_go_policy") and \
+                            not any(value for value in [profile.get("go_policy_acknowledged")]):
+                        raise ProviderError("provider_policy_acknowledgement_required", "Acknowledge OpenCode Go's coding-plan restriction before selecting it for call recaps.")
+                    self.get_credential(requested, settings)
+                    profile["model"] = model
+                    settings["selected_provider"] = requested
+                elif automatic:
                     selected = settings.get("selected_provider")
                     if not selected or not settings["profiles"].get(selected, {}).get("model"):
                         raise ProviderError("model_required", "Verify a provider, choose a model, and select Use for recaps first.")

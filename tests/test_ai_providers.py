@@ -149,6 +149,30 @@ class ProviderTests(unittest.TestCase):
             self.select(model="unknown")
         self.select()
         self.assertFalse(self.manager.load()["automatic_recaps"])
+    def test_automatic_summaries_bind_to_the_page_that_enabled_them(self):
+        self.connect("openrouter", "or-test-key")
+        self.connect("opencode-zen", "zen-test-key")
+        openrouter = self.manager.load()["profiles"]["openrouter"]["models"][0]["id"]
+        zen = self.manager.load()["profiles"]["opencode-zen"]["models"][0]["id"]
+        self.manager.handle({"action": "use", "provider": "openrouter", "model": openrouter})
+        before = self.manager.load()
+        # The switch is pressed while another provider's page is open: that page's
+        # pair wins, and the enabled route is the one the user was looking at.
+        state = self.manager.handle({"action": "preferences", "provider": "opencode-zen",
+                                     "model": zen, "automatic_recaps": True})["settings"]
+        self.assertTrue(state["automatic_recaps"])
+        self.assertEqual(state["selected_provider"], "opencode-zen")
+        self.assertEqual(state["automatic_route"], {"provider": "opencode-zen", "model": zen})
+        self.assertEqual(self.manager.load()["profiles"]["opencode-zen"]["model"], zen)
+        # A model this page does not offer keeps the previous pair and the switch.
+        with self.assertRaises(ai.ProviderError):
+            self.manager.handle({"action": "preferences", "provider": "openrouter",
+                                 "model": "not-listed", "automatic_recaps": True})
+        after = self.manager.load()
+        self.assertEqual(after["selected_provider"], "opencode-zen")
+        self.assertTrue(after["automatic_recaps"])
+        self.assertEqual(after["profiles"]["openrouter"]["model"], before["profiles"]["openrouter"]["model"])
+
     def test_invalid_replacement_keeps_key_model_and_consent(self):
         self.connect(); self.select()
         before = self.manager.load()

@@ -17,4 +17,7 @@
 - (void)confirmDisconnect:(id)sender;
 - (void)cancelDisconnectSheet:(id)sender;
 - (void)confirmDisconnectSheet:(id)sender;
+/* The request the automatic-summaries switch sends, bound to the provider and
+   model this page displays. Exposed so tests can inspect it without a worker. */
+- (NSDictionary*)automaticSummariesRequestForEnabled:(BOOL)enabled;
 @end

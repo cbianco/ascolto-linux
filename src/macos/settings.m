@@ -1209,13 +1209,26 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
 - (void)summaryLanguageChanged:(NSPopUpButton*)sender {
     if (_busy) return;
     NSString* lang = sender.selectedItem.representedObject ?: sender.titleOfSelectedItem;
+    /* The language is independent of the route: it never rebinds the pair. */
     [self request:@{@"action": @"preferences", @"language": lang ?: @"Italian", @"automatic_recaps": @([_settings[@"automatic_recaps"] boolValue])}];
+}
+
+- (NSDictionary*)automaticSummariesRequestForEnabled:(BOOL)enabled {
+    /* The switch belongs to the page: it binds the provider and the model this
+       page displays, so enabling it cannot turn on a different route. */
+    NSString* modelId = [_model.selectedItem.representedObject isKindOfClass:NSString.class]
+        ? _model.selectedItem.representedObject : nil;
+    NSMutableDictionary* request = [@{@"action": @"preferences",
+                                      @"language": _settings[@"language"] ?: @"Italian",
+                                      @"automatic_recaps": @(enabled),
+                                      @"provider": _provider ?: @""} mutableCopy];
+    if (modelId.length) request[@"model"] = modelId;
+    return request;
 }
 
 - (void)toggleAutomaticSummaries:(NSSwitch*)sender {
     if (_busy) return;
-    BOOL on = sender.state == NSControlStateValueOn;
-    [self request:@{@"action": @"preferences", @"language": _settings[@"language"] ?: @"Italian", @"automatic_recaps": @(on)}];
+    [self request:[self automaticSummariesRequestForEnabled:sender.state == NSControlStateValueOn]];
 }
 
 - (void)disconnectProvider:(id)sender {
