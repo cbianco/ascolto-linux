@@ -131,6 +131,14 @@ static void ring_push_samples(ascolto_macos_capture_t* cap, ascolto_channel_t ch
     pthread_mutex_unlock(&cap->ring_lock);
 }
 
+static void capture_pause_hook(void* context, bool paused) {
+    ascolto_macos_capture_t* cap = (ascolto_macos_capture_t*)context;
+    if (!cap || !cap->buffer) return;
+    pthread_mutex_lock(&cap->ring_lock);
+    ascolto_capture_buffer_set_paused(cap->buffer, paused);
+    pthread_mutex_unlock(&cap->ring_lock);
+}
+
 static void ring_reset(ascolto_macos_capture_t* cap) {
     pthread_mutex_lock(&cap->ring_lock);
     ascolto_capture_buffer_reset(cap->buffer);
@@ -663,6 +671,8 @@ ascolto_macos_capture_t* ascolto_macos_capture_start(ascolto_live_app_t* app) {
     }
     pthread_mutex_lock(&app->lock);
     app->capture = cap;
+    app->capture_pause_hook = capture_pause_hook;
+    app->capture_pause_context = cap;
     pthread_mutex_unlock(&app->lock);
     return cap;
 }
@@ -682,6 +692,8 @@ void ascolto_macos_capture_stop(ascolto_macos_capture_t* cap) {
     pthread_mutex_destroy(&cap->stream_lock);
     pthread_mutex_lock(&cap->app->lock);
     cap->app->capture = NULL;
+    cap->app->capture_pause_hook = NULL;
+    cap->app->capture_pause_context = NULL;
     pthread_mutex_unlock(&cap->app->lock);
     free(cap);
 }

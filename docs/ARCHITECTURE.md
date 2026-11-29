@@ -28,10 +28,12 @@ Native MIC/SYS capture
 Both channels carry 16 kHz mono float PCM. A processing frame contains 320 samples
 (20 ms). Capture producers enqueue samples; they never run speech recognition.
 The queue retains startup offsets, pads missing channels after a bounded wait,
-and represents overflow as equal-duration silence on both channels. While a
-session is paused the controller enqueues equal-duration silence on both channels
-instead of captured PCM: the session stays open, files and transcript times keep
-one timeline and no paused audio reaches transcription or live translation.
+and represents overflow as equal-duration silence on both channels. Pause is
+recorded on that sample timeline rather than on the current flag: the enqueue
+path stays unchanged, and the consumer replaces exactly the paused interval with
+equal-duration silence on both channels whenever it drains, including after a
+resume or a stop. The session stays open, files and transcript times keep one
+timeline and no paused audio reaches transcription or live translation.
 Stopping capture drains every queued sample before transcript/audio resources close.
 
 ## Portable modules

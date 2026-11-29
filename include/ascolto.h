@@ -316,6 +316,11 @@ typedef struct ascolto_live_app_s {
     char live_status[128];
     char live_text[16384];
     ascolto_macos_capture_t* capture;
+    /* The capture queue owns the sample positions, so it is the one place that can
+       apply a pause boundary where the samples were captured. Producers that feed
+       the controller directly leave this empty and keep the flag semantics. */
+    void (*capture_pause_hook)(void* context, bool paused);
+    void* capture_pause_context;
     uint64_t session_generation;
     ascolto_config_t config;
     int settings_error;

@@ -297,10 +297,12 @@ int ascolto_live_app_init(ascolto_live_app_t* app, ascolto_whistle_t* whistle, c
     return 0;
 }
 
+static void set_paused_unlocked(ascolto_live_app_t* app, bool paused);
+
 static int start_session_unlocked(ascolto_live_app_t* app, bool is_manual) {
     /* A manual start while the open session is paused resumes that call. */
     if (app->state == ASCOLTO_STATE_RECORDING) {
-        app->session_paused = false;
+        set_paused_unlocked(app, false);
         return 0;
     }
     if (app->state == ASCOLTO_STATE_STOPPING) return -2;
@@ -336,8 +338,7 @@ static int start_session_unlocked(ascolto_live_app_t* app, bool is_manual) {
 
     app->session_paused = false;
     app->session_generation++;
-    app->session_start_epoch_s = now_monotonic_s();
-    app->session_utterance_count = 0;
+    app->session_start_epoch_s = now_monotonic_s();    app->session_utterance_count = 0;
     app->manual_override_active = is_manual;
     app->state = ASCOLTO_STATE_RECORDING;
     return 0;
@@ -462,12 +463,23 @@ static bool save_preferences_unlocked(ascolto_live_app_t *app, const ascolto_con
     return !app->settings_error;
 }
 
-/* Pause belongs to the open session and is never persisted: incoming audio is
- * replaced by equal-duration silence until resume or the end of the call. */
+/* Pause belongs to the open session and is never persisted. The transition is
+ * published to the capture queue, which owns the sample positions: it replaces
+ * exactly the paused interval with equal-duration silence on both channels, even
+ * when those samples only drain after a resume or a stop. Producers that feed
+ * the controller directly have no queue and no hook, so feed_audio applies the
+ * flag to the block it is given. */
+static void set_paused_unlocked(ascolto_live_app_t* app, bool paused) {
+    bool changed = app->session_paused != paused;
+    app->session_paused = paused;
+    if (changed && app->capture_pause_hook)
+        app->capture_pause_hook(app->capture_pause_context, paused);
+}
+
 void ascolto_live_app_set_paused(ascolto_live_app_t* app, bool paused) {
     if (!app) return;
     pthread_mutex_lock(&app->lock);
-    if (app->state == ASCOLTO_STATE_RECORDING) app->session_paused = paused;
+    if (app->state == ASCOLTO_STATE_RECORDING) set_paused_unlocked(app, paused);
     publish_snapshot_unlocked(app);
     pthread_mutex_unlock(&app->lock);
 }
@@ -623,12 +635,11 @@ void ascolto_live_app_feed_audio(ascolto_live_app_t* app, ascolto_channel_t chan
     if (!app || !samples || num_samples <= 0 || channel < 0 || channel > ASCOLTO_CHANNEL_SYS) return;
     pthread_mutex_lock(&app->lock);
     if (app->state == ASCOLTO_STATE_RECORDING || app->state == ASCOLTO_STATE_STOPPING) {
-        /* Capture only enqueues PCM. While paused the same number of samples is
-         * enqueued as silence on both channels, so files, transcript times and
-         * translation offsets keep one continuous timeline and nothing from the
-         * interval reaches the consumer. The flag survives a stop so samples
-         * still arriving while draining are silence too. */
-        bool silenced = app->session_paused;
+        /* Capture only enqueues PCM. The capture queue owns the pause timeline and
+         * already delivers the paused interval as silence, so only a producer that
+         * feeds this controller directly needs the flag applied here. Reading it
+         * once per block keeps both channels of a pair on the same decision. */
+        bool silenced = app->session_paused && !app->capture_pause_hook;
         if (channel == ASCOLTO_CHANNEL_SYS && app->live_runtime) {
             if (!silenced) {
                 ascolto_live_runtime_feed(app->live_runtime, samples, num_samples);

@@ -165,7 +165,6 @@ typedef struct {
     double starts[4];
     double ends[4];
 } turns_t;
-
 static void save_turn(ascolto_channel_t channel, const float* pcm, int count,
                       double start, double end, float rms, void* userdata) {
     (void)channel; (void)pcm; (void)count; (void)rms;
@@ -240,6 +239,136 @@ static int verify_overflow_time(const char* directory) {
     return pass ? 0 : 1;
 }
 
+/* Pause is a property of the capture timeline, not of the moment a sample
+   drains. Audio queued while paused must come back as silence on both channels
+   even when the consumer only catches up after a resume or a stop. */
+static ascolto_capture_buffer_t* hook_buffer;
+static int hook_calls;
+
+static void pause_hook(void* context, bool paused) {
+    (void)context;
+    hook_calls++;
+    ascolto_capture_buffer_set_paused(hook_buffer, paused);
+}
+
+/* Pops everything, feeding the controller exactly as the capture worker does. */
+static int64_t drain_all(ascolto_capture_buffer_t* buffer, ascolto_live_app_t* app) {
+    float mic[320], sys[320];
+    int count;
+    int64_t total = 0;
+    while ((count = ascolto_capture_buffer_pop(buffer, mic, sys, 320, true)) > 0) {
+        ascolto_live_app_feed_audio(app, ASCOLTO_CHANNEL_SYS, sys, count);
+        ascolto_live_app_feed_audio(app, ASCOLTO_CHANNEL_MIC, mic, count);
+        total += count;
+    }
+    return total;
+}
+
+static bool raw_matches(FILE* file, int64_t start, int count, float value) {
+    if (!file) return false;
+    for (int64_t i = 0; i < count; i++) {
+        float sample = 0;
+        if (fseek(file, (long)((start + i) * (int64_t)sizeof(float)), SEEK_SET) != 0) return false;
+        if (fread(&sample, sizeof(sample), 1, file) != 1) return false;
+        if (fabsf(sample - value) > 1e-6f) return false;
+    }
+    return true;
+}
+
+static int verify_pause_timeline(const char* directory) {
+    ascolto_live_app_t app;
+    if (init_app(&app, directory, "pause-timeline")) return 1;
+    ascolto_capture_buffer_t* buffer = ascolto_capture_buffer_create(320 * 1024);
+    if (!buffer) { ascolto_live_app_free(&app); return 1; }
+    hook_buffer = buffer;
+    hook_calls = 0;
+    pthread_mutex_lock(&app.lock);
+    app.capture_pause_hook = pause_hook; /* Production wiring, without Core Audio. */
+    pthread_mutex_unlock(&app.lock);
+    ascolto_live_app_start_session(&app, true);
+    app.files.mic_raw = tmpfile();
+    app.files.sys_raw = tmpfile();
+
+    float before[3200], during[3200], after[3200], late[1600];
+    for (int i = 0; i < 3200; i++) { before[i] = 0.25f; during[i] = 0.625f; after[i] = 0.125f; }
+    for (int i = 0; i < 1600; i++) late[i] = 0.5f;
+    int64_t cursor = 0;
+    bool pass = true;
+
+    /* Captured and drained before the pause: untouched. */
+    ascolto_capture_buffer_push(buffer, ASCOLTO_CHANNEL_SYS, before, 3200, cursor);
+    ascolto_capture_buffer_push(buffer, ASCOLTO_CHANNEL_MIC, before, 3200, cursor);
+    cursor += 3200;
+    if (drain_all(buffer, &app) != 3200) pass = false;
+
+    /* The pause starts exactly at a drain boundary. Both channels arrive in
+       callbacks of different sizes and none of it drains before the resume. */
+    ascolto_live_app_set_paused(&app, true);
+    ascolto_capture_buffer_push(buffer, ASCOLTO_CHANNEL_SYS, during, 1500, cursor);
+    ascolto_capture_buffer_push(buffer, ASCOLTO_CHANNEL_MIC, during, 1500, cursor);
+    ascolto_capture_buffer_push(buffer, ASCOLTO_CHANNEL_SYS, during + 1500, 1700, cursor + 1500);
+    ascolto_capture_buffer_push(buffer, ASCOLTO_CHANNEL_MIC, during + 1500, 1700, cursor + 1500);
+    cursor += 3200;
+    ascolto_live_app_set_paused(&app, false);
+
+    /* Captured after the resume: untouched even though it drains together. */
+    ascolto_capture_buffer_push(buffer, ASCOLTO_CHANNEL_SYS, after, 3200, cursor);
+    ascolto_capture_buffer_push(buffer, ASCOLTO_CHANNEL_MIC, after, 3200, cursor);
+    cursor += 3200;
+    if (drain_all(buffer, &app) != 6400) pass = false;
+
+    /* Paused with one channel two callbacks ahead: the padded tail is silence too. */
+    ascolto_live_app_set_paused(&app, true);
+    float ahead[3200];
+    for (int i = 0; i < 3200; i++) ahead[i] = 0.75f;
+    ascolto_capture_buffer_push(buffer, ASCOLTO_CHANNEL_MIC, ahead, 3200, cursor);
+    ascolto_capture_buffer_push(buffer, ASCOLTO_CHANNEL_SYS, ahead, 1600, cursor);
+    cursor += 3200;
+    if (drain_all(buffer, &app) != 3200) pass = false;
+    ascolto_live_app_set_paused(&app, false);
+
+    /* Stopping while paused clears the session flag but must not unsilence the
+       samples that are still queued. */
+    ascolto_live_app_set_paused(&app, true);
+    pthread_mutex_lock(&app.lock);
+    app.state = ASCOLTO_STATE_STOPPING;
+    app.session_paused = false; /* What stop_session_unlocked does before the drain. */
+    pthread_mutex_unlock(&app.lock);
+    ascolto_capture_buffer_push(buffer, ASCOLTO_CHANNEL_SYS, late, 1600, cursor);
+    ascolto_capture_buffer_push(buffer, ASCOLTO_CHANNEL_MIC, late, 1600, cursor);
+    cursor += 1600;
+    if (drain_all(buffer, &app) != 1600) pass = false;
+    /* The harness has no Core Audio drain to complete the stop; go back to
+       recording so free() takes the ordinary stop path. */
+    pthread_mutex_lock(&app.lock);
+    app.state = ASCOLTO_STATE_RECORDING;
+    pthread_mutex_unlock(&app.lock);
+
+    bool c_shape = cursor == 14400 && hook_calls == 5;
+    bool c_paused = ascolto_capture_buffer_paused_samples(buffer) == 8000;
+    bool c_len = app.files.mic_raw && app.files.sys_raw &&
+                 ftell(app.files.mic_raw) == cursor * (int64_t)sizeof(float) &&
+                 ftell(app.files.sys_raw) == cursor * (int64_t)sizeof(float);
+    bool c_mic = raw_matches(app.files.mic_raw, 0, 3200, 0.25f) &&
+                 raw_matches(app.files.mic_raw, 3200, 3200, 0.0f) &&
+                 raw_matches(app.files.mic_raw, 9600, 4800, 0.0f) &&
+                 raw_matches(app.files.mic_raw, 6400, 3200, 0.125f);
+    bool c_sys = raw_matches(app.files.sys_raw, 0, 3200, 0.25f) &&
+                 raw_matches(app.files.sys_raw, 3200, 3200, 0.0f) &&
+                 raw_matches(app.files.sys_raw, 9600, 4800, 0.0f) &&
+                 raw_matches(app.files.sys_raw, 6400, 3200, 0.125f);
+    pass = pass && c_shape && c_paused && c_len && c_mic && c_sys;
+    printf("[%s] Pause is recorded on the capture timeline and drains as silence on both channels\n",
+           pass ? "PASS" : "FAIL");
+    pthread_mutex_lock(&app.lock);
+    app.capture_pause_hook = NULL;
+    pthread_mutex_unlock(&app.lock);
+    hook_buffer = NULL;
+    ascolto_capture_buffer_free(buffer);
+    ascolto_live_app_free(&app);
+    return pass ? 0 : 1;
+}
+
 int main(void) {
     char directory[] = "/tmp/ascolto-regression.XXXXXX";
     if (!mkdtemp(directory)) return 1;
@@ -247,6 +376,7 @@ int main(void) {
     failures += verify_committed_stop(directory, false);
     failures += verify_committed_stop(directory, true);
     failures += verify_overflow_time(directory);
+    failures += verify_pause_timeline(directory);
     printf("Regression result: %d failed\n", failures);
     return failures ? 1 : 0;
 }
