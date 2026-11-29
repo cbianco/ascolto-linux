@@ -45,6 +45,9 @@ retention of the compressed final archive. Failed/cancelled jobs retain sources.
   allowed. Ad-hoc bundles cannot prompt for Screen & System Audio Recording:
   sign with a stable identity for the normal flow, or add the app manually.
   Grants are bound to the signing identity, so ad-hoc rebuilds can prompt again.
+  The system-audio status accepts either grant: the screen-capture preflight, or
+  "System Audio Recording Only", read through the private `TCCAccessPreflight`
+  because macOS has no public query for it.
 
 ## Source boundaries
 

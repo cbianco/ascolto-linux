@@ -10,8 +10,10 @@ The app reports system audio and accessibility as granted when they are. Grants 
 
 ## Acceptance criteria
 
-- [ ] Bundle signed with the chosen identity; designated requirement no longer tied to the binary hash
+- [x] Bundle signed with the chosen identity; designated requirement no longer tied to the binary hash
 - [ ] After re-granting and rebuilding, both permissions still read as granted
-- [ ] Checked whether the system-audio status also needs to recognise the audio-only grant, and fixed if so
+- [x] Checked whether the system-audio status also needs to recognise the audio-only grant, and fixed if so
 
 ## Comments
+
+2026-11-29: identity chosen by the user, stored in the untracked `Makefile.local`. The audio-only grant was not recognised and now is. Left for the user: quit and relaunch, re-grant once, rebuild, confirm both permissions still read as granted. The chosen certificate expires 2027-01-03.

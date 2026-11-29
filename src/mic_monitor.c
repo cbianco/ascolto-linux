@@ -5,6 +5,7 @@
 #import <Foundation/Foundation.h>
 #include "ascolto.h"
 
+#include <dlfcn.h>
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <libproc.h>
@@ -516,11 +517,26 @@ void ascolto_macos_request_microphone_permission(void) {
     }
 }
 
+/* "System Audio Recording Only" is a separate grant that the screen-capture
+   preflight does not report, and it has no public query. A missing symbol
+   reads as not granted. */
+static bool audio_only_capture_granted(void) {
+    typedef int (*preflight_fn)(CFStringRef, CFDictionaryRef);
+    static preflight_fn preflight;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void* tcc = dlopen("/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC", RTLD_NOW);
+        if (tcc) preflight = (preflight_fn)dlsym(tcc, "TCCAccessPreflight");
+    });
+    return preflight && preflight(CFSTR("kTCCServiceAudioCapture"), NULL) == 0;
+}
+
 ascolto_permission_state_t ascolto_macos_audio_capture_permission_state(void) {
     /* Core Audio process taps are gated by the Screen & System Audio Recording
        TCC service on current macOS releases. */
-    return CGPreflightScreenCaptureAccess() ? ASCOLTO_PERMISSION_GRANTED
-                                            : ASCOLTO_PERMISSION_NOT_DETERMINED;
+    if (CGPreflightScreenCaptureAccess() || audio_only_capture_granted())
+        return ASCOLTO_PERMISSION_GRANTED;
+    return ASCOLTO_PERMISSION_NOT_DETERMINED;
 }
 
 void ascolto_macos_request_calendar_permission(void) {

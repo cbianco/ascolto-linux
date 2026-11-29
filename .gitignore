@@ -51,3 +51,4 @@ reports/local-stt-*/
 
 # Optional isolated Python environment for recap dependencies
 .venv/
+Makefile.local

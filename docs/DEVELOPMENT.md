@@ -18,7 +18,8 @@ The commands below describe macOS verification and tooling.
 - `make run`: packages, signs with `CODESIGN_IDENTITY` (ad-hoc `-` by
   default), and launches `bin/Ascolto.app`.
   Use `make run CODESIGN_IDENTITY="Developer ID Application: Name (TEAMID)"`
-  for normal permission prompts. macOS refuses to prompt ad-hoc builds for
+  for normal permission prompts, or put `CODESIGN_IDENTITY = …` in the
+  untracked `Makefile.local` so every build uses it. macOS refuses to prompt ad-hoc builds for
   Screen & System Audio Recording, and ad-hoc grants are tied to the binary
   hash, so every rebuild can prompt again. With ad-hoc builds, add the app
   manually with `+` in System Settings > Privacy & Security > Screen & System
