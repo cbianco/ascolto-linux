@@ -247,7 +247,15 @@ static void load_calls(NSString* config, NSInteger limit, void (^completion)(NSA
             "coalesce(nullif(s.call_title,''),nullif(s.meeting_title,''),s.source_app,''),"
             "(SELECT count(*) FROM speakers p WHERE p.session_id=s.id),"
             "(SELECT a.path FROM artifacts a WHERE a.session_id=s.id AND a.kind='transcript_md' ORDER BY a.id DESC LIMIT 1),"
-            "(SELECT a.path FROM artifacts a WHERE a.session_id=s.id AND a.kind='recap_md' AND a.state='ready' ORDER BY a.id DESC LIMIT 1),"
+            /* A provisional recap is not a final summary: take the latest
+               completed final job first, and fall back to a provisional file
+               only when the call has no final one yet. */
+            "(SELECT a.path FROM artifacts a WHERE a.session_id=s.id AND a.kind='recap_md' AND a.state='ready'"
+            " AND EXISTS (SELECT 1 FROM recap_jobs j WHERE j.session_id=s.id AND j.task='recap'"
+            "  AND j.phase='final' AND j.status='completed' AND (a.recap_job_id IS NULL OR a.recap_job_id=j.id))"
+            " ORDER BY a.id DESC LIMIT 1),"
+            "(SELECT a.path FROM artifacts a WHERE a.session_id=s.id AND a.kind='recap_md' AND a.state='ready'"
+            " ORDER BY a.id DESC LIMIT 1),"
             "(SELECT u.text FROM utterances u WHERE u.session_id=s.id ORDER BY u.start_ms DESC LIMIT 1),"
             "(SELECT group_concat(u.text,' ') FROM utterances u WHERE u.session_id=s.id "
             "OR u.session_id IN (SELECT c.id FROM sessions c WHERE CASE WHEN json_valid(c.metadata_json) "
@@ -272,8 +280,13 @@ static void load_calls(NSString* config, NSInteger limit, void (^completion)(NSA
                 record.participants = sqlite3_column_int(statement, 5);
                 record.transcriptPath = column(statement, 6);
                 record.recapPath = column(statement, 7);
-                record.snippet = column(statement, 8);
-                record.transcriptText = column(statement, 9) ?: record.snippet;
+                if (!record.recapPath.length) {
+                    /* No final summary yet: show the provisional one, labelled. */
+                    record.recapPath = column(statement, 8);
+                    record.recapProvisional = record.recapPath.length > 0;
+                }
+                record.snippet = column(statement, 9);
+                record.transcriptText = column(statement, 10) ?: record.snippet;
                 if (!record.folderPath.length && record.transcriptPath.length)
                     record.folderPath = record.transcriptPath.stringByDeletingLastPathComponent;
                 if (!record.folderPath.length && record.recapPath.length)

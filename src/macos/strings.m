@@ -499,6 +499,7 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"Not shared": @"Non condiviso",
             @"Whole call · %d turns": @"Tutta la call · %d turni",
             @"%ld turns": @"%ld turni",
+            @"Provisional summary": @"Riassunto provvisorio",
             @"The saved audio could not be played. The transcript is still readable.":
                 @"L’audio salvato non è riproducibile. Il trascritto resta leggibile.",
             @"SPEAKER %d": @"SPEAKER %d",

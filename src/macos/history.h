@@ -13,6 +13,8 @@
 @property (nonatomic, assign) NSInteger participants;
 @property (nonatomic, copy) NSString* transcriptPath;
 @property (nonatomic, copy) NSString* recapPath;
+/* The shown recap is provisional: the call has no final summary yet. */
+@property (nonatomic, assign) BOOL recapProvisional;
 @property (nonatomic, copy) NSString* folderPath;
 @property (nonatomic, copy) NSString* translationPath;
 /* Caption turns that actually reached the provider, and those that did not. */
