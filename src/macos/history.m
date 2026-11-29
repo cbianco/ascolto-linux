@@ -470,6 +470,14 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
          * channel file is audio to hear but not an M4A to decode again. */
         NSString* keptAudio = artifacts[@"audio_m4a"];
         BOOL audioKept = keptAudio.length && [NSFileManager.defaultManager isReadableFileAtPath:keptAudio];
+        BOOL jsonlReady = artifacts[@"transcript_jsonl"].length &&
+            [NSFileManager.defaultManager isReadableFileAtPath:artifacts[@"transcript_jsonl"]];
+        BOOL stereoReady = keptAudio.length && [NSFileManager.defaultManager isReadableFileAtPath:keptAudio];
+        BOOL channelsReady = artifacts[@"audio_mic_flac"].length && artifacts[@"audio_sys_flac"].length &&
+            [NSFileManager.defaultManager isReadableFileAtPath:artifacts[@"audio_mic_flac"]] &&
+            [NSFileManager.defaultManager isReadableFileAtPath:artifacts[@"audio_sys_flac"]];
+        detail.playbackAvailable = stereoReady || channelsReady;
+        detail.uploadInputsAvailable = jsonlReady && (stereoReady || channelsReady);
         detail.canRetranscribe = audioKept && activeJobs == 0 &&
             ([sessionState isEqual:@"completed"] || [sessionState isEqual:@"failed"]) &&
             [captureBackend isEqual:@"coreaudio"];

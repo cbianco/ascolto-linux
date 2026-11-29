@@ -1849,7 +1849,9 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         !self.detail.cloudTranscriptionModelID.length) return NO;
     if (![@[@"completed", @"failed"] containsObject:self.selected.machineState ?: @""]) return NO;
     if ([self isRecordingCall:self.selected]) return NO;
-    return [self hasKeptAudio];
+    /* The worker needs a ready transcript and a stereo or dual-channel archive:
+       one readable file is enough to listen to, not to upload. */
+    return self.detail.uploadInputsAvailable;
 }
 
 /* The board's capsule: the cloud symbol with its words, on the right of the
@@ -2371,6 +2373,13 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 
 - (void)playerTicked {
     if (!self.player || !self.audioBar) return;
+    if (self.player.failed) {
+        /* A broken recording reports itself instead of advancing a clock. */
+        [self.player stop];
+        self.actionMessage = ASTR(@"The saved audio could not be played. The transcript is still readable.");
+        [self renderDetail];
+        return;
+    }
     [self.audioBar refresh];
     NSInteger index = [self turnIndexAtPosition:self.player.position];
     if (index != self.currentTurn) {

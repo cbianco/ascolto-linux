@@ -87,6 +87,10 @@ void AscoltoLoadRecentCalls(NSString* configPath, NSInteger limit, void (^comple
 @property (nonatomic, copy) NSArray<AscoltoCallTurn*>* cloudTurns;
 /* The detail renders a bounded number of captions and says when it stopped. */
 @property (nonatomic, assign) BOOL translationTruncated;
+/* A kept recording to hear, and the exact inputs the cloud worker uploads:
+   a ready JSONL plus a stereo M4A or both channel files. */
+@property (nonatomic, assign) BOOL playbackAvailable;
+@property (nonatomic, assign) BOOL uploadInputsAvailable;
 @property (nonatomic, copy) NSString* cloudResultModel;
 @end
 

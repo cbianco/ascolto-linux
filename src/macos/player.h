@@ -4,8 +4,8 @@
  * times are offsets inside the same file, so the transcript follows the audio.
  * The audio output is the one thing a test may substitute: ASCOLTO_SILENT_AUDIO=1
  * keeps the identical timeline on the wall clock without opening a device, so a
- * test archive never makes a sound. A file the system cannot decode falls back
- * to the same silent timeline instead of failing the whole tab. */
+ * test archive never makes a sound. Outside that mode a file the system cannot
+ * decode reports a failure instead of pretending to play. */
 @interface AscoltoCallPlayer : NSObject
 /* Length of the timeline: the decoded file's, or the duration passed in. */
 @property (nonatomic, readonly) NSTimeInterval duration;
@@ -16,6 +16,9 @@
 @property (nonatomic, assign) double rate;
 /* YES when no audio device is used: the test substitution. */
 @property (nonatomic, readonly) BOOL silent;
+/* Set when the recording could not be decoded or played: the timeline stays
+ * where it was instead of pretending to advance. */
+@property (nonatomic, readonly) BOOL failed;
 /* Called on the main queue on every tick while playing and when it ends. */
 @property (nonatomic, copy) void (^onTick)(void);
 - (instancetype)initWithPath:(NSString*)path duration:(NSTimeInterval)duration;

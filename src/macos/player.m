@@ -31,7 +31,7 @@ static const NSTimeInterval kAscoltoPlayerTick = 0.1;
 - (void)openOutput:(NSString*)path {
     NSError* error = nil;
     AVAudioPlayer* output = [[AVAudioPlayer alloc] initWithContentsOfURL:[NSURL fileURLWithPath:path] error:&error];
-    if (!output) return;
+    if (!output) { _failed = YES; return; }
     output.enableRate = YES;
     [output prepareToPlay];
     _output = output;
@@ -40,7 +40,7 @@ static const NSTimeInterval kAscoltoPlayerTick = 0.1;
 
 - (NSTimeInterval)position {
     if (_output) return MIN(MAX(0, _output.currentTime), _duration);
-    if (!_playing) return _virtualPosition;
+    if (!_playing || !_silent) return _virtualPosition;
     NSTimeInterval elapsed = CFAbsoluteTimeGetCurrent() - _anchor;
     return MIN(_duration, _virtualPosition + elapsed * _rate);
 }
@@ -56,11 +56,13 @@ static const NSTimeInterval kAscoltoPlayerTick = 0.1;
 
 - (void)play {
     if (_playing || _duration <= 0) return;
+    /* Outside the silent test mode, playback needs a decoded file. */
+    if (!_silent && !_output) { _failed = YES; _playing = NO; return; }
     if (self.position >= _duration - 0.1) [self seekTo:0];
     if (_output) {
         _output.enableRate = YES;
         _output.rate = (float)_rate;
-        [_output play];
+        if (![_output play]) { _failed = YES; _playing = NO; return; }
     } else {
         _virtualPosition = self.position;
         _anchor = CFAbsoluteTimeGetCurrent();
