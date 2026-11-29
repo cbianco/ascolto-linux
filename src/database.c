@@ -108,7 +108,7 @@ static int savepoint_end(ascolto_db_t *db, int rc) {
     char saved[256]; copy_error(saved,sizeof(saved),db->error);
     exec(db,"ROLLBACK TO ascolto_write; RELEASE ascolto_write"); copy_error(db->error,sizeof(db->error),saved); return rc;
 }
-static int queue_export(ascolto_db_t *db,int64_t session) {
+int ascolto_db_export_queue(ascolto_db_t *db,int64_t session) {
     sqlite3_stmt *s=NULL; int rc=prepare(db,"INSERT INTO export_outbox(session_id,updated_at_ms) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET revision=revision+1,updated_at_ms=excluded.updated_at_ms",&s);
     if(rc) return rc; sqlite3_bind_int64(s,1,session); sqlite3_bind_int64(s,2,ascolto_db_now_ms()); return done(db,s);
 }
@@ -116,12 +116,12 @@ int ascolto_db_session_create(ascolto_db_t *db,const ascolto_db_session_t *v,int
     if(!db||!v) return SQLITE_MISUSE; int rc=exec(db,"SAVEPOINT ascolto_write"); if(rc) return rc;
     sqlite3_stmt *s=NULL; rc=prepare(db,"INSERT INTO sessions(started_at_ms,state,capture_backend,call_title,meeting_title,source_app,vocabulary_snapshot_json,metadata_json) VALUES(?,'recording',?,?,?,?,?,?)",&s);
     if(!rc) { sqlite3_bind_int64(s,1,v->started_at_ms); text(s,2,v->capture_backend); text(s,3,v->call_title); text(s,4,v->meeting_title); text(s,5,v->source_app); text(s,6,v->vocabulary_snapshot_json?v->vocabulary_snapshot_json:"[]"); text(s,7,v->metadata_json?v->metadata_json:"{}"); rc=done(db,s); }
-    int64_t row=sqlite3_last_insert_rowid(db->sql); if(!rc) rc=queue_export(db,row); rc=savepoint_end(db,rc); if(!rc&&id) *id=row; return rc;
+    int64_t row=sqlite3_last_insert_rowid(db->sql); if(!rc) rc=ascolto_db_export_queue(db,row); rc=savepoint_end(db,rc); if(!rc&&id) *id=row; return rc;
 }
 int ascolto_db_session_state(ascolto_db_t *db,int64_t id,const char *state,int64_t ended,const char *metadata) {    if(!db || ended<0) return SQLITE_MISUSE; int rc=exec(db,"SAVEPOINT ascolto_write"); if(rc) return rc;
     sqlite3_stmt *s=NULL; rc=prepare(db,"UPDATE sessions SET state=?,ended_at_ms=?,metadata_json=coalesce(?,metadata_json) WHERE id=?",&s);
     if(!rc) { text(s,1,state); nullable_id(s,2,ended); text(s,3,metadata); sqlite3_bind_int64(s,4,id); rc=done(db,s); if(!rc && sqlite3_changes(db->sql)!=1) rc=SQLITE_NOTFOUND; }
-    if(!rc) rc=queue_export(db,id); return savepoint_end(db,rc);
+    if(!rc) rc=ascolto_db_export_queue(db,id); return savepoint_end(db,rc);
 }
 int ascolto_db_session_delete(ascolto_db_t *db,int64_t id) {
     if(!db||id<=0) return SQLITE_MISUSE; sqlite3_stmt *s=NULL;
@@ -142,7 +142,7 @@ int ascolto_db_utterance_append(ascolto_db_t *db,const ascolto_db_utterance_t *v
     }
     if(!rc) rc=prepare(db,"INSERT INTO utterances(session_id,speaker_id,channel,start_ms,end_ms,text,language,source_app,metadata_json) VALUES(?,?,?,?,?,?,?,?,?)",&s);
     if(!rc) { sqlite3_bind_int64(s,1,v->session_id); nullable_id(s,2,speaker); text(s,3,v->channel); sqlite3_bind_int64(s,4,v->start_ms); sqlite3_bind_int64(s,5,v->end_ms); text(s,6,v->text); text(s,7,v->language); text(s,8,v->source_app); text(s,9,v->metadata_json?v->metadata_json:"{}"); rc=done(db,s); }
-    if(!rc) rc=queue_export(db,v->session_id); return savepoint_end(db,rc);
+    if(!rc) rc=ascolto_db_export_queue(db,v->session_id); return savepoint_end(db,rc);
 }
 int ascolto_db_artifact_put(ascolto_db_t *db,const ascolto_db_artifact_t *v) {
     if(!db||!v) return SQLITE_MISUSE; sqlite3_stmt *s=NULL;

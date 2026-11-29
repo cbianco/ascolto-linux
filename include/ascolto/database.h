@@ -37,6 +37,9 @@ int ascolto_db_session_create(ascolto_db_t *db, const ascolto_db_session_t *sess
 int ascolto_db_session_state(ascolto_db_t *db, int64_t id, const char *state, int64_t ended_at_ms, const char *metadata_json);
 /* Removes a call together with its local retranscription versions and their jobs. */
 int ascolto_db_session_delete(ascolto_db_t *db, int64_t id);
+/* Requests a durable export for one session: the publisher writes the next
+   revision, so a speaker edit reaches the generated transcript too. */
+int ascolto_db_export_queue(ascolto_db_t *db, int64_t session);
 /* Speaker insertion, utterance insertion and durable export request are one transaction. */
 int ascolto_db_utterance_append(ascolto_db_t *db, const ascolto_db_utterance_t *utterance);
 int ascolto_db_artifact_put(ascolto_db_t *db, const ascolto_db_artifact_t *artifact);

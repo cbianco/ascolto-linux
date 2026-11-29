@@ -2545,6 +2545,17 @@ static void verify_speaker_rename(AscoltoSettingsWindow *mainWindow,
   assert(columnLabels.count == 4);
   assert([columnColours[[columnLabels indexOfObject:@"Luca"]] isEqual:colours[0]]);
   assert(speaker_utterance_rows(directory, session, @"Luca") == 2);
+  /* The generated transcript is republished from the renamed rows: the durable
+     export request moved with the edit, in the same transaction. */
+  {
+    sqlite3 *db = open_database(directory);
+    sqlite3_busy_timeout(db, 2000);
+    char query[200];
+    snprintf(query, sizeof(query), "SELECT revision FROM export_outbox WHERE session_id=%lld",
+             (long long)session);
+    assert(scalar(db, query) > 0);
+    sqlite3_close(db);
+  }
 
   /* Giving the speaker another's name merges them: three speakers remain, all
    * five turns stay, and both rows use the kept speaker's colour. */

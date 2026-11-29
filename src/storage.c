@@ -603,6 +603,10 @@ int ascolto_storage_speaker_rename(const char *config, int64_t session,
       query = NULL;
     }
   }
+  /* The rename belongs to the call's durable output as much as to the rows: the
+     Markdown, JSONL and later recap input must be republished from it. */
+  if (!rc)
+    rc = ascolto_db_export_queue(db, session);
   if (!rc)
     rc = ascolto_db_commit(db);
   else
