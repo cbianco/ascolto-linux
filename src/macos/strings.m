@@ -338,7 +338,7 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"What": @"Cosa",
             @"To whom": @"A chi",
             @"Microphone and call audio": @"Microfono e audio della call",
-            @"Send and transcribe": @"Invii e trascrivi",
+            @"Send and transcribe": @"Invia e trascrivi",
             @"Cloud transcription in progress…": @"Trascrizione cloud in corso…",
             @"Cloud transcription is unavailable in this build.": @"La trascrizione cloud non è disponibile in questa build.",
             @"Cloud transcription failed. The previous transcript is preserved.": @"Trascrizione cloud non riuscita. La trascrizione precedente è conservata.",

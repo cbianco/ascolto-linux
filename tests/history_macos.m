@@ -2662,7 +2662,7 @@ static void verify_cloud_retranscription(AscoltoSettingsWindow *mainWindow,
     NSButton *cancel = (NSButton *)view_with_identifier(veil, @"cloudCancel");
     NSButton *send = (NSButton *)view_with_identifier(veil, @"cloudConfirm");
     assert(cancel && [cancel.title isEqual:@"Annulla"]);
-    assert(send && [send.title isEqual:@"Invii e trascrivi"]);
+    assert(send && [send.title isEqual:@"Invia e trascrivi"]);
     write_window_preview(mainWindow, veil, @"call-detail-cloud-confirmation.png", previews);
     /* Nothing is sent before the confirmation is accepted: no job, no session,
      * no artifact and no upload history folder. */
