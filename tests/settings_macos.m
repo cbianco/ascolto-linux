@@ -866,6 +866,40 @@ static void verifySummariesSettings(AscoltoSettingsWindow *controller, NSString 
     [controller.window.contentView layoutSubtreeIfNeeded];
     page = [controller valueForKey:@"page"];
 
+    /* OpenAI keeps the account sign-in and the shared page: service picker,
+       model and Disconnect are still reachable there. */
+    {
+        NSDictionary *openaiProfile = @{@"connected": @YES, @"model": @"gpt-5",
+            @"models": @[@{@"id": @"gpt-5", @"name": @"gpt-5"}]};
+        NSDictionary *openaiFixture = @{@"automatic_recaps": @NO, @"selected_provider": @"openai",
+            @"automatic_route": @{@"provider": @"openai", @"model": @"gpt-5"},
+            @"language": @"Italian", @"runtime_ready": @YES,
+            @"profiles": @{@"openai": openaiProfile}, @"accounts": @[]};
+        [controller setValue:openaiFixture forKey:@"settings"];
+        [controller setValue:@"openai" forKey:@"provider"];
+        [controller buildPage];
+        [controller.window.contentView layoutSubtreeIfNeeded];
+        NSView *openaiPage = [controller valueForKey:@"page"];
+        NSCAssert(viewWithIdentifier(openaiPage, @"servicePopup") != nil,
+                  @"The OpenAI page still offers the service picker");
+        NSCAssert(viewWithIdentifier(openaiPage, @"summaryModelPopup") != nil,
+                  @"The OpenAI page still offers the model picker");
+        NSButton *openaiConnect = [controller valueForKey:@"connect"];
+        NSCAssert(openaiConnect && [openaiConnect.title isEqual:@"Continue with ChatGPT"] && openaiConnect.image,
+                  @"The OpenAI page keeps its sign-in button");
+        NSPopUpButton *services = (NSPopUpButton *)viewWithIdentifier(openaiPage, @"servicePopup");
+        BOOL go = NO, zen = NO;
+        for (NSMenuItem *item in services.itemArray) {
+            if ([item.representedObject isEqual:@"opencode-go"]) go = YES;
+            if ([item.representedObject isEqual:@"opencode-zen"]) zen = YES;
+        }
+        NSCAssert(go && zen, @"Go and Zen are separate connections in the picker");
+    }
+    [controller setValue:@"openrouter" forKey:@"provider"];
+    [controller setValue:connectedFixture forKey:@"settings"];
+    [controller buildPage];
+    [controller.window.contentView layoutSubtreeIfNeeded];
+
     NSString *connectedPNG = [directory stringByAppendingPathComponent:@"settings-it-ai-summaries-connected.png"];
     NSCAssert([windowPNG(controller) writeToFile:connectedPNG atomically:YES],
               @"AI summaries connected preview must render");

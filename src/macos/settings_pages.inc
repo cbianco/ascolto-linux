@@ -725,6 +725,10 @@ static const CGFloat MainWidth = 468, SideWidth = 256, CardPad = 20;
     NSDictionary* profile = _settings[@"profiles"][_provider] ?: @{};
     BOOL openai = [_provider isEqual:@"openai"];
     BOOL connected = [profile[@"connected"] boolValue];
+    /* The account sign-in is one card of the shared page, not the whole page:
+       the OpenAI branch used to return here and lose the service picker, the
+       model and Disconnect. */
+    CGFloat sharedTop = 0;
 
     if (openai) {
         CGFloat width = PageWidth - 2 * CardPad;
@@ -755,12 +759,23 @@ static const CGFloat MainWidth = 468, SideWidth = 256, CardPad = 20;
         y += 44;
         y = [self note:connected ? [ASTR(@"Using ChatGPT plan · ") stringByAppendingString:profile[@"account_label"] ?: @""] : ASTR(@"Use an eligible personal ChatGPT plan (Plus / Pro). Your browser opens for secure sign-in.") in:account y:y];
         _connect.enabled = !_busy;
-        CGFloat top = [self closeCard:account at:y] + ColumnGap;
-        [self endPage:root bottom:MAX(top + 20, 620)];
-        return;
+        /* A browser sign-in can take a while: it is cancellable here, and the
+           result or error reaches the page through the shared message line. */
+        if (_busy && _worker) {
+            AscoltoButton* cancelSignIn = [AscoltoButton title:ASTR(@"Cancel sign-in") style:AscoltoButtonStylePlain
+                                                        target:self action:@selector(cancelRequest:)];
+            cancelSignIn.identifier = @"cancelSignIn";
+            cancelSignIn.accessibilityLabel = ASTR(@"Cancel sign-in");
+            cancelSignIn.frame = NSMakeRect(PageWidth - CardPad - 160, y, 160, 32);
+            [account addSubview:cancelSignIn];
+        }
+        if (_message.length) {
+            y = [self note:_message in:account y:y + 32];
+        }
+        sharedTop = [self closeCard:account at:y] + ColumnGap;
     }
 
-    CGFloat top = 98;
+    CGFloat top = sharedTop > 0 ? sharedTop : 98;
     NSTextField* provLabel = [self text:ASTR(@"Provider") in:root x:PageMargin y:top width:PageWidth size:12 weight:NSFontWeightMedium color:AscoltoTheme.muted];
     top = NSMaxY(provLabel.frame) + 8;
 
@@ -772,9 +787,14 @@ static const CGFloat MainWidth = 468, SideWidth = 256, CardPad = 20;
     servicePopup.lastItem.representedObject = @"openrouter";
     [servicePopup addItemWithTitle:@"OpenCode"];
     servicePopup.lastItem.representedObject = @"opencode-zen";
+    /* Go and Zen are separate connections: one item bound to Zen made an
+       existing Go connection unreachable here. */
+    [servicePopup addItemWithTitle:@"OpenCode Go"];
+    servicePopup.lastItem.representedObject = @"opencode-go";
     [servicePopup addItemWithTitle:@"OpenAI"];
     servicePopup.lastItem.representedObject = @"openai";
-    if ([_provider hasPrefix:@"opencode"]) [servicePopup selectItemWithTitle:@"OpenCode"];
+    if ([_provider isEqual:@"opencode-go"]) [servicePopup selectItemWithTitle:@"OpenCode Go"];
+    else if ([_provider hasPrefix:@"opencode"]) [servicePopup selectItemWithTitle:@"OpenCode"];
     else if ([_provider isEqual:@"openai"]) [servicePopup selectItemWithTitle:@"OpenAI"];
     else [servicePopup selectItemWithTitle:@"OpenRouter"];
     servicePopup.target = self;
@@ -928,7 +948,9 @@ static const CGFloat MainWidth = 468, SideWidth = 256, CardPad = 20;
         [card1 addSubview:getKey];
 
         AscoltoButton* verifyBtn = [AscoltoButton title:ASTR(@"Verify and connect") style:AscoltoButtonStylePrimary target:self action:@selector(connectKey:)];
-        _connect = verifyBtn;
+        /* The ChatGPT sign-in button stays the page's sign-in affordance on the
+           OpenAI page, where this API-key card does not apply. */
+        if (!openai) _connect = verifyBtn;
         verifyBtn.frame = NSMakeRect(card1.frame.size.width - CardPad - 156, btnY, 156, 36);
         verifyBtn.identifier = @"verifyAndConnectButton";
         verifyBtn.accessibilityLabel = ASTR(@"Verify and connect");
