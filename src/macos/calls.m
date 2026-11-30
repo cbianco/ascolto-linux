@@ -134,7 +134,7 @@ static NSString* ascolto_status_text(AscoltoCallRecord* record) {
 }
 - (void)setChecked:(BOOL)checked {
     _checked = checked;
-    self.accessibilityValue = checked ? ASTR(@"Selected") : nil;
+    self.accessibilitySelected = checked;
     [self setNeedsDisplay:YES];
 }
 /* Right click (or Control-click) offers the card's quick actions in place. */
