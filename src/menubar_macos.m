@@ -952,12 +952,13 @@ static NSString* menu_text(const char* text) {
     ascolto_live_snapshot_t snapshot;
     ascolto_live_app_read_snapshot(_app, &snapshot);
     if (snapshot.audio_capture_permission == ASCOLTO_PERMISSION_GRANTED) return;
-    /* The consent prompt belongs to the Screen & System Audio Recording TCC
-       service that also gates Core Audio process taps. Ask for it before
-       deep-linking so macOS registers the app and can show the prompt. */
+    /* Audio-only consent is requested by attempting a process tap, which is the
+       same call the capture makes: macOS shows its own prompt instead of asking
+       for screen capture, which is a different service. */
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
-        bool granted = CGRequestScreenCaptureAccess();
+        ascolto_macos_request_audio_capture_permission(NULL, 0);
+        bool granted = ascolto_macos_audio_capture_permission_state() == ASCOLTO_PERMISSION_GRANTED;
         ascolto_diagnostic("Call audio permission request granted=%d duration_ms=%.0f",
                            granted, (CFAbsoluteTimeGetCurrent() - started) * 1000.0);
         dispatch_async(dispatch_get_main_queue(), ^{

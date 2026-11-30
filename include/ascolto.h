@@ -108,6 +108,8 @@ typedef enum {
 
 ascolto_permission_state_t ascolto_macos_microphone_permission_state(void);
 ascolto_permission_state_t ascolto_macos_audio_capture_permission_state(void);
+/* Attempts a tap so macOS registers the app and can show the audio-only prompt. */
+void ascolto_macos_request_audio_capture_permission(char* bundle_path, size_t cap);
 ascolto_permission_state_t ascolto_macos_calendar_permission_state(void);
 
 /* Requests microphone consent on the main thread. The capture monitor observes
