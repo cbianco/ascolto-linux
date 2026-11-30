@@ -419,7 +419,10 @@ void ascolto_live_app_read_snapshot(ascolto_live_app_t* app, ascolto_live_snapsh
 typedef struct ascolto_live_runtime ascolto_live_runtime_t;
 ascolto_live_runtime_t* ascolto_live_runtime_start(ascolto_live_app_t* app);
 void ascolto_live_runtime_stop(ascolto_live_runtime_t* runtime);
-void ascolto_live_runtime_feed(ascolto_live_runtime_t* runtime, const float* samples, int count);
+/* Both channels are captioned: the microphone as "Io" and system audio as
+   "Altri", each with its own pipeline. */
+void ascolto_live_runtime_feed(ascolto_live_runtime_t* runtime, ascolto_channel_t channel,
+                               const float* samples, int count);
 
 /* --------------------------------------------------------------------------
  * Real-Time macOS Audio Capture Engine (AudioQueue / CoreAudio)

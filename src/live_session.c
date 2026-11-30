@@ -657,14 +657,16 @@ void ascolto_live_app_feed_audio(ascolto_live_app_t* app, ascolto_channel_t chan
          * feeds this controller directly needs the flag applied here. Reading it
          * once per block keeps both channels of a pair on the same decision. */
         bool silenced = app->session_paused && !app->capture_pause_hook;
-        if (channel == ASCOLTO_CHANNEL_SYS && app->live_runtime) {
+        /* Both channels reach the live panel: the microphone is the user and
+           system audio is everybody else. */
+        if (app->live_runtime) {
             if (!silenced) {
-                ascolto_live_runtime_feed(app->live_runtime, samples, num_samples);
+                ascolto_live_runtime_feed(app->live_runtime, channel, samples, num_samples);
             } else {
                 float zeros[ASCOLTO_FRAME_SAMPLES] = {0};
                 for (int remaining = num_samples; remaining > 0; ) {
                     int n = remaining > ASCOLTO_FRAME_SAMPLES ? ASCOLTO_FRAME_SAMPLES : remaining;
-                    ascolto_live_runtime_feed(app->live_runtime, zeros, n);
+                    ascolto_live_runtime_feed(app->live_runtime, channel, zeros, n);
                     remaining -= n;
                 }
             }

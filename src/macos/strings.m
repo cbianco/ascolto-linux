@@ -503,6 +503,7 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"Refresh speech models": @"Aggiorna i modelli vocali",
             @"Cancel sign-in": @"Annulla accesso",
             @"No system audio": @"Nessun audio di sistema",
+            @"No system audio · your voice only": @"Nessun audio di sistema · solo la tua voce",
             @"The saved audio could not be played. The transcript is still readable.":
                 @"L’audio salvato non è riproducibile. Il trascritto resta leggibile.",
             @"SPEAKER %d": @"SPEAKER %d",

@@ -10,9 +10,20 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* What one pipeline needs to caption its own channel. */
+struct live_channel {
+    ascolto_live_runtime_t* runtime;
+    bool mic;
+};
+
 struct ascolto_live_runtime {
     ascolto_live_app_t *app;
+    /* One pipeline per channel: the caller's microphone and the others' system
+       audio have separate turn detection and separate caption labels. */
     ascolto_live_worker_t *worker;
+    ascolto_live_worker_t *mic_worker;
+    struct live_channel* sys_channel;
+    struct live_channel* mic_channel;
     ascolto_translation_t *translator;
     char language[16];
     char keywords[4096];
@@ -100,7 +111,7 @@ static void write_start(ascolto_live_runtime_t *runtime) {
 
 /* Returns whether the caption reached both artifacts; the display is written
  * either way, because losing the panel does not help a broken disk. */
-static bool write_caption(ascolto_live_runtime_t *runtime, double start_s, double end_s,
+static bool write_caption(ascolto_live_runtime_t *runtime, bool mic, double start_s, double end_s,
                           const char *source, const char *translated,
                           const char *language, bool translated_ok) {
     if (ensure_artifact(runtime)) {
@@ -110,8 +121,8 @@ static bool write_caption(ascolto_live_runtime_t *runtime, double start_s, doubl
     char time[16];
     timestamp(start_s, time, sizeof(time));
     fprintf(runtime->jsonl, "{\"event\":\"live_translation\",\"provisional\":true,"
-            "\"channel\":\"SYS\",\"speaker\":\"Altri\",\"start_s\":%.3f,\"end_s\":%.3f,"
-            "\"text\":", start_s, end_s);
+            "\"channel\":\"%s\",\"speaker\":\"%s\",\"start_s\":%.3f,\"end_s\":%.3f,"
+            "\"text\":", mic ? "MIC" : "SYS", mic ? "Io" : "Altri", start_s, end_s);
     ascolto_write_json_string(runtime->jsonl, source);
     fprintf(runtime->jsonl, ",\"language\":");
     ascolto_write_json_string(runtime->jsonl, language && language[0] ? language : "unknown");
@@ -122,7 +133,7 @@ static bool write_caption(ascolto_live_runtime_t *runtime, double start_s, doubl
             translated_ok ? "ok" : "unavailable");
     bool ok = fflush(runtime->jsonl) == 0;
 
-    if (fprintf(runtime->md, "## [%s] Altri%s%s\n\n%s\n\n", time,
+    if (fprintf(runtime->md, "## [%s] %s%s%s\n\n%s\n\n", time, mic ? "Io" : "Altri",
                 language && language[0] ? " · " : "", language ? language : "", source) < 0)
         ok = false;
     if (translated_ok && translated && translated[0]) {
@@ -137,7 +148,7 @@ static bool write_caption(ascolto_live_runtime_t *runtime, double start_s, doubl
     /* The detected language belongs on the header, and a failed translation is a
        status, never text: a localized UI must not show an Italian sentence where
        a translation goes. */
-    snprintf(block, sizeof(block), "[%s] Altri%s%s\n%s\n", time,
+    snprintf(block, sizeof(block), "[%s] %s%s%s\n%s\n", time, mic ? "Io" : "Altri",
              language && language[0] ? " · " : "", language ? language : "", source);
     append_live_text(runtime, block);
     if (translated_ok && translated && translated[0]) {
@@ -157,7 +168,8 @@ static bool write_caption(ascolto_live_runtime_t *runtime, double start_s, doubl
 static int transcribe_cb(void *context, const float *pcm, int count,
                          char *text, size_t text_cap,
                          char *language, size_t language_cap) {
-    ascolto_live_runtime_t *runtime = context;
+    struct live_channel *channel = context;
+    ascolto_live_runtime_t *runtime = channel ? channel->runtime : NULL;
     if (!runtime || !runtime->app->whistle || !runtime->app->whistle->loaded) return -1;
     ascolto_transcript_result_t result = {0};
     pthread_mutex_t *engine = runtime->app->asr_mutex ? runtime->app->asr_mutex
@@ -184,7 +196,8 @@ static void mark_language_missing(ascolto_live_runtime_t *runtime, bool missing)
 static int translate_cb(void *context, const char *text, const char *source_language,
                         char *translated, size_t translated_cap,
                         char *error, size_t error_cap) {
-    ascolto_live_runtime_t *runtime = context;
+    struct live_channel *channel = context;
+    ascolto_live_runtime_t *runtime = channel ? channel->runtime : NULL;
     if (!runtime || !text) return -1;
     if (source_language && (!strncmp(source_language, "it", 2) || !strcmp(source_language, "it"))) {
         snprintf(translated, translated_cap, "%s", text);
@@ -209,9 +222,10 @@ static int translate_cb(void *context, const char *text, const char *source_lang
 static void caption_cb(void *context, double start_s, double end_s,
                        const char *source, const char *translated,
                        const char *language, bool translated_ok) {
-    ascolto_live_runtime_t *runtime = context;
+    struct live_channel *channel = context;
+    ascolto_live_runtime_t *runtime = channel ? channel->runtime : NULL;
     if (!runtime || !source || !source[0]) return;
-    write_caption(runtime, start_s, end_s, source, translated, language, translated_ok);
+    write_caption(runtime, channel->mic, start_s, end_s, source, translated, language, translated_ok);
 }
 
 ascolto_live_runtime_t *ascolto_live_runtime_start(ascolto_live_app_t *app) {
@@ -237,9 +251,23 @@ ascolto_live_runtime_t *ascolto_live_runtime_start(ascolto_live_app_t *app) {
     char helper[1024];
     if (ascolto_translation_default_helper(helper, sizeof(helper)) == 0)
         runtime->translator = ascolto_translation_create(helper);
-    runtime->worker = ascolto_live_worker_create(NULL, ASCOLTO_SAMPLE_RATE * 2,
-                                                 transcribe_cb, translate_cb, caption_cb, runtime);
-    if (!runtime->worker) {
+    runtime->sys_channel = calloc(1, sizeof(*runtime->sys_channel));
+    runtime->mic_channel = calloc(1, sizeof(*runtime->mic_channel));
+    if (runtime->sys_channel) { runtime->sys_channel->runtime = runtime; runtime->sys_channel->mic = false; }
+    if (runtime->mic_channel) { runtime->mic_channel->runtime = runtime; runtime->mic_channel->mic = true; }
+    if (runtime->sys_channel)
+        runtime->worker = ascolto_live_worker_create(NULL, ASCOLTO_SAMPLE_RATE * 2,
+                                                     transcribe_cb, translate_cb, caption_cb,
+                                                     runtime->sys_channel);
+    if (runtime->mic_channel)
+        runtime->mic_worker = ascolto_live_worker_create(NULL, ASCOLTO_SAMPLE_RATE * 2,
+                                                         transcribe_cb, translate_cb, caption_cb,
+                                                         runtime->mic_channel);
+    if (!runtime->worker || !runtime->mic_worker) {
+        if (runtime->worker) ascolto_live_worker_destroy(runtime->worker);
+        if (runtime->mic_worker) ascolto_live_worker_destroy(runtime->mic_worker);
+        free(runtime->sys_channel);
+        free(runtime->mic_channel);
         ascolto_translation_destroy(runtime->translator);
         set_status(runtime, "Impossibile avviare la traduzione live");
         free(runtime);
@@ -255,8 +283,11 @@ ascolto_live_runtime_t *ascolto_live_runtime_start(ascolto_live_app_t *app) {
     pthread_mutex_unlock(&app->live_lock);
     write_start(runtime);
 
-    if (ascolto_live_worker_start(runtime->worker)) {
+    if (ascolto_live_worker_start(runtime->worker) || ascolto_live_worker_start(runtime->mic_worker)) {
         ascolto_live_worker_destroy(runtime->worker);
+        ascolto_live_worker_destroy(runtime->mic_worker);
+        free(runtime->sys_channel);
+        free(runtime->mic_channel);
         ascolto_translation_destroy(runtime->translator);
         if (runtime->jsonl) fclose(runtime->jsonl);
         if (runtime->md) fclose(runtime->md);
@@ -270,9 +301,13 @@ ascolto_live_runtime_t *ascolto_live_runtime_start(ascolto_live_app_t *app) {
     return runtime;
 }
 
-void ascolto_live_runtime_feed(ascolto_live_runtime_t *runtime, const float *samples, int count) {
-    if (!runtime || !runtime->worker) return;
-    int accepted = ascolto_live_worker_feed(runtime->worker, samples, count);
+void ascolto_live_runtime_feed(ascolto_live_runtime_t *runtime, ascolto_channel_t channel,
+                               const float *samples, int count) {
+    ascolto_live_worker_t *worker = NULL;
+    if (!runtime) return;
+    worker = channel == ASCOLTO_CHANNEL_MIC ? runtime->mic_worker : runtime->worker;
+    if (!worker) return;
+    int accepted = ascolto_live_worker_feed(worker, samples, count);
     if (accepted < count) set_status(runtime, "Traduzione live · audio in ritardo");
 }
 
@@ -280,6 +315,12 @@ void ascolto_live_runtime_stop(ascolto_live_runtime_t *runtime) {
     if (!runtime) return;
     ascolto_live_worker_stop(runtime->worker);
     ascolto_live_worker_destroy(runtime->worker);
+    if (runtime->mic_worker) {
+        ascolto_live_worker_stop(runtime->mic_worker);
+        ascolto_live_worker_destroy(runtime->mic_worker);
+    }
+    free(runtime->sys_channel);
+    free(runtime->mic_channel);
     ascolto_translation_destroy(runtime->translator);
     if (runtime->jsonl) fclose(runtime->jsonl);
     if (runtime->md) fclose(runtime->md);

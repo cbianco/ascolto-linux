@@ -1128,7 +1128,7 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
            system audio has nothing to show; saying it beats an empty panel. */
         if (snapshot->mic_samples > 0 && snapshot->sys_samples > 0 &&
             snapshot->sys_padding >= snapshot->sys_samples)
-            return [NSString stringWithFormat:@"%@ · %@", ASTR(@"No system audio"), time];
+            return [NSString stringWithFormat:@"%@ · %@", ASTR(@"No system audio · your voice only"), time];
         return [NSString stringWithFormat:ASTR(@"Listening · %@"), time];
     }
     if (snapshot->state == ASCOLTO_STATE_PAUSED) return ASTR(@"Paused");
