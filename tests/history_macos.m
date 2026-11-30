@@ -1941,6 +1941,13 @@ static void verify_call_detail(AscoltoSettingsWindow *mainWindow,
     [window setContentSize:NSMakeSize(1080, 720)];
     [mainWindow layoutSharedWindow];
     [window.contentView layoutSubtreeIfNeeded];
+    /* The strip under the transparent title bar is the window background: on
+     * the calls screen it must be the screen colour, not a lighter band. */
+    NSColor *strip = [window.backgroundColor colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    NSColor *screen = [AscoltoTheme.screen colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    assert(fabs(strip.redComponent - screen.redComponent) < 0.002 &&
+           fabs(strip.greenComponent - screen.greenComponent) < 0.002 &&
+           fabs(strip.blueComponent - screen.blueComponent) < 0.002);
 
     open_detail_card(calls, session);
     pump_run_loop(0.6);

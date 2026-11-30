@@ -372,6 +372,9 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
         _pageScroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         _pageScroll.hasVerticalScroller = YES; _pageScroll.hasHorizontalScroller = YES;
         _pageScroll.autohidesScrollers = YES;
+        /* It runs under the transparent title bar and insets its content below
+           it; its own white background would show as a band up there. */
+        _pageScroll.drawsBackground = NO;
         _canvas = [[AscoltoSettingsCanvas alloc] initWithFrame:NSMakeRect(0,0,800,780)];
         _pageScroll.documentView = _canvas;
         [_canvas addSubview:_page];
@@ -395,6 +398,9 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
     NSSize available = _pageScroll.contentView.bounds.size;
     BOOL activity = [self advancedActivity];
     BOOL calls = [self callsCategory];
+    /* The strip under the transparent title bar shows the window: match the
+       page below it, the calls screen or the settings surface. */
+    self.window.backgroundColor = calls ? AscoltoTheme.screen : AscoltoTheme.surface;
     NSSize pageSize = calls ? NSMakeSize(MAX(680, available.width), MAX(420, available.height))
                      : NSMakeSize(MAX(activity ? 680 : 800, available.width),
                                   activity ? MAX(400,available.height) : MAX(_contentHeight, available.height));
