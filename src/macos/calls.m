@@ -2331,11 +2331,12 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 }
 
 /* The playable archive: the stereo M4A macOS writes, or the first channel file
- * of an imported archive (a single channel is still something to hear). */
+ * of an imported archive (a single channel is still something to hear). The
+ * readable set was resolved off the main thread. */
 - (NSString*)audioPath {
-    NSDictionary<NSString*, NSString*>* artifacts = self.detail.artifacts ?: @{};
+    NSDictionary<NSString*, NSString*>* artifacts = self.detail.readableArtifacts ?: @{};
     for (NSString* kind in @[@"audio_m4a", @"audio_mic_flac", @"audio_sys_flac"])
-        if (ascolto_file_exists(artifacts[kind])) return artifacts[kind];
+        if (artifacts[kind].length) return artifacts[kind];
     return nil;
 }
 
@@ -2529,10 +2530,11 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 
 - (NSArray<NSString*>*)existingFilesFor:(AscoltoCallRecord*)call {
     NSMutableArray<NSString*>* names = [NSMutableArray array];
-    NSDictionary<NSString*, NSString*>* artifacts = self.detail.artifacts ?: @{};
+    /* The history queue already checked which files are readable. */
+    NSDictionary<NSString*, NSString*>* artifacts = self.detail.readableArtifacts ?: @{};
     for (NSString* kind in @[@"audio_m4a", @"audio_mic_flac", @"audio_sys_flac", @"transcript_md", @"recap_md"]) {
         NSString* path = artifacts[kind];
-        if (!ascolto_file_exists(path)) continue;
+        if (!path.length) continue;
         NSString* name = path.lastPathComponent;
         if (name.length && ![names containsObject:name]) [names addObject:name];
     }

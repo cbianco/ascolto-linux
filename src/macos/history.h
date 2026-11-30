@@ -93,6 +93,9 @@ void AscoltoLoadRecentCalls(NSString* configPath, NSInteger limit, void (^comple
    a ready JSONL plus a stereo M4A or both channel files. */
 @property (nonatomic, assign) BOOL playbackAvailable;
 @property (nonatomic, assign) BOOL uploadInputsAvailable;
+/* The artifacts whose file the history queue found readable, by kind. Reading
+   the archive happens there, never on the main thread while rendering. */
+@property (nonatomic, copy) NSDictionary<NSString*, NSString*>* readableArtifacts;
 @property (nonatomic, copy) NSString* cloudResultModel;
 @end
 

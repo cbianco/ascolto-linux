@@ -489,6 +489,12 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
         BOOL channelsReady = artifacts[@"audio_mic_flac"].length && artifacts[@"audio_sys_flac"].length &&
             [NSFileManager.defaultManager isReadableFileAtPath:artifacts[@"audio_mic_flac"]] &&
             [NSFileManager.defaultManager isReadableFileAtPath:artifacts[@"audio_sys_flac"]];
+        NSMutableDictionary<NSString*, NSString*>* readable = [NSMutableDictionary dictionary];
+        for (NSString* kind in artifacts) {
+            NSString* path = artifacts[kind];
+            if (path.length && [NSFileManager.defaultManager isReadableFileAtPath:path]) readable[kind] = path;
+        }
+        detail.readableArtifacts = readable;
         detail.playbackAvailable = stereoReady || channelsReady;
         detail.uploadInputsAvailable = jsonlReady && (stereoReady || channelsReady);
         detail.canRetranscribe = audioKept && activeJobs == 0 &&

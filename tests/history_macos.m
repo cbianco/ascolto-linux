@@ -550,8 +550,14 @@ static int64_t seed_detail_call(const char *directory, int64_t *files_session) {
                         "Great, let's lock that in.", "en");
   insert_utterance_lang(db, session, elena, 65000, 70000,
                         "Let's make a decision by Friday.", "en");
+  /* The cloud worker needs the exported JSONL beside the readable audio. */
+  NSString *transcriptJSONL = [folder stringByAppendingPathComponent:@"transcript.jsonl"];
+  write_text(transcriptJSONL.fileSystemRepresentation,
+      "{\"event\":\"utterance\",\"channel\":\"SYS\",\"speaker\":\"Luca\","
+      "\"start_s\":12,\"end_s\":16,\"text\":\"We should ship the beta next week.\"}\n");
   insert_artifact(db, session, "audio_m4a", audio.fileSystemRepresentation, "ready");
   insert_artifact(db, session, "transcript_md", transcript.fileSystemRepresentation, "ready");
+  insert_artifact(db, session, "transcript_jsonl", transcriptJSONL.fileSystemRepresentation, "ready");
   insert_artifact(db, session, "recap_md", recap.fileSystemRepresentation, "ready");
 
   /* One recorded artifact points at a deleted file: the details column must
@@ -1123,6 +1129,12 @@ static int64_t seed_translation_call(const char *directory, int64_t *mic_session
                         "Great, let's lock that in.", "en");
   insert_artifact(db, session, "audio_m4a", audio.fileSystemRepresentation, "ready");
   insert_artifact(db, session, "transcript_md", transcript.fileSystemRepresentation, "ready");
+  /* The cloud worker needs the exported JSONL as well as the audio. */
+  NSString *exported = [folder stringByAppendingPathComponent:@"transcript.jsonl"];
+  write_text(exported.fileSystemRepresentation,
+      "{\"event\":\"utterance\",\"channel\":\"SYS\",\"start_s\":5,\"end_s\":10,"
+      "\"text\":\"We should ship the beta next week.\"}\n");
+  insert_artifact(db, session, "transcript_jsonl", exported.fileSystemRepresentation, "ready");
 
   /* One microphone turn and one turn of the others: the segment over the
    * microphone never reaches the transcript view. */
