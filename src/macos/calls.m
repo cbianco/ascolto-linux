@@ -298,7 +298,8 @@ static NSString* ascolto_initial(NSString* name) {
 /* The call being recorded, first in the list: pink card, elapsed time in the
  * status line, pause that acts at once and a stop that asks for a second click.
  * It reads a copied snapshot only, so the list never touches the session. */
-@interface AscoltoRecordingCardView : AscoltoFillView
+@interface AscoltoRecordingCardView : AscoltoFillView <NSGestureRecognizerDelegate>
+@property (nonatomic, copy) void (^openPressed)(void);
 @property (nonatomic, copy) void (^pausePressed)(void);
 @property (nonatomic, copy) void (^stopPressed)(void);
 - (instancetype)initWithValues:(NSDictionary*)values;
@@ -314,10 +315,26 @@ static NSString* ascolto_initial(NSString* name) {
     NSLayoutConstraint* _stopWidth;
     BOOL _stopConfirming;
 }
+- (void)opened:(id)sender {
+    (void)sender;
+    if (self.openPressed) self.openPressed();
+}
+- (BOOL)gestureRecognizer:(NSGestureRecognizer*)recognizer shouldAttemptToRecognizeWithEvent:(NSEvent*)event {
+    (void)recognizer;
+    if (!self.superview) return YES;
+    NSPoint point = [self.superview convertPoint:event.locationInWindow fromView:nil];
+    for (NSView* hit = [self hitTest:point]; hit && hit != self; hit = hit.superview)
+        if ([hit isKindOfClass:NSButton.class]) return NO;
+    return YES;
+}
 - (instancetype)initWithValues:(NSDictionary*)values {
     self = [super initWithFrame:NSZeroRect];
     if (!self) return nil;
     self.identifier = @"recordingCard";
+    /* Like every card, a click opens the call; pause and stop keep their own. */
+    NSClickGestureRecognizer* open = [[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(opened:)];
+    open.delegate = self;
+    [self addGestureRecognizer:open];
     self.fillColor = [AscoltoTheme toneFill:AscoltoToneRequired];
     self.borderColor = [AscoltoTheme toneBorder:AscoltoToneRequired];
     self.borderWidth = 1;
@@ -1423,6 +1440,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         [header.widthAnchor constraintEqualToAnchor:self.listStack.widthAnchor].active = YES;
         [self.listStack setCustomSpacing:5 afterView:header];
         AscoltoRecordingCardView* card = [[AscoltoRecordingCardView alloc] initWithValues:values];
+        card.openPressed = ^{ [weakSelf openRecordingCall]; };
         card.pausePressed = ^{ [weakSelf recordingPausePressed]; };
         card.stopPressed = ^{ [weakSelf recordingStopPressed]; };
         [card setStopConfirming:self.stopConfirming];
@@ -2924,6 +2942,26 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 }
 
 /* The call being recorded cannot be deleted, and its files stay put. */
+/* The recording card opens the call being recorded, as any card opens its
+ * call. A session that just started may not be in the list yet: its record is
+ * built from the snapshot and filled when the history reloads. */
+- (void)openRecordingCall {
+    NSDictionary* values = self.snapshot ? self.snapshot() : @{};
+    int64_t session = [values[@"recordingSessionID"] longLongValue];
+    if (session <= 0) return;
+    AscoltoCallRecord* record = nil;
+    for (AscoltoCallRecord* call in self.calls)
+        if (call.sessionID == session) { record = call; break; }
+    if (!record) {
+        record = [[AscoltoCallRecord alloc] init];
+        record.sessionID = session;
+        record.title = [values[@"callTitle"] length] ? values[@"callTitle"] : ASTR(@"Recording");
+        record.machineState = @"recording";
+        record.started = [NSDate dateWithTimeIntervalSinceNow:-[values[@"elapsed"] doubleValue]];
+    }
+    [self selectCall:record];
+}
+
 - (BOOL)isRecordingCall:(AscoltoCallRecord*)call {
     NSDictionary* values = self.snapshot ? self.snapshot() : @{};
     int64_t session = [values[@"recordingSessionID"] longLongValue];

@@ -677,6 +677,29 @@ static void verify_recording_card(AscoltoSettingsWindow *mainWindow,
   assert(status && [status.stringValue isEqual:@"In registrazione · 12:34"]);
   write_detail_preview(mainWindow, window, @"recording-card.png", previews);
 
+  /* Like every card, a click opens the call being recorded; pause and stop
+   * keep their own clicks. Back returns to the list with the card. */
+  NSClickGestureRecognizer *openCard = (NSClickGestureRecognizer *)card.gestureRecognizers.firstObject;
+  assert(openCard && openCard.delegate);
+  NSPoint pausePoint = [pause convertPoint:NSMakePoint(NSMidX(pause.bounds), NSMidY(pause.bounds)) toView:nil];
+  NSPoint titlePoint = [view_with_identifier(card, @"recordingTitle") convertPoint:NSMakePoint(4, 4) toView:nil];
+  NSEvent *(^downAt)(NSPoint) = ^NSEvent *(NSPoint point) {
+    return [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:point modifierFlags:0
+                             timestamp:0 windowNumber:window.windowNumber context:nil
+                           eventNumber:0 clickCount:1 pressure:1];
+  };
+  assert(![openCard.delegate gestureRecognizer:openCard shouldAttemptToRecognizeWithEvent:downAt(pausePoint)]);
+  assert([openCard.delegate gestureRecognizer:openCard shouldAttemptToRecognizeWithEvent:downAt(titlePoint)]);
+  [NSApp sendAction:openCard.action to:openCard.target from:openCard];
+  pump_run_loop(0.6);
+  assert([[calls valueForKey:@"selected"] sessionID] == session);
+  NSView *recordingDetail = [calls valueForKey:@"detailContainer"];
+  assert(!view_with_identifier(recordingDetail, @"detailDelete"));
+  [calls performSelector:@selector(back:) withObject:nil];
+  pump_run_loop(0.6);
+  card = [calls valueForKey:@"recordingCard"];
+  assert(card);
+
   /* Search never hides the running call. */
   search_calls(calls, @"Standup");
   card = [calls valueForKey:@"recordingCard"];

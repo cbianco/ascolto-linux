@@ -44,7 +44,8 @@ This note holds the rules the screens do not show.
   the same session open and replaces the paused interval with silence, so the
   card, menu and live panel read the same paused state and resume continues the
   call. Stop asks for a second click ("Termina?") and also works while paused.
-  Keep this card visible while searching.
+  Keep this card visible while searching. Clicking the card outside its
+  buttons opens the call's detail, without Delete while it records.
 - Search covers title, date and transcript text. Do not promise participants
   unless they are searched.
 - Right click on a card offers Open, Rename, Show in Finder and Delete…, in
