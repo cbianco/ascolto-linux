@@ -337,8 +337,9 @@ static int start_session_unlocked(ascolto_live_app_t* app, bool is_manual) {
     pthread_mutex_lock(&app->live_lock);
     app->live_text[0] = '\0';
     pthread_mutex_unlock(&app->live_lock);
-    if (app->config.live_translation && !app->live_runtime)
-        app->live_runtime = ascolto_live_runtime_start(app);
+    /* The live transcript starts with the call; translation stays off until the
+       user asks for it, so the panel shows text without sending it anywhere. */
+    if (!app->live_runtime) app->live_runtime = ascolto_live_runtime_start(app);
     ascolto_diarizer_init(&app->diarizer, app->config.diarizer_threshold);
     ascolto_audio_chunker_reset(&app->mic_chunks);
     ascolto_audio_chunker_reset(&app->sys_chunks);
@@ -558,15 +559,14 @@ void ascolto_live_app_set_live_translation(ascolto_live_app_t* app, bool enabled
         pthread_mutex_unlock(&app->lock);
         return;
     }
-    if (enabled && app->state == ASCOLTO_STATE_RECORDING && !app->live_runtime) {
+    if (app->live_runtime) {
+        /* The runtime already owns the captions: only translation changes. */
+        ascolto_live_runtime_set_translation(app->live_runtime, enabled);
+    } else if (enabled && app->state == ASCOLTO_STATE_RECORDING) {
         app->live_runtime = ascolto_live_runtime_start(app);
-    } else if (!enabled && app->live_runtime) {
-        /* Detach under the lock, join after releasing it: the capture consumer
-           needs the same lock to drain, and a helper stuck in an inference must
-           not turn recorded audio into overflow silence. */
-        stopped = app->live_runtime;
-        app->live_runtime = NULL;
     }
+    /* The transcript runtime stays attached while the call is open: turning
+       translation off only stops the translation, never the captions. */
     pthread_mutex_unlock(&app->lock);
     if (stopped) ascolto_live_runtime_stop(stopped);
 }

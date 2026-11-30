@@ -421,6 +421,7 @@ ascolto_live_runtime_t* ascolto_live_runtime_start(ascolto_live_app_t* app);
 void ascolto_live_runtime_stop(ascolto_live_runtime_t* runtime);
 /* Both channels are captioned: the microphone as "Io" and system audio as
    "Altri", each with its own pipeline. */
+void ascolto_live_runtime_set_translation(struct ascolto_live_runtime* runtime, bool enabled);
 void ascolto_live_runtime_feed(ascolto_live_runtime_t* runtime, ascolto_channel_t channel,
                                const float* samples, int count);
 

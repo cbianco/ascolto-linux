@@ -440,12 +440,11 @@ static NSString* menu_text(const char* text) {
     liveItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
     liveItem.state = snapshot.config.live_translation ? NSControlStateValueOn : NSControlStateValueOff;
     [_statusMenu addItem:liveItem];
-    if (snapshot.config.live_translation) {
-        NSMenuItem* panelItem = [self itemWithTitle:ASTR(@"Show live panel") action:@selector(onShowLivePanel:) key:@"l"];
-        panelItem.keyEquivalent = @"l";
-        panelItem.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
-        [_statusMenu addItem:panelItem];
-    }
+    /* The panel shows the live transcript whether or not translation is on. */
+    NSMenuItem* panelItem = [self itemWithTitle:ASTR(@"Show live panel") action:@selector(onShowLivePanel:) key:@"l"];
+    panelItem.keyEquivalent = @"l";
+    panelItem.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
+    [_statusMenu addItem:panelItem];
 
     [_statusMenu addItem:[NSMenuItem separatorItem]];
 
@@ -718,8 +717,9 @@ static NSString* menu_text(const char* text) {
     ascolto_live_snapshot_t snapshot;
     ascolto_live_app_read_snapshot(_app, &snapshot);
     BOOL enable = !snapshot.config.live_translation;
-    if (enable) [self showLivePanel];
-    else [self.livePanel hide];
+    /* The panel is the live transcript: turning translation off keeps it, it
+       simply stops translating. */
+    [self showLivePanel];
     __weak AscoltoMenuController* weakSelf = self;
     dispatch_async(_sessionQueue, ^{
         ascolto_live_app_set_live_translation(_app, enable);

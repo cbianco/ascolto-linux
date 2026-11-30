@@ -34,6 +34,8 @@ struct ascolto_live_runtime {
     FILE *md;
     int turns;
     bool write_failed; /* Persistent: reported once, capture keeps running. */
+    /* Captions are always produced; translation is opt-in per call. */
+    bool translate;
     /* Recording time the runtime started at. Its own segment times count from
        the first sample it saw, so a reader needs this to place them. */
     double timeline_offset_s;
@@ -160,7 +162,8 @@ static bool write_caption(ascolto_live_runtime_t *runtime, bool mic, double star
     if (!ok) return false;
     runtime->turns++;
     char status[128];
-    snprintf(status, sizeof(status), "Traduzione live · %d turni", runtime->turns);
+    snprintf(status, sizeof(status), runtime->translate ? "Traduzione live · %d turni"
+                                                        : "Trascrizione live · %d turni", runtime->turns);
     set_status(runtime, status);
     return true;
 }
@@ -199,6 +202,9 @@ static int translate_cb(void *context, const char *text, const char *source_lang
     struct live_channel *channel = context;
     ascolto_live_runtime_t *runtime = channel ? channel->runtime : NULL;
     if (!runtime || !text) return -1;
+    /* Translation is off until the user enables it for this call: the caption
+       then carries the original text only. */
+    if (!runtime->translate) return -1;
     if (source_language && (!strncmp(source_language, "it", 2) || !strcmp(source_language, "it"))) {
         snprintf(translated, translated_cap, "%s", text);
         return 0;
@@ -248,8 +254,9 @@ ascolto_live_runtime_t *ascolto_live_runtime_start(ascolto_live_app_t *app) {
     *slash = '\0';
     snprintf(runtime->directory, sizeof(runtime->directory), "%s/Live-translation", parent);
 
+    runtime->translate = app->config.live_translation;
     char helper[1024];
-    if (ascolto_translation_default_helper(helper, sizeof(helper)) == 0)
+    if (runtime->translate && ascolto_translation_default_helper(helper, sizeof(helper)) == 0)
         runtime->translator = ascolto_translation_create(helper);
     runtime->sys_channel = calloc(1, sizeof(*runtime->sys_channel));
     runtime->mic_channel = calloc(1, sizeof(*runtime->mic_channel));
@@ -299,6 +306,20 @@ ascolto_live_runtime_t *ascolto_live_runtime_start(ascolto_live_app_t *app) {
         return NULL;
     }
     return runtime;
+}
+
+/* Turns translation on or off for the open call without losing its captions. */
+void ascolto_live_runtime_set_translation(ascolto_live_runtime_t *runtime, bool enabled) {
+    if (!runtime || runtime->translate == enabled) return;
+    runtime->translate = enabled;
+    if (enabled && !runtime->translator) {
+        char helper[1024];
+        if (ascolto_translation_default_helper(helper, sizeof(helper)) == 0)
+            runtime->translator = ascolto_translation_create(helper);
+    }
+    set_status(runtime, enabled && runtime->translator ? "Traduzione live attiva"
+                                                       : enabled ? "Motore di traduzione non disponibile"
+                                                                 : "Trascrizione live attiva");
 }
 
 void ascolto_live_runtime_feed(ascolto_live_runtime_t *runtime, ascolto_channel_t channel,
