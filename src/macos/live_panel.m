@@ -1126,7 +1126,8 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
             return [NSString stringWithFormat:@"%@ · %@", ASTR(@"Paused"), time];
         /* The live transcript reads the others' channel, so a call with no
            system audio has nothing to show; saying it beats an empty panel. */
-        if (snapshot->sys_samples == 0 && snapshot->mic_samples > 0)
+        if (snapshot->mic_samples > 0 && snapshot->sys_samples > 0 &&
+            snapshot->sys_padding >= snapshot->sys_samples)
             return [NSString stringWithFormat:@"%@ · %@", ASTR(@"No system audio"), time];
         return [NSString stringWithFormat:ASTR(@"Listening · %@"), time];
     }

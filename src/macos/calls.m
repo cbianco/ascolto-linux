@@ -1870,7 +1870,8 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 /* Offered only for a finished call with kept audio while cloud transcription is
  * enabled, and never twice at once. */
 - (void)clearActionMessage {
-    [self clearActionMessage];
+    self.actionMessage = nil;
+    self.actionMessageSession = 0;
 }
 
 /* A cloud request in flight belongs to one call only. */

@@ -276,6 +276,9 @@ typedef struct {
     int64_t sys_samples;
     int64_t capture_dropped_samples;
     int64_t mic_padding;
+    /* Samples the system channel never delivered: the live transcript reads
+     * that channel, so an all-padding call has nothing to show. */
+    int64_t sys_padding;
     /* Archive row of the call being recorded; 0 when no session owns the
      * capture. The call list uses it to protect that call from deletion. */
     int64_t database_session;

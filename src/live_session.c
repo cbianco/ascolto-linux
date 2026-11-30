@@ -72,6 +72,7 @@ static void publish_snapshot_unlocked(ascolto_live_app_t* app) {
     snapshot->sys_samples = app->sys_chunks.total_samples_processed;
     snapshot->capture_dropped_samples = app->capture_dropped_samples;
     snapshot->mic_padding = app->capture_padded_samples[ASCOLTO_CHANNEL_MIC];
+    snapshot->sys_padding = app->capture_padded_samples[ASCOLTO_CHANNEL_SYS];
     snapshot->database_session = app->files.database_session;
     pthread_mutex_unlock(&app->snapshot_lock);
 }
