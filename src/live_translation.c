@@ -439,7 +439,9 @@ static void pipeline_turn(const float *pcm, int count, double start_s, double en
         if (!rest) break;
         remaining = rest;
     }
-    if (!any) return;
+    /* With translation switched off nothing is translated, but the turn is
+       still a caption: the panel shows the original and never loses a turn. */
+    if (!any) translated[0] = '\0';
     if (!complete) translated[0] = '\0';
     pipeline->caption(pipeline->ctx, start_s, end_s, text, translated,
                       source_language, complete);

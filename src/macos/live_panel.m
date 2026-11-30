@@ -1294,9 +1294,13 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
         : snapshot.state == ASCOLTO_STATE_RECORDING ? [AscoltoTheme toneInk:AscoltoToneRequired] : AscoltoTheme.muted;
     NSString* code = turns.lastObject.language.length ? turns.lastObject.language
         : [NSString stringWithUTF8String:snapshot.config.language];
-    NSString* direction = languageMissing ? ASTR(@"Original only")
+    /* The direction only means something once translation is on; until then the
+       panel is a plain transcript and must not claim a target language. */
+    NSString* direction = !snapshot.config.live_translation ? @""
+        : languageMissing ? ASTR(@"Original only")
         : [NSString stringWithFormat:@"%@ → %@", ascolto_language_name(code), ASTR(@"Italian")];
-    _directionLabel.stringValue = [direction stringByAppendingString:@" · ⌥⌘L"];
+    _directionLabel.stringValue = direction.length
+        ? [direction stringByAppendingString:@" · ⌥⌘L"] : @"· ⌥⌘L";
     _languageButton.hidden = !languageMissing;
 
     if (snapshot.state != ASCOLTO_STATE_RECORDING && _stopConfirming) _stopConfirming = NO;

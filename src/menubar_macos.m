@@ -137,8 +137,9 @@ static NSString* menu_text(const char* text) {
     [self updateStatusBarTitle];
     ascolto_live_snapshot_t liveSnapshot;
     ascolto_live_app_read_snapshot(_app, &liveSnapshot);
-    if (!liveSnapshot.config.live_translation) [self.livePanel hide];
-    else if (self.livePanel && self.livePanel.panel.isVisible) [self.livePanel refresh];
+    /* The panel is the live transcript: translation only decides whether the
+       turns carry a translation, never whether the panel may stay open. */
+    if (self.livePanel && self.livePanel.panel.isVisible) [self.livePanel refresh];
     if (_smokeMainThreadTicks == 1) {
         NSRect frame = _statusItem.button.window.frame;
         ascolto_diagnostic("Status item visible=%d image=%d frame=%.0f,%.0f,%.0f,%.0f",
