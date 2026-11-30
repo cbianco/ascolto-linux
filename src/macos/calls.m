@@ -2470,12 +2470,20 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 }
 
 /* The turn being played is the last one that already started, so the highlight
- * and the follow stay on a turn instead of flickering between them. */
+ * and the follow stay on a turn instead of flickering between them. Both
+ * channels can start a turn on the same millisecond: the current turn keeps the
+ * highlight while it still covers the position, and among turns that start
+ * together the first in the list wins, so a click lands on the turn clicked. */
 - (NSInteger)turnIndexAtPosition:(NSTimeInterval)seconds {
-    NSInteger found = -1;
     NSArray<AscoltoCallTurn*>* turns = self.detail.turns ?: @[];
+    NSInteger current = self.currentTurn;
+    if (current >= 0 && current < (NSInteger)turns.count &&
+        turns[current].startMS / 1000.0 <= seconds + 0.05 && seconds < turns[current].endMS / 1000.0)
+        return current;
+    NSInteger found = -1;
     for (NSInteger index = 0; index < (NSInteger)turns.count; index++)
-        if (turns[index].startMS / 1000.0 <= seconds + 0.05) found = index;
+        if (turns[index].startMS / 1000.0 <= seconds + 0.05 &&
+            (found < 0 || turns[index].startMS != turns[found].startMS)) found = index;
     return found;
 }
 
@@ -2567,6 +2575,8 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [self.player seekTo:row.startMS / 1000.0];
     if (!self.player.playing) [self.player play];
     self.following = YES;
+    self.currentTurn = row.turnIndex;
+    [self highlightCurrentTurn];
     [self playerTicked];
     [self scrollToTurn:row.turnIndex];
 }

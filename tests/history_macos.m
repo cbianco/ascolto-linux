@@ -1100,6 +1100,54 @@ static void insert_utterance_channel(sqlite3 *db, int64_t session, int64_t speak
   sqlite3_finalize(statement);
 }
 
+/* Both channels transcribe the same thirty-second window, so a microphone turn
+ * and an Others turn start on the same millisecond, as in a real call. */
+static int64_t seed_simultaneous_call(const char *directory) {
+  NSString *folder = [@(directory) stringByAppendingPathComponent:@"simultaneous-call"];
+  NSString *audio = [folder stringByAppendingPathComponent:@"Audio/recording.m4a"];
+  assert([NSFileManager.defaultManager createDirectoryAtPath:[folder stringByAppendingPathComponent:@"Audio"]
+                                 withIntermediateDirectories:YES attributes:nil error:NULL]);
+  write_m4a_fixture(audio.fileSystemRepresentation);
+  sqlite3 *db = open_database(directory);
+  int64_t session = insert_session(db, "Turni simultanei", local_day_ms(-3, 9, 0),
+                                   local_day_ms(-3, 9, 2), NULL);
+  int64_t me = insert_speaker_channel(db, session, "MIC", "ME");
+  int64_t others = insert_speaker_channel(db, session, "SYS", "SPEAKER_1");
+  insert_utterance_channel(db, session, others, "SYS", 30000, 60000, "Ok, incredibile.", "it");
+  insert_utterance_channel(db, session, me, "MIC", 30000, 60000, "Thank you.", "en");
+  insert_utterance_channel(db, session, others, "SYS", 60000, 90000, "Sí, sí. Sí, Arvivo. Gracias, Arvivo.", "es");
+  insert_utterance_channel(db, session, me, "MIC", 60000, 90000, "Obrigado.", "pt");
+  insert_artifact(db, session, "audio_m4a", audio.fileSystemRepresentation, "ready");
+  sqlite3_close(db);
+  return session;
+}
+
+/* Clicking a turn highlights that turn, not another one that starts on the
+ * same millisecond on the other channel. */
+static void verify_simultaneous_turns(AscoltoCallsViewController *calls, int64_t session) {
+  NSView *detail = [calls valueForKey:@"detailContainer"];
+  open_detail_card(calls, session);
+  pump_run_loop(0.6);
+  click_tab(detail, @"detailTabTranscript");
+  NSView *rows[4];
+  for (int index = 0; index < 4; index++) {
+    rows[index] = view_with_identifier(detail, [NSString stringWithFormat:@"turnRow:%d", index]);
+    assert(rows[index]);
+  }
+  for (int clicked = 0; clicked < 4; clicked++) {
+    click_turn(detail, [NSString stringWithFormat:@"turnRow:%d", clicked]);
+    pump_run_loop(0.4);
+    for (int index = 0; index < 4; index++) {
+      BOOL playing = [rows[index].accessibilityValue isEqual:@"In riproduzione"];
+      if (playing != (index == clicked))
+        fprintf(stderr, "simultaneous_turns: clicked %d, row %d playing=%d\n", clicked, index, playing);
+      assert(playing == (index == clicked));
+    }
+  }
+  [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+}
+
+
 /* The board's call, recorded in English, plus a short call with a microphone
  * turn that live translation never covers. */
 static int64_t seed_translation_call(const char *directory, int64_t *mic_session) {
@@ -4644,6 +4692,7 @@ int main(int argc, const char **argv) {
         int64_t detail_session = seed_detail_call(directory, &files_session);
         /* Ticket 13's own call: a transcript taller than its pane. */
         int64_t player_session = seed_player_call(directory);
+        int64_t simultaneous_session = seed_simultaneous_call(directory);
         /* Ticket 06's translated call and its microphone-only companion. */
         int64_t mic_session = 0;
         int64_t translation_session = seed_translation_call(directory, &mic_session);
@@ -4664,6 +4713,7 @@ int main(int argc, const char **argv) {
           if (history_check_enabled("call_detail")) verify_call_detail(mainWindow, calls, previewDirectory, detail_session, files_session);
           /* Ticket 13: audio player, highlight follow and the way back. */
           if (history_check_enabled("audio_player")) verify_audio_player(mainWindow, calls, previewDirectory, detail_session, player_session);
+          if (history_check_enabled("simultaneous_turns")) verify_simultaneous_turns(calls, simultaneous_session);
           /* Ticket 06: translation in the Transcript tab. */
           if (history_check_enabled("translation_tab")) verify_translation_tab(mainWindow, calls, previewDirectory, translation_session,
                                  mic_session, detail_session);
