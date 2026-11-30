@@ -225,6 +225,10 @@ probe: build
 	./$(HARNESS) probe-macos
 	./$(HARNESS) probe-engine
 
+# Distribution image: `make dmg` assembles the bundle first, then packages it.
+dmg: bundle
+	@sh scripts/make_dmg.sh $(APP_BUNDLE) dist
+
 run: bundle
 	open $(APP_BUNDLE)
 

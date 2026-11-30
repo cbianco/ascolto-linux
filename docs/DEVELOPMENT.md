@@ -89,6 +89,11 @@ opened and cancelled, and a finished run is represented by the worker's real
 output files and artifact rows. The suite runs with
 `ASCOLTO_SILENT_AUDIO=1`: the player keeps its real timeline on the wall clock
 but never opens an audio device, so the tests make no sound.
+`make dmg` assembles the bundle and writes `dist/Ascolto-<version>.dmg`: the app
+with an `Applications` shortcut, compressed, ad-hoc signed like the bundle. The
+permission prompt still appears on the first launch of the copy, because the
+signature is local rather than a Developer ID.
+
 See [LOCAL_STT.md](LOCAL_STT.md) for opt-in native runtime and production-pipeline
 verification with preinstalled weights and synthetic speech.
 
