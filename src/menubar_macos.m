@@ -601,6 +601,13 @@ static NSString* menu_text(const char* text) {
             values[@"livePhrase"] = liveOriginal ?: @"";
             values[@"liveTranslation"] = liveTranslation ?: @"";
             values[@"liveStatus"] = liveStatus ?: @"";
+            /* The call detail of the running call reads the live transcript
+               through the same copied state as the live panel. */
+            char liveText[16384] = {0};
+            ascolto_live_app_copy_live_state(owner.app, liveText, sizeof(liveText), NULL, 0, NULL, NULL);
+            /* A cut at the buffer end can split a UTF-8 sequence; that copy reads as
+               empty rather than inserting nil. */
+            values[@"liveText"] = (liveText[0] ? [NSString stringWithUTF8String:liveText] : nil) ?: @"";
             values[@"aiLabel"] = @"";
             return values;
         } target:self];

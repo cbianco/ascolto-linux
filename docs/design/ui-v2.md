@@ -45,7 +45,14 @@ This note holds the rules the screens do not show.
   card, menu and live panel read the same paused state and resume continues the
   call. Stop asks for a second click ("Termina?") and also works while paused.
   Keep this card visible while searching. Clicking the card outside its
-  buttons opens the call's detail, without Delete while it records.
+  buttons opens the call's detail on its live **Transcript** tab: the same
+  turns as the live panel (speaker, time, original and the translation under
+  it when there is one), refreshed as people speak, with no audio bar, player
+  or cloud action. Before the first turn it says "The live transcript appears
+  here as people speak.". While the call records, the detail header keeps
+  Pause/Continue and Stop in place of Delete, with the same "Termina?"
+  confirmation as the card and disabled while the call saves. When the call
+  ends, an open detail reloads with the final transcript and Delete returns.
 - Search covers title, date and transcript text. Do not promise participants
   unless they are searched.
 - Right click on a card offers Open, Rename, Show in Finder and Delete…, in
@@ -62,7 +69,7 @@ This note holds the rules the screens do not show.
 ## Call detail (screens 02)
 
 - Header actions, in order: show in Finder, rename, delete. No delete for the
-  call being recorded.
+  call being recorded: Pause/Continue and Stop take its place there.
 - Tabs: Summary, Transcript, Activity. Translation is not a tab.
 - Side column "Dettagli": participants, transcription model, files that exist.
 - Rename edits the title in place: Return saves, Escape cancels, an empty title

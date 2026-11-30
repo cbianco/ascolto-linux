@@ -617,6 +617,8 @@ static void write_detail_preview(AscoltoSettingsWindow *mainWindow, NSWindow *wi
   assert([png writeToFile:[previews stringByAppendingPathComponent:name] atomically:YES]);
 }
 
+static NSInteger action_button_count(NSView *view);
+
 /* Ticket 03: while a call runs, the card is the first of the list, keeps the
  * elapsed time, pauses at once, confirms the stop and survives a search. When
  * the session ends, the call returns to the archive list as a normal row. */
@@ -695,7 +697,87 @@ static void verify_recording_card(AscoltoSettingsWindow *mainWindow,
   assert([[calls valueForKey:@"selected"] sessionID] == session);
   NSView *recordingDetail = [calls valueForKey:@"detailContainer"];
   assert(!view_with_identifier(recordingDetail, @"detailDelete"));
+  /* The recording call opens on its Transcript tab, which shows the live note
+   * until someone speaks: no committed turns and no audio or cloud controls. */
+  assert([[calls valueForKey:@"detailTab"] integerValue] == 1);
+  assert(view_has_text(recordingDetail, @"La trascrizione live appare qui mentre le persone parlano."));
+  NSView *liveTab = view_with_identifier(recordingDetail, @"transcriptTab");
+  assert(liveTab && !view_with_identifier(recordingDetail, @"audioBar"));
+  assert(action_button_count(liveTab) == 0);
+  NSButton *detailPause = (NSButton *)view_with_identifier(recordingDetail, @"detailPause");
+  NSButton *detailStop = (NSButton *)view_with_identifier(recordingDetail, @"detailStop");
+  assert(detailPause && detailStop);
+  assert_round(detailPause);
+  assert_round(detailStop);
+  assert([detailPause.accessibilityLabel isEqual:@"Pausa"] && [detailPause.toolTip isEqual:@"Pausa"]);
+  assert([detailPause.image.accessibilityDescription isEqual:@"pause.fill"]);
+  assert([detailStop.accessibilityLabel isEqual:@"Termina"] && [detailStop.toolTip isEqual:@"Termina"]);
+
+  /* The live text reaches this tab through the copied snapshot and refreshes
+   * on the controller's own timer, not only when the call ends. */
+  append_live_turn(app, 0);
+  append_live_turn(app, 1);
+  ascolto_live_app_publish_snapshot(app);
+  pump_run_loop(1.2);
+  assert(!view_with_identifier(recordingDetail, @"liveTranscriptNote"));
+  assert(view_has_text(recordingDetail, @"English sentence 0 about the rollback."));
+  assert(view_has_text(recordingDetail, @"Frase italiana 0 sul rollback."));
+  assert(view_has_text(recordingDetail, @"English sentence 1 about the rollback."));
+  append_live_turn(app, 2);
+  ascolto_live_app_publish_snapshot(app);
+  pump_run_loop(1.2);
+  assert(view_has_text(recordingDetail, @"English sentence 2 about the rollback."));
+  write_detail_preview(mainWindow, window, @"recording-card-live.png", previews);
+
+  /* Pause acts from the header too, on the same session as the card, and turns
+   * into Continue with the play symbol while the state is paused. */
+  __block NSInteger detailPauses = 0;
+  void (^savedDetailPause)(void) = calls.togglePause;
+  calls.togglePause = ^{ detailPauses++; };
+  [detailPause performClick:nil];
+  assert(detailPauses == 1);
+  app->session_paused = true;
+  ascolto_live_app_publish_snapshot(app);
+  pump_run_loop(1.2);
+  assert([detailPause.accessibilityLabel isEqual:@"Continua"] && [detailPause.toolTip isEqual:@"Continua"]);
+  assert([detailPause.image.accessibilityDescription isEqual:@"play.fill"]);
+  [detailPause performClick:nil];
+  assert(detailPauses == 2);
+  app->session_paused = false;
+  ascolto_live_app_publish_snapshot(app);
+  pump_run_loop(1.2);
+  assert([detailPause.accessibilityLabel isEqual:@"Pausa"]);
+  assert([detailPause.image.accessibilityDescription isEqual:@"pause.fill"]);
+  calls.togglePause = savedDetailPause;
+
+  /* While the call saves, both header actions wait instead of acting, and the
+   * header is updated in place rather than rebuilt. */
+  app->state = ASCOLTO_STATE_STOPPING;
+  ascolto_live_app_publish_snapshot(app);
+  pump_run_loop(1.2);
+  assert(!detailPause.enabled && !detailStop.enabled);
+  app->state = ASCOLTO_STATE_RECORDING;
+  ascolto_live_app_publish_snapshot(app);
+  pump_run_loop(1.2);
+  assert(detailPause.enabled && detailStop.enabled);
+
+  /* The header's stop is the card's: first click confirms, both say Termina?,
+   * and only the second click ends the call. */
+  __block NSInteger detailStops = 0;
+  void (^savedDetailStop)(void) = calls.stopRecording;
+  calls.stopRecording = ^{ detailStops++; };
+  [detailStop performClick:nil];
+  assert(detailStops == 0);
+  assert([[detailStop attributedTitle].string containsString:@"Termina?"]);
+  assert([detailStop.accessibilityLabel isEqual:@"Termina?"]);
   [calls performSelector:@selector(back:) withObject:nil];
+  pump_run_loop(0.6);
+  card = [calls valueForKey:@"recordingCard"];
+  NSButton *cardStop = (NSButton *)view_with_identifier(card, @"recordingStop");
+  assert(cardStop && [[cardStop attributedTitle].string containsString:@"Termina?"]);
+  [cardStop performClick:nil];
+  assert(detailStops == 1);
+  calls.stopRecording = savedDetailStop;
   pump_run_loop(0.6);
   card = [calls valueForKey:@"recordingCard"];
   assert(card);
@@ -750,6 +832,18 @@ static void verify_recording_card(AscoltoSettingsWindow *mainWindow,
   calls.togglePause = savedPause;
   calls.stopRecording = savedStop;
 
+  /* Ending the session while its detail is open reloads it: the committed
+   * transcript replaces the live text and Delete comes back. */
+  card = [calls valueForKey:@"recordingCard"];
+  assert(card);
+  NSClickGestureRecognizer *openAgain = (NSClickGestureRecognizer *)card.gestureRecognizers.firstObject;
+  [NSApp sendAction:openAgain.action to:openAgain.target from:openAgain];
+  pump_run_loop(0.6);
+  assert([[calls valueForKey:@"detailTab"] integerValue] == 1);
+  assert(view_with_identifier(recordingDetail, @"detailPause"));
+  assert(!view_with_identifier(recordingDetail, @"detailDelete"));
+  assert(view_has_text(recordingDetail, @"English sentence 2 about the rollback."));
+
   /* Ending the session replaces the card with the call's archive row. */
   app->state = ASCOLTO_STATE_IDLE;
   app->session_paused = false;
@@ -758,6 +852,14 @@ static void verify_recording_card(AscoltoSettingsWindow *mainWindow,
   app->call_meta.calendar_title[0] = '\0';
   ascolto_live_app_publish_snapshot(app);
   pump_run_loop(2.5);
+  /* The open detail keeps its call: no live controls, Delete back and the
+   * committed turns instead of the live ones. */
+  assert(!view_with_identifier(recordingDetail, @"detailPause"));
+  assert(!view_with_identifier(recordingDetail, @"detailStop"));
+  assert(view_with_identifier(recordingDetail, @"detailDelete"));
+  assert(view_has_text(recordingDetail, @"Great, let's lock that in."));
+  [calls performSelector:@selector(back:) withObject:nil];
+  pump_run_loop(0.8);
   assert(![calls valueForKey:@"recordingCard"]);
   NSView *row = detail_card_for(calls, session);
   assert(row && [row.accessibilityLabel isEqual:@"Design review"]);
@@ -4768,8 +4870,11 @@ int main(int argc, const char **argv) {
     puts("Recording card: the running call is the first card under Oggi with "
          "In registrazione and the elapsed time, search keeps it visible, pause "
          "acts at once and stop reads Termina? until the second click, then the "
-         "call returns as a normal archive row PASS; "
-         "build/history-previews/recording-card{-stop}.png written");
+         "call returns as a normal archive row; its detail opens on the live "
+         "transcript note, shows live turns as they arrive and keeps Pause "
+         "(Pausa/Continua) and Stop (Termina? on the card too) in its header "
+         "until the call ends PASS; "
+         "build/history-previews/recording-card{-stop,-live}.png written");
     puts("Recording pause: the menu, card and live panel agree on In pausa, "
          "pause/resume/stop keep the same call in manual and automatic sessions, "
          "the automatic call end still closes it, and synthetic paused audio "

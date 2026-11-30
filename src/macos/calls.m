@@ -3,6 +3,7 @@
 #import "strings.h"
 #import "history.h"
 #import "player.h"
+#import "live_panel.h"
 #include "ascolto.h"
 #include "ascolto/ai_settings.h"
 #include "ascolto/retranscribe.h"
@@ -253,6 +254,66 @@ static NSImage* verticalEllipsisImage(void) {
 - (void)viewDidMoveToWindow { [super viewDidMoveToWindow]; [self updateFill]; }
 @end
 
+/* Pause and stop in the header of the call being recorded. They mirror the
+ * recording card: pause acts at once, stop asks for a second click and shows
+ * "End?". The controller updates both from the copied snapshot, so the card and
+ * the header never disagree. */
+@interface AscoltoHeaderRecordingButton : NSButton
+@property (nonatomic, strong) NSColor* fillColor;
+@property (nonatomic, strong) NSColor* inkColor;
+@property (nonatomic, strong) NSLayoutConstraint* widthConstraint;
+- (void)setSymbol:(NSString*)symbol pointSize:(CGFloat)size;
+- (void)setConfirming:(BOOL)confirming;
+@end
+@implementation AscoltoHeaderRecordingButton {
+    BOOL _confirming;
+}
+/* NSButton reserves bezel margins around its alignment rect; these buttons draw
+ * their own shape, so the constrained size must be the drawn size. */
+- (NSEdgeInsets)alignmentRectInsets { return NSEdgeInsetsZero; }
+- (void)updateFill {
+    [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        self.layer.backgroundColor = (self.fillColor ?: AscoltoTheme.field).CGColor;
+        self.contentTintColor = self.inkColor ?: AscoltoTheme.ink;
+    }];
+}
+- (void)setFillColor:(NSColor*)color {
+    _fillColor = color;
+    [self updateFill];
+}
+- (void)setInkColor:(NSColor*)color {
+    _inkColor = color;
+    [self updateFill];
+}
+- (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; [self updateFill]; }
+- (void)viewDidMoveToWindow { [super viewDidMoveToWindow]; [self updateFill]; }
+- (void)setSymbol:(NSString*)symbol pointSize:(CGFloat)size {
+    self.image = [AscoltoTheme symbolNamed:symbol pointSize:size weight:NSFontWeightSemibold];
+}
+/* A session action is unavailable while the call saves: dim it like the other
+ * buttons instead of leaving it looking clickable. */
+- (void)setEnabled:(BOOL)enabled {
+    [super setEnabled:enabled];
+    self.alphaValue = enabled ? 1 : 0.5;
+}
+- (void)setConfirming:(BOOL)confirming {
+    if (_confirming == confirming && self.toolTip.length) return;
+    _confirming = confirming;
+    self.widthConstraint.constant = confirming ? 94 : 36;
+    self.imagePosition = confirming ? NSImageLeft : NSImageOnly;
+    self.imageHugsTitle = confirming;
+    [self setSymbol:@"stop.fill" pointSize:(confirming ? 11 : 15)];
+    NSString* title = confirming ? [@"\u2009" stringByAppendingString:ASTR(@"End?")] : @"";
+    self.attributedTitle = [[NSAttributedString alloc] initWithString:title attributes:@{
+        NSForegroundColorAttributeName: self.inkColor ?: AscoltoTheme.ink,
+        NSFontAttributeName: [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold],
+    }];
+    NSString* label = confirming ? ASTR(@"End?") : ASTR(@"Stop");
+    self.toolTip = label;
+    self.accessibilityLabel = label;
+}
+@end
+
 static NSString* ascolto_trimmed(NSString* text) {
     return [(text ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
 }
@@ -274,6 +335,14 @@ static NSString* ascolto_day_text(NSDate* date, NSDateFormatter* medium) {
 static NSString* ascolto_turn_time(int64_t milliseconds) {
     NSInteger seconds = (NSInteger)MAX((int64_t)0, milliseconds / 1000);
     return [NSString stringWithFormat:@"%02ld:%02ld", (long)(seconds / 60), (long)(seconds % 60)];
+}
+
+/* The live header keeps "MM:SS" with minutes growing past 99 on a long call. */
+static int64_t ascolto_live_turn_ms(NSString* time) {
+    int64_t seconds = 0;
+    for (NSString* part in [(time ?: @"") componentsSeparatedByString:@":"])
+        seconds = seconds * 60 + MAX(0, part.integerValue);
+    return seconds * 1000;
 }
 
 /* The audio bar keeps hours only when a call needs them. */
@@ -998,7 +1067,16 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 /* The recording card polls the copied snapshot; it never reads the session. */
 @property (nonatomic, strong) AscoltoRecordingCardView* recordingCard;
 @property (nonatomic, assign) BOOL recordingLive;
+/* The session the recording card shows, kept across the end of the call so its
+ * open detail can reload with the final transcript. */
+@property (nonatomic, assign) int64_t recordingCardSessionID;
 @property (nonatomic, assign) BOOL stopConfirming;
+/* Pause and stop in the header of the call being recorded, and the live text
+ * they appear above. The text is re-rendered only when it changes. */
+@property (nonatomic, strong) AscoltoHeaderRecordingButton* detailPause;
+@property (nonatomic, strong) AscoltoHeaderRecordingButton* detailStop;
+@property (nonatomic, strong) NSStackView* liveTranscriptStack;
+@property (nonatomic, copy) NSString* liveTranscriptSignature;
 /* Optional cloud retranscription of the open call: the confirmation over the
  * window, then the worker that uploads the saved audio. */
 @property (nonatomic, strong) NSView* cloudOverlay;
@@ -1058,7 +1136,12 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [self dismissSpeakerEditor];
     self.recordingCard = nil;
     self.recordingLive = NO;
+    self.recordingCardSessionID = 0;
     self.stopConfirming = NO;
+    self.detailPause = nil;
+    self.detailStop = nil;
+    self.liveTranscriptSignature = nil;
+    self.liveTranscriptStack = nil;
     self.renaming = NO;
     self.titleField = nil;
     [self stopPlayer];
@@ -1130,15 +1213,30 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 }
 
 /* The card follows the session through the copied snapshot: it appears when a
- * recording starts, and the finished call returns to the archive list. */
+ * recording starts, and the finished call returns to the archive list. The
+ * header of the same call in its detail follows the same copied values. */
 - (void)refreshRecordingCard {
     NSDictionary* values = self.snapshot ? self.snapshot() : @{};
     NSInteger state = [values[@"state"] integerValue];
     BOOL live = state == ASCOLTO_STATE_RECORDING || state == ASCOLTO_STATE_STOPPING;
+    int64_t session = [values[@"recordingSessionID"] longLongValue];
+    if (live && session > 0) self.recordingCardSessionID = session;
     if (live != self.recordingLive) {
         self.recordingLive = live;
         if (!live) self.stopConfirming = NO;
         [self renderList];
+        if (!live) {
+            /* The detail of the call that just ended shows its final transcript
+             * and gets Delete back, without waiting for the archive reload. */
+            AscoltoCallRecord* selected = self.selected;
+            if (selected && self.recordingCardSessionID > 0 &&
+                selected.sessionID == self.recordingCardSessionID) {
+                self.liveTranscriptSignature = nil;
+                [self renderDetail];
+                [self loadDetailFor:selected];
+            }
+            self.recordingCardSessionID = 0;
+        }
         /* The call that just ended becomes a normal archive row. */
         if (!live) [self reload];
         return;
@@ -1146,7 +1244,10 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     if (state == ASCOLTO_STATE_STOPPING && self.stopConfirming) {
         self.stopConfirming = NO;
         [self.recordingCard setStopConfirming:NO];
+        [self.detailStop setConfirming:NO];
     }
+    [self refreshLiveTranscriptWithValues:values];
+    [self updateDetailSessionControlsWithValues:values];
     [self.recordingCard updateWithValues:values];
 }
 
@@ -1158,10 +1259,12 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     if (!self.stopConfirming) {
         self.stopConfirming = YES;
         [self.recordingCard setStopConfirming:YES];
+        [self.detailStop setConfirming:YES];
         return;
     }
     self.stopConfirming = NO;
     [self.recordingCard setStopConfirming:NO];
+    [self.detailStop setConfirming:NO];
     if (self.stopRecording) self.stopRecording();
 }
 
@@ -1791,6 +1894,9 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 }
 
 - (NSView*)transcriptTabFor:(AscoltoCallRecord*)call {
+    /* The call being recorded shows its live text, not the committed turns, and
+     * has no saved audio to seek in. */
+    if ([self isRecordingCall:call]) return [self liveTranscriptTab];
     NSArray<AscoltoCallTurn*>* turns = self.detail.turns ?: @[];
     NSDictionary<NSString*, NSNumber*>* slots = [self speakerSlotsForTurns:turns];
     NSMutableArray<AscoltoTurnView*>* rows = [NSMutableArray array];
@@ -1798,7 +1904,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     for (NSUInteger index = 0; index < turns.count; index++) {
         NSString* label = turns[index].speakerLabel ?: @"";
         NSInteger slot = slots[label] ? slots[label].integerValue : 0;
-        [rows addObject:[self transcriptTurn:turns[index] slot:slot index:(NSInteger)index]];
+        [rows addObject:[self transcriptTurn:turns[index] slot:slot index:(NSInteger)index live:NO]];
         [rowSlots addObject:@(slot)];
     }
     self.turnViews = rows;
@@ -1867,6 +1973,103 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     }
     [self highlightCurrentTurn];
     return card;
+}
+
+/* The transcript of the call being recorded: the same copied live text the
+ * floating panel reads, mapped to the committed turn row, without audio, cloud
+ * or speaker-rename controls. It updates in place as the text changes. */
+- (NSView*)liveTranscriptTab {
+    NSView* card = [self cardWithScrollInset:24 accessory:nil overlay:nil
+                                       build:^(NSStackView* stack) {
+        self.liveTranscriptStack = stack;
+        [self appendLiveTranscriptToStack:stack];
+    }];
+    card.identifier = @"transcriptTab";
+    for (NSView* view in card.subviews)
+        if ([view isKindOfClass:NSScrollView.class]) self.transcriptScroll = (NSScrollView*)view;
+    if (self.transcriptScroll) {
+        NSClipView* clip = self.transcriptScroll.contentView;
+        clip.postsBoundsChangedNotifications = YES;
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(transcriptClipChanged:)
+                                                   name:NSViewBoundsDidChangeNotification object:clip];
+    }
+    self.liveTranscriptSignature = [self liveTextFromSnapshot];
+    return card;
+}
+
+- (NSString*)liveTextFromSnapshot {
+    NSString* text = self.snapshot ? self.snapshot()[@"liveText"] : nil;
+    return [text isKindOfClass:NSString.class] ? text : @"";
+}
+
+/* Live turns carry no channel or end time; the row only needs the speaker, the
+ * time, the original and the optional translation. */
+- (NSArray<AscoltoCallTurn*>*)liveTranscriptTurns {
+    NSMutableArray<AscoltoCallTurn*>* turns = [NSMutableArray array];
+    for (AscoltoLiveTurn* live in ascolto_parse_live_turns([self liveTextFromSnapshot])) {
+        if (!live.original.length) continue;
+        AscoltoCallTurn* turn = [AscoltoCallTurn new];
+        turn.speakerLabel = live.speaker.length ? live.speaker : ASTR(@"Others");
+        turn.startMS = ascolto_live_turn_ms(live.time);
+        turn.endMS = turn.startMS;
+        turn.text = live.original;
+        turn.translation = live.translation;
+        [turns addObject:turn];
+    }
+    return turns;
+}
+
+/* No live turn yet: the tab says so quietly instead of showing an empty card. */
+- (void)appendLiveTranscriptToStack:(NSStackView*)stack {
+    NSArray<AscoltoCallTurn*>* turns = [self liveTranscriptTurns];
+    if (!turns.count) {
+        NSTextField* note = [self detailLabel:ASTR(@"The live transcript appears here as people speak.")
+                                        toStack:stack font:[AscoltoTheme bodyFont] color:AscoltoTheme.muted];
+        note.identifier = @"liveTranscriptNote";
+        return;
+    }
+    NSDictionary<NSString*, NSNumber*>* slots = [self speakerSlotsForTurns:turns];
+    NSView* previous = nil;
+    for (NSUInteger index = 0; index < turns.count; index++) {
+        NSString* label = turns[index].speakerLabel ?: @"";
+        NSInteger slot = slots[label] ? slots[label].integerValue : 0;
+        AscoltoTurnView* row = [self transcriptTurn:turns[index] slot:slot index:(NSInteger)index live:YES];
+        row.identifier = [NSString stringWithFormat:@"liveTurnRow:%lu", (unsigned long)index];
+        if (previous) [stack setCustomSpacing:index ? 6 : 10 afterView:previous];
+        [stack addArrangedSubview:row];
+        [stack.widthAnchor constraintEqualToAnchor:row.widthAnchor].active = YES;
+        previous = row;
+    }
+}
+
+/* Only a changed live text redraws the rows: the header and its actions stay. */
+- (void)refreshLiveTranscriptWithValues:(NSDictionary*)values {
+    if (self.detailTab != 1 || !self.liveTranscriptStack) return;
+    if (!self.selected || ![self isRecordingCall:self.selected]) return;
+    NSString* text = [values[@"liveText"] isKindOfClass:NSString.class] ? values[@"liveText"] : @"";
+    if ([text isEqualToString:self.liveTranscriptSignature ?: @""]) return;
+    self.liveTranscriptSignature = text;
+    NSStackView* stack = self.liveTranscriptStack;
+    for (NSView* view in stack.arrangedSubviews.copy) {
+        [stack removeArrangedSubview:view];
+        [view removeFromSuperview];
+    }
+    [self appendLiveTranscriptToStack:stack];
+    if (self.following) [self scrollToLiveNewest];
+}
+
+/* The newest turn is the last line of the live transcript; a user who scrolled
+ * up keeps their place until they come back to it. */
+- (void)scrollToLiveNewest {
+    NSScrollView* scroll = self.transcriptScroll;
+    NSView* document = scroll.documentView;
+    if (!scroll || !document) return;
+    [document layoutSubtreeIfNeeded];
+    CGFloat maximum = MAX(0, NSHeight(document.frame) - NSHeight(scroll.contentView.bounds));
+    self.adjustingScroll = YES;
+    [scroll.contentView scrollToPoint:NSMakePoint(0, maximum)];
+    [scroll reflectScrolledClipView:scroll.contentView];
+    self.adjustingScroll = NO;
 }
 
 /* The tab's own row: the language selector for a translated call, the cloud
@@ -2104,7 +2307,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
  * a little padding so the playing turn's fill has room, and a click seeks. Two
  * languages add the translation under the original; a single-language view stays
  * one line, so it is compact. */
-- (AscoltoTurnView*)transcriptTurn:(AscoltoCallTurn*)turn slot:(NSInteger)slot index:(NSInteger)index {
+- (AscoltoTurnView*)transcriptTurn:(AscoltoCallTurn*)turn slot:(NSInteger)slot index:(NSInteger)index live:(BOOL)live {
     AscoltoTurnView* row = [[AscoltoTurnView alloc] initWithFrame:NSZeroRect];
     row.translatesAutoresizingMaskIntoConstraints = NO;
     row.turnIndex = index;
@@ -2122,7 +2325,11 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [row addSubview:accent];
     NSView* avatar = [self avatarForName:name index:slot];
     avatar.identifier = [@"turnAvatar:" stringByAppendingString:turn.speakerLabel ?: @""];
-    NSButton* speaker = [self speakerButtonForTurn:turn index:index name:name];
+    /* A live turn has no committed speaker row to rename: it stays plain text. */
+    NSView* speaker = live
+        ? [AscoltoTheme label:name font:[AscoltoTheme semiboldFontOfSize:13] color:AscoltoTheme.ink]
+        : [self speakerButtonForTurn:turn index:index name:name];
+    speaker.translatesAutoresizingMaskIntoConstraints = NO;
     NSTextField* time = [AscoltoTheme label:ascolto_turn_time(turn.startMS)
                                       font:[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular]
                                      color:AscoltoTheme.muted];
@@ -2596,6 +2803,13 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     /* Filling the card for the first time is not a scroll, and a live resize
      * is the window, not the user reading elsewhere. */
     if (self.adjustingScroll || self.view.inLiveResize) return;
+    /* The live transcript follows again once the reader is back at its end. */
+    if (self.liveTranscriptStack) {
+        NSScrollView* scroll = self.transcriptScroll;
+        CGFloat bottom = NSHeight(scroll.documentView.frame) - NSHeight(scroll.contentView.bounds);
+        self.following = NSMinY(scroll.contentView.bounds) >= bottom - 8;
+        return;
+    }
     self.following = NO;
     self.backToPoint.hidden = self.currentTurn < 0;
 }
@@ -2610,6 +2824,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     self.turnViews = nil;
     self.backToPoint = nil;
     self.translationSelector = nil;
+    self.liveTranscriptStack = nil;
     self.currentTurn = -1;
 }
 
@@ -2897,6 +3112,18 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         remove.fillColor = [AscoltoTheme toneFill:AscoltoToneRequired];
         remove.contentTintColor = [AscoltoTheme toneInk:AscoltoToneRequired];
         [titleViews addObject:remove];
+    } else {
+        /* The call being recorded acts on its session from here, as the card
+         * does: pause and a stop that confirms first, instead of Delete. */
+        AscoltoHeaderRecordingButton* pause = [self detailSessionButton:@"detailPause" symbol:@"pause.fill"
+            label:ASTR(@"Pause") red:NO action:@selector(detailPausePressed:)];
+        [titleViews addObject:pause];
+        AscoltoHeaderRecordingButton* stop = [self detailSessionButton:@"detailStop" symbol:@"stop.fill"
+            label:ASTR(@"Stop") red:YES action:@selector(detailStopPressed:)];
+        [titleViews addObject:stop];
+        self.detailPause = pause;
+        self.detailStop = stop;
+        [self updateDetailSessionControlsWithValues:self.snapshot ? self.snapshot() : @{}];
     }
     NSStackView* titleRow = [NSStackView stackViewWithViews:titleViews];
     titleRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
@@ -2949,6 +3176,65 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     copy.attributedTitle = text;
     [menu addItem:copy];
     return menu;
+}
+
+/* One of the two session actions the detail of the recording call keeps in its
+ * header: a quiet tile for pause, the destructive red for stop. */
+- (AscoltoHeaderRecordingButton*)detailSessionButton:(NSString*)identifier symbol:(NSString*)symbol
+                                              label:(NSString*)label red:(BOOL)red action:(SEL)action {
+    AscoltoHeaderRecordingButton* button = [[AscoltoHeaderRecordingButton alloc] initWithFrame:NSZeroRect];
+    button.identifier = identifier;
+    button.bordered = NO;
+    button.wantsLayer = YES;
+    button.layer.cornerRadius = 10;
+    button.focusRingType = NSFocusRingTypeNone;
+    button.imageScaling = NSImageScaleProportionallyDown;
+    button.imagePosition = NSImageOnly;
+    button.target = self;
+    button.action = action;
+    button.toolTip = label;
+    button.accessibilityLabel = label;
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    button.widthConstraint = [button.widthAnchor constraintEqualToConstant:36];
+    [NSLayoutConstraint activateConstraints:@[button.widthConstraint,
+        [button.heightAnchor constraintEqualToConstant:36]]];
+    button.fillColor = red ? [AscoltoTheme toneFill:AscoltoToneRequired] : AscoltoTheme.field;
+    button.inkColor = red ? [AscoltoTheme toneInk:AscoltoToneRequired] : AscoltoTheme.ink;
+    [button setSymbol:symbol pointSize:14];
+    return button;
+}
+
+/* The header of the recording call follows the same state as the card, without
+ * re-rendering the detail when only pause or the saving state changed. */
+- (void)updateDetailSessionControlsWithValues:(NSDictionary*)values {
+    AscoltoHeaderRecordingButton* pause = self.detailPause;
+    AscoltoHeaderRecordingButton* stop = self.detailStop;
+    if (!pause && !stop) return;
+    BOOL paused = [values[@"paused"] boolValue];
+    BOOL saving = [values[@"state"] integerValue] == ASCOLTO_STATE_STOPPING;
+    if (pause) {
+        NSString* label = paused ? ASTR(@"Continue") : ASTR(@"Pause");
+        if (![pause.accessibilityLabel isEqualToString:label]) {
+            [pause setSymbol:(paused ? @"play.fill" : @"pause.fill") pointSize:14];
+            pause.toolTip = label;
+            pause.accessibilityLabel = label;
+        }
+        pause.enabled = !saving;
+    }
+    if (stop) {
+        [stop setConfirming:self.stopConfirming];
+        stop.enabled = !saving;
+    }
+}
+
+- (void)detailPausePressed:(id)sender {
+    (void)sender;
+    [self recordingPausePressed];
+}
+
+- (void)detailStopPressed:(id)sender {
+    (void)sender;
+    [self recordingStopPressed];
 }
 
 /* Rename edits the title in place, in the header's own type size. */
@@ -3788,7 +4074,11 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [self clearActionMessage];
     self.selected = record;
     self.detail = nil;
-    self.detailTab = 0;
+    /* The call being recorded opens on the live transcript, not the recap. */
+    self.detailTab = [self isRecordingCall:record] ? 1 : 0;
+    self.liveTranscriptSignature = nil;
+    self.detailPause = nil;
+    self.detailStop = nil;
     self.summaryMessage = nil;
     self.translationMode = 1;
     [self stopPlayer];
@@ -3800,6 +4090,8 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 - (void)renderDetail {
     [self dismissSpeakerEditor];
     [self teardownTranscript];
+    self.detailPause = nil;
+    self.detailStop = nil;
     /* Audio never plays from a tab that has no controls on screen. */
     if (self.detailTab != 1) [self.player pause];
     for (NSView* view in self.detailContainer.subviews.copy) [view removeFromSuperview];
@@ -3848,6 +4140,11 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [main.heightAnchor constraintEqualToAnchor:content.heightAnchor].active = YES;
     [column.heightAnchor constraintEqualToAnchor:content.heightAnchor].active = YES;
     [self addDiagnosticsCopiedView];
+    /* The live transcript opens on its newest line, as the panel does. */
+    if (self.detailTab == 1 && [self isRecordingCall:call] && self.following) {
+        [self.view layoutSubtreeIfNeeded];
+        [self scrollToLiveNewest];
+    }
 }
 
 - (void)changeDetailTab:(NSButton*)sender {
@@ -3992,6 +4289,9 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [self clearActionMessage];
     self.selected = nil;
     self.detail = nil;
+    self.detailPause = nil;
+    self.detailStop = nil;
+    self.liveTranscriptSignature = nil;
     self.summaryMessage = nil;
     [self renderList];
 }

@@ -590,6 +590,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
         @"liveStatus": values[@"liveStatus"] ?: @"",
         @"livePhrase": values[@"livePhrase"] ?: @"",
         @"liveTranslation": values[@"liveTranslation"] ?: @"",
+        @"liveText": values[@"liveText"] ?: @"",
         @"micPermission": @(mic),
         @"sysPermission": @(audio),
         @"axPermission": values[@"accessibilityPermission"] ?: @0,

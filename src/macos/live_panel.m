@@ -4,18 +4,6 @@
 
 #include <time.h>
 
-/* One parsed line of the live transcript surface. The runtime writes
- * "[MM:SS] Altri · en" followed by the original and an optional "→" translation. */
-@interface AscoltoLiveTurn : NSObject
-@property (nonatomic, copy) NSString* time;
-@property (nonatomic, copy) NSString* speaker;
-@property (nonatomic, copy) NSString* language;
-@property (nonatomic, copy) NSString* original;
-@property (nonatomic, copy) NSString* translation;
-@end
-@implementation AscoltoLiveTurn
-@end
-
 /* One occurrence of the search query, in the displayed order: translation
  * first, then the original, as the panel reads. */
 @interface AscoltoLiveSearchMatch : NSObject
@@ -65,42 +53,6 @@ static NSTextField* live_wrapping_label(NSString* text, NSFont* font, NSColor* c
 
 static NSString* live_trimmed(NSString* text) {
     return [(text ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-}
-
-static NSArray<AscoltoLiveTurn*>* ascolto_parse_live_turns(NSString* text) {
-    NSMutableArray<AscoltoLiveTurn*>* turns = [NSMutableArray array];
-    for (NSString* block in [text ?: @"" componentsSeparatedByString:@"\n\n"]) {
-        NSArray<NSString*>* lines = [block componentsSeparatedByString:@"\n"];
-        if (!lines.count) continue;
-        NSString* header = lines.firstObject;
-        if (![header hasPrefix:@"["]) continue;
-        AscoltoLiveTurn* turn = [AscoltoLiveTurn new];
-        NSRange close = [header rangeOfString:@"]"];
-        if (close.location != NSNotFound) {
-            turn.time = live_trimmed([header substringWithRange:NSMakeRange(1, close.location - 1)]);
-            NSString* rest = live_trimmed([header substringFromIndex:close.location + 1]);
-            NSRange arrow = [rest rangeOfString:@"→"];
-            /* Keep the speaker apart from the detected language after "·". */
-            NSString* who = arrow.location == NSNotFound ? rest : [rest substringToIndex:arrow.location];
-            NSArray<NSString*>* parts = [who componentsSeparatedByString:@"·"];
-            turn.speaker = live_trimmed(parts.firstObject);
-            if (parts.count > 1) turn.language = live_trimmed(parts[1]);
-            if (arrow.location != NSNotFound)
-                turn.language = live_trimmed([rest substringFromIndex:arrow.location + 1]);
-        }
-        NSMutableArray<NSString*>* body = [NSMutableArray array];
-        for (NSUInteger index = 1; index < lines.count; index++) {
-            NSString* line = lines[index];
-            if ([line hasPrefix:@"→"]) {
-                turn.translation = live_trimmed([line substringFromIndex:1]);
-            } else if (line.length) {
-                [body addObject:line];
-            }
-        }
-        turn.original = [body componentsJoinedByString:@" "];
-        [turns addObject:turn];
-    }
-    return turns;
 }
 
 void ascolto_live_last_pair(ascolto_live_app_t* app, NSString** original,

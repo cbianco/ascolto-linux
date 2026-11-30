@@ -389,6 +389,7 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"Summary completed": @"Completato",
             @"No saved files": @"Nessun file salvato",
             @"No transcript for this call yet.": @"Nessuna trascrizione per questa call.",
+            @"The live transcript appears here as people speak.": @"La trascrizione live appare qui mentre le persone parlano.",
             @"Audio not kept": @"Audio non conservato",
             /* Transcript language selector */
             @"Original": @"Originale",
