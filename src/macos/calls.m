@@ -49,9 +49,14 @@ static NSString* ascolto_status_text(AscoltoCallRecord* record) {
 @property (nonatomic, strong) AscoltoCallRecord* record;
 @property (nonatomic, copy) void (^selection)(AscoltoCallRecord* record);
 @property (nonatomic, copy) NSMenu* (^contextMenu)(AscoltoCallRecord* record);
+/* Long press starts the multiple selection with this card. */
+@property (nonatomic, copy) void (^longPressed)(AscoltoCallRecord* record);
+@property (nonatomic, assign) BOOL checked;
 - (instancetype)initWithRecord:(AscoltoCallRecord*)record time:(NSString*)time;
 @end
-@implementation AscoltoCallCardView
+@implementation AscoltoCallCardView {
+    BOOL _pressHandled;
+}
 - (instancetype)initWithRecord:(AscoltoCallRecord*)record time:(NSString*)time {
     self = [super initWithFrame:NSZeroRect];
     if (!self) return nil;
@@ -111,11 +116,26 @@ static NSString* ascolto_status_text(AscoltoCallRecord* record) {
     self.accessibilityValue = metaText;
     NSClickGestureRecognizer* click = [[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(selected:)];
     [self addGestureRecognizer:click];
+    NSPressGestureRecognizer* press = [[NSPressGestureRecognizer alloc] initWithTarget:self action:@selector(pressed:)];
+    press.minimumPressDuration = 0.5;
+    [self addGestureRecognizer:press];
     return self;
 }
 - (void)selected:(id)sender {
     (void)sender;
+    /* The mouse-up that ends a long press is not also a click. */
+    if (_pressHandled) { _pressHandled = NO; return; }
     if (self.selection) self.selection(self.record);
+}
+- (void)pressed:(NSPressGestureRecognizer*)sender {
+    if (sender.state != NSGestureRecognizerStateBegan) return;
+    _pressHandled = YES;
+    if (self.longPressed) self.longPressed(self.record);
+}
+- (void)setChecked:(BOOL)checked {
+    _checked = checked;
+    self.accessibilityValue = checked ? ASTR(@"Selected") : nil;
+    [self setNeedsDisplay:YES];
 }
 /* Right click (or Control-click) offers the card's quick actions in place. */
 - (NSMenu*)menuForEvent:(NSEvent*)event {
@@ -124,11 +144,12 @@ static NSString* ascolto_status_text(AscoltoCallRecord* record) {
 }
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
-    NSBezierPath* path = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5) xRadius:16 yRadius:16];
-    [[AscoltoTheme card] setFill];
+    CGFloat inset = self.checked ? 1 : 0.5;
+    NSBezierPath* path = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, inset, inset) xRadius:16 yRadius:16];
+    [(self.checked ? [AscoltoTheme toneFill:AscoltoToneSuccess] : [AscoltoTheme card]) setFill];
     [path fill];
-    [[AscoltoTheme rule] setStroke];
-    path.lineWidth = 1;
+    [(self.checked ? AscoltoTheme.accent : [AscoltoTheme rule]) setStroke];
+    path.lineWidth = self.checked ? 2 : 1;
     [path stroke];
 }
 @end
@@ -939,8 +960,16 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 @property (nonatomic, strong) NSTextField* titleField;
 /* Confirmation veil over the whole window while a call is about to be deleted. */
 @property (nonatomic, strong) NSView* deleteOverlay;
-/* The call the open confirmation deletes: the open call, or a list card's. */
+/* The calls the open confirmation deletes: the open call, a list card's, or
+ * the multiple selection. */
 @property (nonatomic, strong) AscoltoCallRecord* deleteTarget;
+@property (nonatomic, copy) NSArray<AscoltoCallRecord*>* deleteTargets;
+/* Multiple selection on the list: entered by long press or Command-click. */
+@property (nonatomic, strong) NSMutableOrderedSet<NSNumber*>* checkedSessions;
+@property (nonatomic, strong) NSView* searchPill;
+@property (nonatomic, strong) AscoltoFillView* selectionBar;
+@property (nonatomic, strong) NSTextField* selectionCount;
+@property (nonatomic, strong) NSButton* selectionDelete;
 /* Quiet failure line under the header; never a modal error after an action. */
 @property (nonatomic, copy) NSString* actionMessage;
 /* The header's overflow menu confirms the copy beside its button, then fades. */
@@ -1235,6 +1264,8 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [searchPill addGestureRecognizer:focusSearch];
     [layout addArrangedSubview:searchPill];
     [searchPill.widthAnchor constraintEqualToAnchor:layout.widthAnchor].active = YES;
+    self.searchPill = searchPill;
+    [self buildSelectionBarIn:layout];
 
     self.listStack = [[NSStackView alloc] initWithFrame:NSZeroRect];
     self.listStack.orientation = NSUserInterfaceLayoutOrientationVertical;
@@ -1465,11 +1496,15 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         card.selection = ^(AscoltoCallRecord* record) {
             AscoltoCallsViewController* strongSelf = weakSelf;
             if (!strongSelf) return;
-            [strongSelf selectCall:record];
+            BOOL command = (NSEvent.modifierFlags & NSEventModifierFlagCommand) != 0;
+            if (strongSelf.checkedSessions.count || command) [strongSelf toggleChecked:record];
+            else [strongSelf selectCall:record];
         };
         card.contextMenu = ^NSMenu*(AscoltoCallRecord* record) {
             return [weakSelf contextMenuForCall:record];
         };
+        card.longPressed = ^(AscoltoCallRecord* record) { [weakSelf toggleChecked:record]; };
+        card.checked = [self.checkedSessions containsObject:@(call.sessionID)];
         [self.listStack addArrangedSubview:card];
         [card.widthAnchor constraintEqualToAnchor:self.listStack.widthAnchor].active = YES;
         previousCard = card;
@@ -3421,6 +3456,122 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [self.deleteOverlay removeFromSuperview];
     self.deleteOverlay = nil;
     self.deleteTarget = nil;
+    self.deleteTargets = nil;
+}
+
+#pragma mark - Multiple selection
+
+- (void)buildSelectionBarIn:(NSStackView*)layout {
+    AscoltoFillView* bar = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
+    bar.identifier = @"selectionBar";
+    bar.fillColor = AscoltoTheme.field;
+    bar.cornerRadius = 28;
+    bar.hidden = YES;
+    bar.translatesAutoresizingMaskIntoConstraints = NO;
+    NSTextField* count = [AscoltoTheme label:@"" font:[AscoltoTheme semiboldFontOfSize:16] color:AscoltoTheme.ink];
+    count.identifier = @"selectionCount";
+    count.translatesAutoresizingMaskIntoConstraints = NO;
+    AscoltoButton* cancel = [AscoltoButton title:ASTR(@"Cancel") style:AscoltoButtonStylePlain target:self action:@selector(endSelection:)];
+    cancel.identifier = @"selectionCancel";
+    cancel.translatesAutoresizingMaskIntoConstraints = NO;
+    AscoltoDestructiveButton* remove = [AscoltoDestructiveButton title:[ASTR(@"Delete") stringByAppendingString:@"…"] target:self action:@selector(confirmDelete:)];
+    remove.identifier = @"selectionDelete";
+    remove.translatesAutoresizingMaskIntoConstraints = NO;
+    [bar addSubview:count];
+    [bar addSubview:cancel];
+    [bar addSubview:remove];
+    [NSLayoutConstraint activateConstraints:@[
+        [bar.heightAnchor constraintEqualToConstant:56],
+        [count.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:24],
+        [count.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
+        [remove.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-8],
+        [remove.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
+        [remove.heightAnchor constraintEqualToConstant:40],
+        [remove.widthAnchor constraintGreaterThanOrEqualToConstant:
+            ceil([remove.title sizeWithAttributes:@{NSFontAttributeName: [AscoltoTheme semiboldFontOfSize:15]}].width) + 44],
+        [cancel.trailingAnchor constraintEqualToAnchor:remove.leadingAnchor constant:-8],
+        [cancel.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
+        [cancel.heightAnchor constraintEqualToConstant:40],
+        [cancel.widthAnchor constraintGreaterThanOrEqualToConstant:94],
+    ]];
+    [layout addArrangedSubview:bar];
+    [bar.widthAnchor constraintEqualToAnchor:layout.widthAnchor].active = YES;
+    self.selectionBar = bar;
+    self.selectionCount = count;
+    self.selectionDelete = remove;
+}
+
+/* The checked calls in list order; the call being recorded is never one. */
+- (NSArray<AscoltoCallRecord*>*)checkedCalls {
+    NSMutableArray<AscoltoCallRecord*>* calls = [NSMutableArray array];
+    for (AscoltoCallRecord* call in self.calls)
+        if ([self.checkedSessions containsObject:@(call.sessionID)] && ![self isRecordingCall:call]) [calls addObject:call];
+    return calls;
+}
+
+- (void)toggleChecked:(AscoltoCallRecord*)call {
+    if (!call || [self isRecordingCall:call]) return;
+    if (!self.checkedSessions) self.checkedSessions = [NSMutableOrderedSet orderedSet];
+    NSNumber* session = @(call.sessionID);
+    if ([self.checkedSessions containsObject:session]) [self.checkedSessions removeObject:session];
+    else [self.checkedSessions addObject:session];
+    [self updateSelectionBar];
+    for (NSView* view in self.listStack.arrangedSubviews)
+        if ([view isKindOfClass:AscoltoCallCardView.class])
+            ((AscoltoCallCardView*)view).checked = [self.checkedSessions containsObject:@(((AscoltoCallCardView*)view).record.sessionID)];
+}
+
+- (void)updateSelectionBar {
+    NSInteger count = (NSInteger)self.checkedSessions.count;
+    self.selectionBar.hidden = count == 0;
+    self.searchPill.hidden = count > 0;
+    self.selectionCount.stringValue = count == 1 ? ASTR(@"1 selected")
+        : [NSString stringWithFormat:ASTR(@"%ld selected"), (long)count];
+}
+
+- (void)endSelection:(id)sender {
+    (void)sender;
+    [self.checkedSessions removeAllObjects];
+    [self updateSelectionBar];
+    for (NSView* view in self.listStack.arrangedSubviews)
+        if ([view isKindOfClass:AscoltoCallCardView.class]) ((AscoltoCallCardView*)view).checked = NO;
+}
+
+/* Escape leaves the selection, like the board's other transient states. */
+- (void)cancelOperation:(id)sender {
+    if (self.checkedSessions.count && !self.selected) [self endSelection:sender];
+}
+
+/* One confirmation, then each call goes to the Trash in turn. Calls that could
+ * not be moved stay checked so the selection shows what is left. */
+- (void)deleteCheckedCalls:(NSArray<AscoltoCallRecord*>*)calls {
+    NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
+    __weak AscoltoCallsViewController* weakSelf = self;
+    __block NSUInteger index = 0;
+    NSMutableOrderedSet<NSNumber*>* failed = [NSMutableOrderedSet orderedSet];
+    __block void (^next)(void);
+    void (^step)(void) = ^{
+        AscoltoCallsViewController* strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (index >= calls.count) {
+            strongSelf.checkedSessions = failed;
+            [strongSelf updateSelectionBar];
+            if (failed.count) strongSelf.selectionCount.stringValue =
+                [NSString stringWithFormat:ASTR(@"%ld could not be moved to the Trash"), (long)failed.count];
+            [strongSelf reload];
+            next = nil;
+            return;
+        }
+        AscoltoCallRecord* call = calls[index++];
+        if ([strongSelf isRecordingCall:call]) { next(); return; }
+        AscoltoDeleteCall(config, call.sessionID, ^(BOOL deleted, NSArray<NSString*>* trashedPaths) {
+            (void)trashedPaths;
+            if (!deleted) [failed addObject:@(call.sessionID)];
+            if (next) next();
+        });
+    };
+    next = step;
+    next();
 }
 
 #pragma mark - List context menu
@@ -3469,18 +3620,24 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 
 /* Destructive actions confirm over the whole window, as on the board. */
 - (void)confirmDelete:(id)sender {
-    AscoltoCallRecord* call = [sender isKindOfClass:NSMenuItem.class] && [[sender representedObject] isKindOfClass:AscoltoCallRecord.class]
+    NSArray<AscoltoCallRecord*>* many = [sender isEqual:self.selectionDelete] ? [self checkedCalls] : nil;
+    AscoltoCallRecord* call = many.count ? many.firstObject
+        : [sender isKindOfClass:NSMenuItem.class] && [[sender representedObject] isKindOfClass:AscoltoCallRecord.class]
         ? [sender representedObject] : self.selected;
     if (!call || [self isRecordingCall:call]) return;
     if (self.renaming) { self.renaming = NO; self.titleField = nil; [self renderDetail]; }
     [self dismissDeleteConfirmation];
     self.deleteTarget = call;
+    self.deleteTargets = many.count > 1 ? many : nil;
     NSView* host = self.view.window.contentView ?: self.view;
     AscoltoFillView* veil = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
     veil.identifier = @"deleteConfirmation";
     veil.fillColor = [AscoltoTheme.ink colorWithAlphaComponent:0.35];
     veil.accessibilityRole = NSAccessibilityGroupRole;
-    veil.accessibilityLabel = [NSString stringWithFormat:ASTR(@"Delete “%@”?"), call.title];
+    NSString* question = self.deleteTargets.count > 1
+        ? [NSString stringWithFormat:ASTR(@"Delete %ld calls?"), (long)self.deleteTargets.count]
+        : [NSString stringWithFormat:ASTR(@"Delete “%@”?"), call.title];
+    veil.accessibilityLabel = question;
     veil.translatesAutoresizingMaskIntoConstraints = NO;
     [host addSubview:veil];
     [NSLayoutConstraint activateConstraints:@[
@@ -3497,7 +3654,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     card.translatesAutoresizingMaskIntoConstraints = NO;
     [veil addSubview:card];
 
-    NSTextField* heading = [AscoltoTheme label:[NSString stringWithFormat:ASTR(@"Delete “%@”?"), call.title]
+    NSTextField* heading = [AscoltoTheme label:question
                                           font:[AscoltoTheme semiboldFontOfSize:17] color:AscoltoTheme.ink];
     heading.identifier = @"deleteHeading";
     heading.maximumNumberOfLines = 2;
@@ -3558,8 +3715,10 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 
 - (void)performDelete:(id)sender {
     (void)sender;
+    NSArray<AscoltoCallRecord*>* many = self.deleteTargets;
     AscoltoCallRecord* call = self.deleteTarget ?: self.selected;
     [self dismissDeleteConfirmation];
+    if (many.count > 1) { [self deleteCheckedCalls:many]; return; }
     if (!call || [self isRecordingCall:call]) return;
     NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
     [self clearActionMessage];

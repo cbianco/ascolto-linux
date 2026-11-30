@@ -51,6 +51,10 @@ This note holds the rules the screens do not show.
 - Right click on a card offers Open, Rename, Show in Finder and Delete…, in
   the header's order. Rename opens the call with its title in edit; Delete
   confirms over the list. No Delete for the call being recorded.
+- Long press (or Command-click) on a card starts a multiple selection: clicks
+  then check cards instead of opening them, a selection bar replaces the search
+  with the count, Cancel and Delete…, which confirms once for all of them.
+  Escape ends it. The call being recorded cannot be checked.
 - Local retranscription creates a separate session
   (`native_transcription_source_session` in `metadata_json`). The list must show
   one row per call, not one per version.

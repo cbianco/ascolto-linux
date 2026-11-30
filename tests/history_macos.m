@@ -1718,6 +1718,36 @@ static void verify_rename_and_delete(AscoltoSettingsWindow *mainWindow,
   [calls performSelector:@selector(back:) withObject:nil];
   pump_run_loop(0.4);
 
+  /* Long press starts the multiple selection with that card; then a click
+   * checks another instead of opening it. The search gives way to the
+   * selection bar, Delete asks once for all of them and Escape ends it. */
+  NSView *first = detail_card_for(calls, designSession);
+  NSView *second = detail_card_for(calls, deleteSession);
+  assert(first && second);
+  void (^longPress)(AscoltoCallRecord *) = [first valueForKey:@"longPressed"];
+  assert(longPress);
+  longPress([first valueForKey:@"record"]);
+  pump_run_loop(0.1);
+  NSView *bar = view_with_identifier(calls.view, @"selectionBar");
+  assert(bar && !bar.hidden && [[first valueForKey:@"checked"] boolValue]);
+  assert(view_contains_text(bar, @"1 selezionata"));
+  NSClickGestureRecognizer *secondClick = (NSClickGestureRecognizer *)second.gestureRecognizers.firstObject;
+  [NSApp sendAction:secondClick.action to:secondClick.target from:second];
+  pump_run_loop(0.1);
+  assert(![calls valueForKey:@"selected"] && [[second valueForKey:@"checked"] boolValue]);
+  assert(view_contains_text(bar, @"2 selezionate"));
+  write_detail_preview(mainWindow, window, @"call-list-selection.png", previews);
+  [(NSButton *)view_with_identifier(bar, @"selectionDelete") performClick:nil];
+  pump_run_loop(0.2);
+  NSView *bulkVeil = view_with_identifier(content, @"deleteConfirmation");
+  assert(bulkVeil && view_contains_text(bulkVeil, @"Eliminare 2 call?"));
+  [(NSButton *)view_with_identifier(bulkVeil, @"deleteCancel") performClick:nil];
+  pump_run_loop(0.2);
+  assert(detail_card_for(calls, designSession) && detail_card_for(calls, deleteSession));
+  [calls performSelector:@selector(cancelOperation:) withObject:nil];
+  pump_run_loop(0.1);
+  assert(bar.hidden && ![[first valueForKey:@"checked"] boolValue]);
+
   /* The design call offers the three header actions with tooltip and label. */
   open_detail_card(calls, designSession);
   pump_run_loop(0.6);
