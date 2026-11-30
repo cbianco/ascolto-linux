@@ -290,6 +290,22 @@ def check_openrouter_error(data):
     raise error
 
 
+def opencode_models(config):
+    models = []
+    for model, metadata in config.get("models", {}).items():
+        if not isinstance(metadata, dict):
+            continue
+        if metadata.get("disabled") or "text" not in metadata.get("capabilities", {}).get("output", ["text"]):
+            continue
+        api = opencode_api(config, metadata)
+        if not api:
+            continue
+        models.append({"id": model, "name": metadata.get("name", model), "api": api,
+                       "input_modalities": metadata.get("capabilities", {}).get("input", ["text"]),
+                       "output_modalities": metadata.get("capabilities", {}).get("output", ["text"])})
+    return models
+
+
 def opencode_api(config, metadata):
     """Retain only documented routing metadata, never provider API keys/headers."""
     package = metadata.get("package", config.get("package", ""))
@@ -399,21 +415,18 @@ class ProviderManager:
             # The public model list accepts anonymous requests and does not verify a key.
             workspace = self.transport.request("https://opencode.ai/console/api/v2/config", token)
             wanted = "opencode-go" if provider == "opencode-go" else "opencode"
-            config = workspace.get("providers", {}).get(wanted)
+            providers = workspace.get("providers", {})
+            config = providers.get(wanted)
+            models = opencode_models(config) if isinstance(config, dict) else []
+            if not models:
+                # One OpenCode key opens one plan: say which, instead of a bare
+                # "no models" when the other plan was chosen in Settings.
+                other = "opencode" if wanted == "opencode-go" else "opencode-go"
+                other_name = NAMES["opencode-zen" if other == "opencode" else "opencode-go"]
+                if isinstance(providers.get(other), dict) and opencode_models(providers[other]):
+                    raise ProviderError("wrong_plan", f"This key is for {other_name}, not {NAMES[provider]}. Choose {other_name} as the service and verify again.")
             if not isinstance(config, dict):
                 raise ProviderError("profile_unavailable", f"This key has no {NAMES[provider]} profile. Check the access plan and key in OpenCode Console.")
-            models = []
-            for model, metadata in config.get("models", {}).items():
-                if not isinstance(metadata, dict):
-                    continue
-                if metadata.get("disabled") or "text" not in metadata.get("capabilities", {}).get("output", ["text"]):
-                    continue
-                api = opencode_api(config, metadata)
-                if not api:
-                    continue
-                models.append({"id": model, "name": metadata.get("name", model), "api": api,
-                               "input_modalities": metadata.get("capabilities", {}).get("input", ["text"]),
-                               "output_modalities": metadata.get("capabilities", {}).get("output", ["text"])})
             if not models:
                 raise ProviderError("no_models", "This provider has no models available to your account.")
             return models

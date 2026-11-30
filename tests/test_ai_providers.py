@@ -192,6 +192,21 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(self.store.records["opencode-go"]["key"], "go-test-key")
         self.assertTrue(all(url.endswith("api/v2/config") for url, _, _ in self.transport.requests))
         self.assertTrue(all(not request.get("body") for _, _, request in self.transport.requests))
+    def test_key_for_the_other_opencode_plan_names_that_plan(self):
+        # A Go key verified as Zen (or the reverse) must say which plan it has,
+        # not only that there are no models.
+        for chosen, other, owned in (("opencode-zen", "OpenCode Go", "opencode-go"), ("opencode-go", "OpenCode Zen", "opencode")):
+            def plan_only(url, token, kwargs, owned=owned):
+                if url.endswith("api/v2/config"):
+                    return {"providers": {name: {"package": "aisdk:@ai-sdk/openai-compatible", "settings": {"baseURL": "https://opencode.ai/inference/go/v1"}, "models": {"model-a": {"name": "Model A"}} if name == owned else {}} for name in ("opencode", "opencode-go")}}
+                return None
+            self.transport.callback = plan_only
+            with self.assertRaises(ai.ProviderError) as error:
+                self.connect(chosen, "plan-test-key")
+            self.assertEqual(error.exception.code, "wrong_plan")
+            self.assertIn(other, str(error.exception))
+            self.assertNotIn(chosen, self.store.records)
+        self.transport.callback = None
     def test_missing_keyring_has_no_plaintext_fallback(self):
         with patch.object(self.store, "get", side_effect=ai.ProviderError("secure_store_unavailable", "Unlock keyring")):
             state = self.manager.handle({"action": "status"})["settings"]

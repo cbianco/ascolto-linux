@@ -785,7 +785,7 @@ static const CGFloat MainWidth = 468, SideWidth = 256, CardPad = 20;
     NSPopUpButton* servicePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 204, 28) pullsDown:NO];
     [servicePopup addItemWithTitle:@"OpenRouter"];
     servicePopup.lastItem.representedObject = @"openrouter";
-    [servicePopup addItemWithTitle:@"OpenCode"];
+    [servicePopup addItemWithTitle:@"OpenCode Zen"];
     servicePopup.lastItem.representedObject = @"opencode-zen";
     /* Go and Zen are separate connections: one item bound to Zen made an
        existing Go connection unreachable here. */
@@ -794,7 +794,7 @@ static const CGFloat MainWidth = 468, SideWidth = 256, CardPad = 20;
     [servicePopup addItemWithTitle:@"OpenAI"];
     servicePopup.lastItem.representedObject = @"openai";
     if ([_provider isEqual:@"opencode-go"]) [servicePopup selectItemWithTitle:@"OpenCode Go"];
-    else if ([_provider hasPrefix:@"opencode"]) [servicePopup selectItemWithTitle:@"OpenCode"];
+    else if ([_provider hasPrefix:@"opencode"]) [servicePopup selectItemWithTitle:@"OpenCode Zen"];
     else if ([_provider isEqual:@"openai"]) [servicePopup selectItemWithTitle:@"OpenAI"];
     else [servicePopup selectItemWithTitle:@"OpenRouter"];
     servicePopup.target = self;

@@ -1176,7 +1176,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
     content.topLeftOrigin = YES;
     _disconnectSheetWindow.contentView = content;
 
-    NSString* providerName = [_provider hasPrefix:@"opencode"] ? @"OpenCode" : [_provider isEqual:@"openai"] ? @"OpenAI" : @"OpenRouter";
+    NSString* providerName = [_provider isEqual:@"opencode-go"] ? @"OpenCode Go" : [_provider hasPrefix:@"opencode"] ? @"OpenCode Zen" : [_provider isEqual:@"openai"] ? @"OpenAI" : @"OpenRouter";
     NSString* titleText = [NSString stringWithFormat:ASTR(@"Disconnect %@?"), providerName];
     NSTextField* title = [NSTextField labelWithString:titleText];
     title.font = [NSFont systemFontOfSize:17 weight:NSFontWeightSemibold];
