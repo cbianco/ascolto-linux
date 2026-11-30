@@ -245,7 +245,7 @@ static NSString* menu_text(const char* text) {
 
     /* Header: state first, details second. */
     NSString* heading = ASTR(@"Ready for a call");
-    NSString* subtitle = snapshot.config.live_translation ? ASTR(@"Live translation active")
+    NSString* subtitle = snapshot.config.live_translation ? ASTR(@"Live transcript active")
                         : snapshot.config.auto_trigger_mic ? ASTR(@"Automatic monitoring is on") : ASTR(@"Start manually");
     NSColor* dotColor = [NSColor colorWithSRGBRed:46.0/255.0 green:125.0/255.0 blue:79.0/255.0 alpha:1.0];
 
@@ -277,7 +277,7 @@ static NSString* menu_text(const char* text) {
         heading = [NSString stringWithFormat:ASTR(@"In call · %@"), time];
         NSString* callTitle = snapshot.call_meta.calendar_title[0] ? menu_text(snapshot.call_meta.calendar_title)
                              : snapshot.call_meta.window_title[0] ? menu_text(snapshot.call_meta.window_title) : nil;
-        subtitle = callTitle.length ? callTitle : (snapshot.config.live_translation ? ASTR(@"Live translation active") : @"");
+        subtitle = callTitle.length ? callTitle : (snapshot.config.live_translation ? ASTR(@"Live transcript active") : @"");
         dotColor = [NSColor colorWithSRGBRed:179.0/255.0 green:38.0/255.0 blue:30.0/255.0 alpha:1.0];
         if (paused) {
             heading = [NSString stringWithFormat:@"%@ · %@", ASTR(@"Paused"), time];
@@ -435,13 +435,13 @@ static NSString* menu_text(const char* text) {
     }
 
     /* Live translation */
-    NSMenuItem* liveItem = [self itemWithTitle:ASTR(@"Live translation") action:@selector(onToggleLiveTranslation:) key:@"l"];
+    NSMenuItem* liveItem = [self itemWithTitle:ASTR(@"Translate into Italian") action:@selector(onToggleLiveTranslation:) key:@"l"];
     liveItem.keyEquivalent = @"l";
     liveItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
     liveItem.state = snapshot.config.live_translation ? NSControlStateValueOn : NSControlStateValueOff;
     [_statusMenu addItem:liveItem];
     /* The panel shows the live transcript whether or not translation is on. */
-    NSMenuItem* panelItem = [self itemWithTitle:ASTR(@"Show live panel") action:@selector(onShowLivePanel:) key:@"l"];
+    NSMenuItem* panelItem = [self itemWithTitle:ASTR(@"Live transcript") action:@selector(onShowLivePanel:) key:@"l"];
     panelItem.keyEquivalent = @"l";
     panelItem.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
     [_statusMenu addItem:panelItem];

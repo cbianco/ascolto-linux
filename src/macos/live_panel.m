@@ -450,7 +450,7 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
                                                   NSWindowStyleMaskFullSizeContentView
                                           backing:NSBackingStoreBuffered
                                             defer:NO];
-    _panel.title = ASTR(@"Live translation");
+    _panel.title = ASTR(@"Live transcript");
     _panel.titleVisibility = NSWindowTitleHidden;
     _panel.titlebarAppearsTransparent = YES;
     _panel.movableByWindowBackground = YES;
