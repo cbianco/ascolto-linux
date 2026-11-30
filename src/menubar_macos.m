@@ -1149,6 +1149,19 @@ int ascolto_run_menubar_app(ascolto_live_app_t* app, ascolto_macos_capture_t** c
         [applicationMenu addItem:NSMenuItem.separatorItem];
         [applicationMenu addItemWithTitle:@"Quit Ascolto" action:@selector(terminate:) keyEquivalent:@"q"];
         applicationItem.submenu=applicationMenu; [mainMenu addItem:applicationItem];
+        /* Text fields get Command-X/C/V/A/Z only through these items: without an
+           Edit menu an API key cannot be pasted with the keyboard. */
+        NSMenuItem* editItem=[[NSMenuItem alloc] initWithTitle:@"Edit" action:nil keyEquivalent:@""];
+        NSMenu* editMenu=[[NSMenu alloc] initWithTitle:@"Edit"];
+        [editMenu addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
+        NSMenuItem* redo=[editMenu addItemWithTitle:@"Redo" action:@selector(redo:) keyEquivalent:@"z"];
+        redo.keyEquivalentModifierMask=NSEventModifierFlagCommand|NSEventModifierFlagShift;
+        [editMenu addItem:NSMenuItem.separatorItem];
+        [editMenu addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+        [editMenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+        [editMenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+        [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+        editItem.submenu=editMenu; [mainMenu addItem:editItem];
         NSMenuItem* windowItem=[[NSMenuItem alloc] initWithTitle:@"Window" action:nil keyEquivalent:@""];
         NSMenu* windowMenu=[[NSMenu alloc] initWithTitle:@"Window"];
         [windowMenu addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
