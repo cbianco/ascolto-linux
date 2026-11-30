@@ -42,7 +42,12 @@ CONTROL  := $(BIN_DIR)/ascoltoctl
 APP_BIN  := $(BIN_DIR)/ascolto
 APP_BUNDLE := $(BIN_DIR)/Ascolto.app
 APP_VERSION := 2.0
-TRANSLATE_HELPER := $(BIN_DIR)/ascolto-translate
+# Live translation is an optional helper: it needs the macOS 26 Translation SDK
+# and a Swift toolchain. Without them the app, its capture and its local
+# transcription still build and bundle, and the live panel says translation is
+# unavailable rather than hiding the feature behind a broken build.
+SWIFT_TRANSLATION := $(shell xcrun --sdk macosx --show-sdk-version 2>/dev/null | awk -F. '{print ($$1+0 >= 26) ? "yes" : "no"}')
+TRANSLATE_HELPER := $(if $(filter yes,$(SWIFT_TRANSLATION)),$(BIN_DIR)/ascolto-translate,)
 BUNDLE_STAMP := $(APP_BUNDLE)/Contents/.packaged
 SIGN_STAMP := build/macos/codesign-identity
 LOCAL_STT_LIBS := $(wildcard bin/local-stt/*.dylib)
@@ -104,9 +109,11 @@ vendor/needle/libneedle.a models/whistle.cact: | deps
 
 build: $(CONTROL) $(HARNESS) $(APP_BIN) $(REGRESSION) $(BIN_DIR)/ascolto-control-test $(TRANSLATE_HELPER)
 
+ifneq ($(TRANSLATE_HELPER),)
 $(TRANSLATE_HELPER): src/macos/translate_helper.swift
 	@mkdir -p $(BIN_DIR)
 	xcrun swiftc -O -parse-as-library -target $(shell uname -m)-apple-macosx26.0 $< -framework Translation -o $@
+endif
 
 bundle: $(BUNDLE_STAMP)
 
@@ -122,8 +129,12 @@ $(BUNDLE_STAMP): $(APP_BIN) models/whistle.cact $(RUNTIME_FILES) assets/chatgpt-
 	@mkdir -p $(APP_BUNDLE)/Contents/MacOS $(APP_BUNDLE)/Contents/Resources
 	@cp $(APP_BIN) $(APP_BUNDLE)/Contents/MacOS/Ascolto
 	@cp assets/chatgpt-logo.svg $(APP_BUNDLE)/Contents/Resources/
-	@cp $(TRANSLATE_HELPER) $(APP_BUNDLE)/Contents/Resources/ascolto-translate
-	@chmod +x $(APP_BUNDLE)/Contents/Resources/ascolto-translate
+	@if test -n "$(TRANSLATE_HELPER)"; then \
+		cp $(TRANSLATE_HELPER) $(APP_BUNDLE)/Contents/Resources/ascolto-translate; \
+		chmod +x $(APP_BUNDLE)/Contents/Resources/ascolto-translate; \
+	else \
+		rm -f $(APP_BUNDLE)/Contents/Resources/ascolto-translate; \
+	fi
 	@cp assets/Ascolto.icns $(APP_BUNDLE)/Contents/Resources/Ascolto.icns
 	@cp build/echo/SPEEXDSP-LICENSE.txt $(APP_BUNDLE)/Contents/Resources/
 	@if test -d bin/local-stt; then rm -rf $(APP_BUNDLE)/Contents/Resources/local-stt; mkdir -p $(APP_BUNDLE)/Contents/Resources/local-stt; cp -R bin/local-stt/. $(APP_BUNDLE)/Contents/Resources/local-stt/; fi

@@ -16,6 +16,10 @@ and the boundaries between the two implementations.
 - `ffmpeg` available in `/opt/homebrew/bin`, `/usr/local/bin`, or `PATH`.
 - Microphone and system audio capture permissions; Accessibility and Calendar
   permissions are optional and supply call metadata.
+- Optional: the macOS 26 Translation SDK and a Swift toolchain for live
+  translation. `make` detects the SDK; without it the app, capture and local
+  transcription still build and bundle, the live panel says translation is
+  unavailable, and the Translation settings toggle has nothing to enable.
 - A stable signing identity for permission prompts (Developer ID or Apple
   Development, chosen once in an untracked `Makefile.local`). Ad-hoc builds can capture the microphone but macOS refuses to
   prompt them for Screen & System Audio Recording; add those builds manually
