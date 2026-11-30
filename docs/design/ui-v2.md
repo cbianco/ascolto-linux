@@ -47,6 +47,9 @@ This note holds the rules the screens do not show.
   Keep this card visible while searching.
 - Search covers title, date and transcript text. Do not promise participants
   unless they are searched.
+- Right click on a card offers Open, Rename, Show in Finder and Delete…, in
+  the header's order. Rename opens the call with its title in edit; Delete
+  confirms over the list. No Delete for the call being recorded.
 - Local retranscription creates a separate session
   (`native_transcription_source_session` in `metadata_json`). The list must show
   one row per call, not one per version.
@@ -59,6 +62,9 @@ This note holds the rules the screens do not show.
 - Side column "Dettagli": participants, transcription model, files that exist.
 - Rename edits the title in place: Return saves, Escape cancels, an empty title
   restores the previous one.
+- "‹ Calls" is a 28 pt high target, not just its glyphs. Clicking a turn's words
+  seeks and plays; clicking its speaker name only renames, the row never takes
+  that click.
 - Delete confirms, then moves the call's files to the Trash and removes it from
   the list.
 - "Regenerate summary" sits inside the Summary tab. It needs no confirmation

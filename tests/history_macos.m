@@ -620,6 +620,15 @@ static void write_detail_preview(AscoltoSettingsWindow *mainWindow, NSWindow *wi
 /* Ticket 03: while a call runs, the card is the first of the list, keeps the
  * elapsed time, pauses at once, confirms the stop and survives a search. When
  * the session ends, the call returns to the archive list as a normal row. */
+/* ASCOLTO_HISTORY_ONLY=name[,name] runs only those verifications while one
+ * area is being worked on; the full suite still runs before a commit. */
+static BOOL history_check_enabled(const char *name) {
+  const char *only = getenv("ASCOLTO_HISTORY_ONLY");
+  if (!only || !only[0]) return YES;
+  NSArray<NSString *> *names = [@(only) componentsSeparatedByString:@","];
+  return [names containsObject:@(name)];
+}
+
 static void verify_recording_card(AscoltoSettingsWindow *mainWindow,
                                   AscoltoCallsViewController *calls,
                                   NSString *previews, ascolto_live_app_t *app,
@@ -1653,6 +1662,39 @@ static void verify_rename_and_delete(AscoltoSettingsWindow *mainWindow,
   if ([NSFileManager.defaultManager fileExistsAtPath:trashed])
     assert([NSFileManager.defaultManager removeItemAtPath:trashed error:NULL]);
 
+  /* The list card's right click: open, rename, Finder and delete, in the
+   * header's order. Rename lands on the call with its title in edit; delete
+   * confirms over the list and Cancel keeps the call. */
+  if ([calls valueForKey:@"selected"]) [calls performSelector:@selector(back:) withObject:nil];
+  pump_run_loop(0.4);
+  NSView *card = detail_card_for(calls, designSession);
+  assert(card);
+  NSEvent *rightClick = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:NSZeroPoint
+                                      modifierFlags:0 timestamp:0 windowNumber:window.windowNumber
+                                            context:nil eventNumber:0 clickCount:1 pressure:1];
+  NSMenu *cardMenu = [card menuForEvent:rightClick];
+  NSMutableArray<NSString *> *cardItems = [NSMutableArray array];
+  for (NSMenuItem *item in cardMenu.itemArray)
+    [cardItems addObject:item.isSeparatorItem ? @"-" : item.title];
+  assert(([cardItems isEqual:@[@"Apri", @"Rinomina", @"Mostra nel Finder", @"-", @"Elimina…"]]));
+  [cardMenu performActionForItemAtIndex:[cardMenu indexOfItemWithTitle:@"Elimina…"]];
+  pump_run_loop(0.2);
+  assert(![calls valueForKey:@"selected"]);
+  NSView *listVeil = view_with_identifier(content, @"deleteConfirmation");
+  assert(listVeil);
+  [(NSButton *)view_with_identifier(listVeil, @"deleteCancel") performClick:nil];
+  pump_run_loop(0.2);
+  assert(!view_with_identifier(content, @"deleteConfirmation") && detail_card_for(calls, designSession));
+  cardMenu = [detail_card_for(calls, designSession) menuForEvent:rightClick];
+  [cardMenu performActionForItemAtIndex:[cardMenu indexOfItemWithTitle:@"Rinomina"]];
+  pump_run_loop(0.6);
+  assert([[calls valueForKey:@"selected"] sessionID] == designSession);
+  assert([[calls valueForKey:@"renaming"] boolValue] && view_with_identifier(detail, @"detailRenameBox"));
+  [calls performSelector:@selector(cancelRename)];
+  pump_run_loop(0.2);
+  [calls performSelector:@selector(back:) withObject:nil];
+  pump_run_loop(0.4);
+
   /* The design call offers the three header actions with tooltip and label. */
   open_detail_card(calls, designSession);
   pump_run_loop(0.6);
@@ -2497,6 +2539,25 @@ static void wait_for_speaker_rows(const char *directory, int64_t session,
   assert(speaker_label_rows(directory, session, label) == expected);
 }
 
+/* The row's click recognizer must leave the speaker name its own click: a
+ * pointer would otherwise seek, play and close the editor the button opened.
+ * Ask the recognizer's delegate about an event over the name and over the
+ * words, as AppKit does before it recognizes. */
+static BOOL row_recognizer_attempts(AscoltoCallsViewController *calls, NSWindow *window,
+                                    NSView *target) {
+  NSView *row = target;
+  while (row && ![row isKindOfClass:NSClassFromString(@"AscoltoTurnView")]) row = row.superview;
+  assert(row && row.gestureRecognizers.count == 1);
+  NSGestureRecognizer *recognizer = row.gestureRecognizers.firstObject;
+  assert(recognizer.delegate == (id)calls);
+  NSPoint point = [target convertPoint:NSMakePoint(NSMidX(target.bounds), NSMidY(target.bounds)) toView:nil];
+  NSEvent *down = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:point
+                                modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+                                 windowNumber:window.windowNumber context:nil eventNumber:1
+                                   clickCount:1 pressure:1];
+  return [recognizer.delegate gestureRecognizer:recognizer shouldAttemptToRecognizeWithEvent:down];
+}
+
 static void verify_speaker_rename(AscoltoSettingsWindow *mainWindow,
                                   AscoltoCallsViewController *calls, NSString *previews,
                                   const char *directory, int64_t session) {
@@ -2518,6 +2579,13 @@ static void verify_speaker_rename(AscoltoSettingsWindow *mainWindow,
    * one-click suggestions and the hint says the name covers the whole call. */
   NSButton *speaker = speaker_button(detail, @"SPEAKER_1");
   assert(speaker && speaker.toolTip.length && speaker.accessibilityLabel.length);
+  assert(!row_recognizer_attempts(calls, window, speaker));
+  NSView *row = speaker;
+  while (row && ![row isKindOfClass:NSClassFromString(@"AscoltoTurnView")]) row = row.superview;
+  NSTextField *words = nil;
+  for (NSView *view in row.subviews)
+    if ([view isKindOfClass:NSTextField.class] && [(NSTextField *)view stringValue].length > 12) words = (NSTextField *)view;
+  assert(words && row_recognizer_attempts(calls, window, words));
   [speaker performClick:nil];
   pump_run_loop(0.1);
   NSTextField *field = (NSTextField *)view_with_identifier(detail, @"speakerRenameField");
@@ -2631,8 +2699,15 @@ static void verify_speaker_rename(AscoltoSettingsWindow *mainWindow,
   assert(view_has_text(detail, @"Sara"));
 
   /* The archive is the only source: closing and reopening the call, and a
-   * fresh history read, both see the merged speakers and all five turns. */
-  [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+   * fresh history read, both see the merged speakers and all five turns.
+   * Back is a real click: it sits where the transparent title bar is, and a
+   * pointer must reach it, with a target at least as tall as a toolbar button. */
+  NSButton *back = (NSButton *)view_with_identifier(detail, @"detailBack");
+  assert(back && NSHeight(back.frame) >= 28 && NSWidth(back.frame) >= 72);
+  NSPoint backPoint = [back convertPoint:NSMakePoint(NSMidX(back.bounds), NSMidY(back.bounds)) toView:nil];
+  NSView *backHit = [window.contentView.superview hitTest:backPoint];
+  assert(backHit == back);
+  [back performClick:nil];
   pump_run_loop(0.4);
   open_detail_card(calls, session);
   pump_run_loop(0.6);
@@ -4061,7 +4136,7 @@ static void verify_menu_and_quit(AscoltoMenuController *controller,
   assert(startItem.keyEquivalentModifierMask & NSEventModifierFlagCommand);
 
   NSMenuItem *liveItem = find_action(controller.statusMenu, @selector(onToggleLiveTranslation:));
-  assert(liveItem != nil && [liveItem.title isEqualToString:@"Traduzione live"]);
+  assert(liveItem != nil && [liveItem.title isEqualToString:@"Traduci in italiano"]);
   assert([liveItem.keyEquivalent isEqualToString:@"l"]);
   assert(liveItem.keyEquivalentModifierMask & NSEventModifierFlagCommand);
   assert(!(liveItem.keyEquivalentModifierMask & NSEventModifierFlagOption));
@@ -4147,7 +4222,7 @@ static void verify_menu_and_quit(AscoltoMenuController *controller,
   assert(liveItem.keyEquivalentModifierMask & NSEventModifierFlagCommand);
 
   NSMenuItem *panelItem = find_action(controller.statusMenu, @selector(onShowLivePanel:));
-  assert(panelItem != nil && [panelItem.title isEqualToString:@"Mostra pannello live"]);
+  assert(panelItem != nil && [panelItem.title isEqualToString:@"Trascrizione live"]);
   assert([panelItem.keyEquivalent isEqualToString:@"l"]);
   assert((panelItem.keyEquivalentModifierMask & NSEventModifierFlagOption) &&
          (panelItem.keyEquivalentModifierMask & NSEventModifierFlagCommand));
@@ -4525,32 +4600,32 @@ int main(int argc, const char **argv) {
         const char *archiveDirectory = directory;
         [original.appearance performAsCurrentDrawingAppearance:^{
           /* Ticket 03: the call being recorded, first in the list. */
-          verify_recording_card(mainWindow, calls, previewDirectory, liveApp, detail_session);
-          verify_call_detail(mainWindow, calls, previewDirectory, detail_session, files_session);
+          if (history_check_enabled("recording_card")) verify_recording_card(mainWindow, calls, previewDirectory, liveApp, detail_session);
+          if (history_check_enabled("call_detail")) verify_call_detail(mainWindow, calls, previewDirectory, detail_session, files_session);
           /* Ticket 13: audio player, highlight follow and the way back. */
-          verify_audio_player(mainWindow, calls, previewDirectory, detail_session, player_session);
+          if (history_check_enabled("audio_player")) verify_audio_player(mainWindow, calls, previewDirectory, detail_session, player_session);
           /* Ticket 06: translation in the Transcript tab. */
-          verify_translation_tab(mainWindow, calls, previewDirectory, translation_session,
+          if (history_check_enabled("translation_tab")) verify_translation_tab(mainWindow, calls, previewDirectory, translation_session,
                                  mic_session, detail_session);
           /* Ticket 07: rename in place and delete through the Trash. */
-          verify_rename_and_delete(mainWindow, calls, previewDirectory, liveApp, archiveDirectory,
+          if (history_check_enabled("rename_and_delete")) verify_rename_and_delete(mainWindow, calls, previewDirectory, liveApp, archiveDirectory,
                                    detail_session, delete_session, delete_version);
           /* Ticket 22: local re-transcription and the header's overflow menu. */
-          verify_retranscription_and_menu(mainWindow, calls, previewDirectory, detail_session,
+          if (history_check_enabled("retranscription_and_menu")) verify_retranscription_and_menu(mainWindow, calls, previewDirectory, detail_session,
                                           files_session, archiveDirectory, liveApp->local_models);
           /* Ticket 14: rename and merge speakers through the transcript. */
-          verify_speaker_rename(mainWindow, calls, previewDirectory, archiveDirectory,
+          if (history_check_enabled("speaker_rename")) verify_speaker_rename(mainWindow, calls, previewDirectory, archiveDirectory,
                                 detail_session);
           /* Ticket 15: cloud retranscription of this call, confirmed first. */
-          verify_cloud_retranscription(mainWindow, calls, previewDirectory, archiveDirectory,
+          if (history_check_enabled("cloud_retranscription")) verify_cloud_retranscription(mainWindow, calls, previewDirectory, archiveDirectory,
                                        detail_session, files_session, translation_session);
         }];
-        verify_delete_flat_legacy(directory);
-        verify_delete_shared_root(directory);
-        verify_delete_restores_on_failure(directory);
-        verify_long_live_file(directory);
+        if (history_check_enabled("delete_flat_legacy")) verify_delete_flat_legacy(directory);
+        if (history_check_enabled("delete_shared_root")) verify_delete_shared_root(directory);
+        if (history_check_enabled("delete_restores_on_failure")) verify_delete_restores_on_failure(directory);
+        if (history_check_enabled("long_live_file")) verify_long_live_file(directory);
         /* Ticket 06: each runtime records where it sat on the recording. */
-        verify_live_translation_offset(&app, directory);
+        if (history_check_enabled("live_translation_offset")) verify_live_translation_offset(&app, directory);
       }
       AscoltoSetUILanguagePreference(@"system");
       [mainWindow stopActivityRefresh];
@@ -4558,11 +4633,11 @@ int main(int argc, const char **argv) {
       [original close];
       controller.app = &app;
       if (!launch) {
-        verify_live_panel(controller, &app, panelPreviews);
-        verify_live_panel_search(controller, &app, panelPreviews);
-        verify_onboarding(controller, mainWindow, &app, @"build/onboarding-previews");
-        verify_menu_and_quit(controller, &app, menuPreviews);
-        verify_recording_pause(panelPreviews, menuPreviews);
+        if (history_check_enabled("live_panel")) verify_live_panel(controller, &app, panelPreviews);
+        if (history_check_enabled("live_panel_search")) verify_live_panel_search(controller, &app, panelPreviews);
+        if (history_check_enabled("onboarding")) verify_onboarding(controller, mainWindow, &app, @"build/onboarding-previews");
+        if (history_check_enabled("menu_and_quit")) verify_menu_and_quit(controller, &app, menuPreviews);
+        if (history_check_enabled("recording_pause")) verify_recording_pause(panelPreviews, menuPreviews);
       }
       controller.app = NULL;
       /* A changed future output directory must not hide an existing archive

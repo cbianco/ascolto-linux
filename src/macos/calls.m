@@ -48,6 +48,7 @@ static NSString* ascolto_status_text(AscoltoCallRecord* record) {
 @interface AscoltoCallCardView : NSView
 @property (nonatomic, strong) AscoltoCallRecord* record;
 @property (nonatomic, copy) void (^selection)(AscoltoCallRecord* record);
+@property (nonatomic, copy) NSMenu* (^contextMenu)(AscoltoCallRecord* record);
 - (instancetype)initWithRecord:(AscoltoCallRecord*)record time:(NSString*)time;
 @end
 @implementation AscoltoCallCardView
@@ -115,6 +116,11 @@ static NSString* ascolto_status_text(AscoltoCallRecord* record) {
 - (void)selected:(id)sender {
     (void)sender;
     if (self.selection) self.selection(self.record);
+}
+/* Right click (or Control-click) offers the card's quick actions in place. */
+- (NSMenu*)menuForEvent:(NSEvent*)event {
+    (void)event;
+    return self.contextMenu ? self.contextMenu(self.record) : nil;
 }
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
@@ -863,7 +869,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 
 @end
 
-@interface AscoltoCallsViewController () <NSTextFieldDelegate>
+@interface AscoltoCallsViewController () <NSTextFieldDelegate, NSGestureRecognizerDelegate>
 @property (nonatomic, strong) NSView* listPage;
 @property (nonatomic, strong) NSStackView* listStack;
 @property (nonatomic, strong) NSTextField* search;
@@ -916,6 +922,8 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 @property (nonatomic, strong) NSTextField* titleField;
 /* Confirmation veil over the whole window while a call is about to be deleted. */
 @property (nonatomic, strong) NSView* deleteOverlay;
+/* The call the open confirmation deletes: the open call, or a list card's. */
+@property (nonatomic, strong) AscoltoCallRecord* deleteTarget;
 /* Quiet failure line under the header; never a modal error after an action. */
 @property (nonatomic, copy) NSString* actionMessage;
 /* The header's overflow menu confirms the copy beside its button, then fades. */
@@ -1440,6 +1448,9 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
             AscoltoCallsViewController* strongSelf = weakSelf;
             if (!strongSelf) return;
             [strongSelf selectCall:record];
+        };
+        card.contextMenu = ^NSMenu*(AscoltoCallRecord* record) {
+            return [weakSelf contextMenuForCall:record];
         };
         [self.listStack addArrangedSubview:card];
         [card.widthAnchor constraintEqualToAnchor:self.listStack.widthAnchor].active = YES;
@@ -2109,6 +2120,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     }
     [NSLayoutConstraint activateConstraints:constraints];
     NSClickGestureRecognizer* click = [[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(turnClicked:)];
+    click.delegate = self;
     [row addGestureRecognizer:click];
     return row;
 }
@@ -2481,14 +2493,23 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [self playerTicked];
 }
 
+/* A button inside a turn (the speaker name) keeps its own click: the row's
+ * recognizer would otherwise also fire on it, seek, play and close the editor
+ * the button just opened. The words still seek. */
+- (BOOL)gestureRecognizer:(NSGestureRecognizer*)recognizer shouldAttemptToRecognizeWithEvent:(NSEvent*)event {
+    NSView* row = recognizer.view;
+    if (![row isKindOfClass:AscoltoTurnView.class] || !row.superview) return YES;
+    NSPoint point = [row.superview convertPoint:event.locationInWindow fromView:nil];
+    for (NSView* hit = [row hitTest:point]; hit && hit != row; hit = hit.superview)
+        if ([hit isKindOfClass:NSButton.class]) return NO;
+    return YES;
+}
+
 /* Clicking a turn seeks there and plays it: the list follows the words the user
  * asked to hear. */
 - (void)turnClicked:(NSClickGestureRecognizer*)gesture {
     if (![gesture.view isKindOfClass:AscoltoTurnView.class] || !self.player) return;
     AscoltoTurnView* row = (AscoltoTurnView*)gesture.view;
-    /* The speaker name is a control inside the row: its click renames. */
-    NSView* hit = [row hitTest:[gesture locationInView:row]];
-    if ([hit.identifier hasPrefix:@"turnSpeaker:"]) return;
     [self dismissSpeakerEditor];
     [self.player seekTo:row.startMS / 1000.0];
     if (!self.player.playing) [self.player play];
@@ -2775,8 +2796,13 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         NSFontAttributeName: [AscoltoTheme mediumFontOfSize:13],
         NSForegroundColorAttributeName: AscoltoTheme.accent,
     }];
+    /* The whole toolbar-height strip is the target, not just the glyphs. */
+    back.alignment = NSTextAlignmentLeft;
+    back.translatesAutoresizingMaskIntoConstraints = NO;
+    [back.heightAnchor constraintEqualToConstant:28].active = YES;
+    [back.widthAnchor constraintGreaterThanOrEqualToConstant:80].active = YES;
     [header addArrangedSubview:back];
-    [header setCustomSpacing:12 afterView:back];
+    [header setCustomSpacing:6 afterView:back];
 
     NSTextField* title = [AscoltoTheme label:call.title font:[AscoltoTheme displayFont] color:AscoltoTheme.ink];
     title.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -3356,15 +3382,61 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 - (void)dismissDeleteConfirmation {
     [self.deleteOverlay removeFromSuperview];
     self.deleteOverlay = nil;
+    self.deleteTarget = nil;
+}
+
+#pragma mark - List context menu
+
+/* The list card's quick actions, in the detail header's order. Rename opens the
+ * call with its title already in edit; delete confirms over the list. */
+- (NSMenu*)contextMenuForCall:(AscoltoCallRecord*)call {
+    if (!call) return nil;
+    NSMenu* menu = [[NSMenu alloc] initWithTitle:@""];
+    menu.autoenablesItems = NO;
+    NSMenuItem* (^item)(NSString*, SEL, NSString*) = ^NSMenuItem*(NSString* title, SEL action, NSString* identifier) {
+        NSMenuItem* entry = [[NSMenuItem alloc] initWithTitle:title action:action keyEquivalent:@""];
+        entry.target = self;
+        entry.representedObject = call;
+        entry.identifier = identifier;
+        entry.enabled = YES;
+        [menu addItem:entry];
+        return entry;
+    };
+    item(ASTR(@"Open"), @selector(openFromMenu:), @"listOpen");
+    item(ASTR(@"Rename"), @selector(renameFromMenu:), @"listRename");
+    if (call.folderPath.length) item(ASTR(@"Show in Finder"), @selector(revealFromMenu:), @"listShowInFinder");
+    if (![self isRecordingCall:call]) {
+        [menu addItem:[NSMenuItem separatorItem]];
+        item([ASTR(@"Delete") stringByAppendingString:@"…"], @selector(confirmDelete:), @"listDelete");
+    }
+    return menu;
+}
+
+- (void)openFromMenu:(NSMenuItem*)sender {
+    AscoltoCallRecord* call = sender.representedObject;
+    if (call) [self selectCall:call];
+}
+
+- (void)renameFromMenu:(NSMenuItem*)sender {
+    AscoltoCallRecord* call = sender.representedObject;
+    if (!call) return;
+    if (!self.selected || self.selected.sessionID != call.sessionID) [self selectCall:call];
+    [self beginRename:nil];
+}
+
+- (void)revealFromMenu:(NSMenuItem*)sender {
+    AscoltoCallRecord* call = sender.representedObject;
+    if (call.folderPath.length && self.openPath) self.openPath(call.folderPath);
 }
 
 /* Destructive actions confirm over the whole window, as on the board. */
 - (void)confirmDelete:(id)sender {
-    (void)sender;
-    AscoltoCallRecord* call = self.selected;
+    AscoltoCallRecord* call = [sender isKindOfClass:NSMenuItem.class] && [[sender representedObject] isKindOfClass:AscoltoCallRecord.class]
+        ? [sender representedObject] : self.selected;
     if (!call || [self isRecordingCall:call]) return;
     if (self.renaming) { self.renaming = NO; self.titleField = nil; [self renderDetail]; }
     [self dismissDeleteConfirmation];
+    self.deleteTarget = call;
     NSView* host = self.view.window.contentView ?: self.view;
     AscoltoFillView* veil = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
     veil.identifier = @"deleteConfirmation";
@@ -3448,7 +3520,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 
 - (void)performDelete:(id)sender {
     (void)sender;
-    AscoltoCallRecord* call = self.selected;
+    AscoltoCallRecord* call = self.deleteTarget ?: self.selected;
     [self dismissDeleteConfirmation];
     if (!call || [self isRecordingCall:call]) return;
     NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
@@ -3458,13 +3530,15 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         (void)trashedPaths;
         AscoltoCallsViewController* strongSelf = weakSelf;
         if (!strongSelf) return;
+        BOOL open = strongSelf.selected && strongSelf.selected.sessionID == call.sessionID;
         if (!deleted) {
+            /* A card's delete reports on that call, where the retry is. */
+            if (!open) [strongSelf selectCall:call];
             strongSelf.actionMessage = ASTR(@"The call could not be moved to the Trash.");
             [strongSelf renderDetail];
             return;
         }
-        if (!strongSelf.selected || strongSelf.selected.sessionID != call.sessionID) return;
-        [strongSelf back:nil];
+        if (open) [strongSelf back:nil];
         [strongSelf reload];
     });
 }

@@ -296,6 +296,7 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"You": @"Tu",
             @"Speaker %@": @"Parlante %@",
             @"Show in Finder": @"Mostra nel Finder",
+            @"Open": @"Apri",
             @"Rename": @"Rinomina",
             @"Rename speaker": @"Rinomina parlante",
             @"From the calendar": @"Dal calendario",
