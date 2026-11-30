@@ -1293,6 +1293,14 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
             AscoltoSettingsWindow* strongSelf = weakSelf;
             if (!strongSelf || strongSelf.worker != task) return;
             strongSelf.worker = nil; strongSelf.busy = NO;
+            /* Outcome only: action, provider, error code and HTTP status. The
+               request carries the key, so nothing else of it is ever logged. */
+            id status = [result[@"details"] isKindOfClass:NSDictionary.class] ? result[@"details"][@"http_status"] : nil;
+            ascolto_diagnostic("AI provider action=%s provider=%s ok=%d error=%s http_status=%s",
+                               [request[@"action"] description].UTF8String ?: "",
+                               [request[@"provider"] description].UTF8String ?: "",
+                               [result[@"ok"] boolValue], result ? ([result[@"error"] description].UTF8String ?: "") : "no_output",
+                               status ? [status description].UTF8String : "");
             if ([result[@"ok"] boolValue]) {
                 NSString* openPath=result[@"result"][@"open_path"];if([openPath isKindOfClass:NSString.class])[[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:openPath]];
                 if(!strongSelf.settings && !strongSelf.userNavigated){NSString* saved=result[@"settings"][@"settings_section"];if([@[@"Activity & diagnostics",@"Advanced",@"General",@"Permissions",@"AI providers",@"AI summaries",@"Transcription",@"Live translation",@"Recording"] containsObject:saved]){strongSelf.category=[saved isEqual:@"Activity & diagnostics"]?@"Advanced":([saved isEqual:@"Recording"]?@"Transcription":saved);strongSelf.advancedPage=[saved isEqual:@"Activity & diagnostics"]?saved:nil;}}
