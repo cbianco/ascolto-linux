@@ -404,6 +404,9 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
 @property (nonatomic, assign) BOOL renderedLanguageMissing;
 @property (nonatomic, assign) BOOL renderedSearchActive;
 @property (nonatomic, assign) BOOL languageMissing;
+/* Translation is an add-on: when it is off, turns are plain transcript and
+   must not advertise a missing translation. */
+@property (nonatomic, assign) BOOL translationEnabled;
 @property (nonatomic, assign) BOOL searchActive;
 @property (nonatomic, assign) BOOL following;
 @property (nonatomic, assign) BOOL followingBeforeSearch;
@@ -1198,7 +1201,8 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
                                                                    AscoltoTheme.muted, secondaryRanges,
                                                                    secondaryCurrent);
         [lines addObject:original];
-    } else if (!translated && !_languageMissing) {
+    } else if (!translated && !_languageMissing && _translationEnabled) {
+        /* No note when translation is simply off: the turn is a transcript. */
         NSTextField* note = live_wrapping_label(unavailable, [AscoltoTheme captionFont], AscoltoTheme.muted);
         note.identifier = @"liveNote";
         [lines addObject:note];
@@ -1286,6 +1290,7 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     }
 
     _languageMissing = languageMissing;
+    _translationEnabled = snapshot.config.live_translation;
     NSArray<AscoltoLiveTurn*>* turns = ascolto_parse_live_turns(text[0] ? [NSString stringWithUTF8String:text] : nil);
 
     _stateLabel.stringValue = [self stateTextForSnapshot:&snapshot];
