@@ -949,7 +949,11 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
  * window, then the worker that uploads the saved audio. */
 @property (nonatomic, strong) NSView* cloudOverlay;
 @property (nonatomic, strong) NSTask* cloudTask;
-@property (nonatomic, assign) BOOL cloudRunning;
+/* The running cloud request belongs to one call; a controller-wide flag showed
+   its progress on whichever call happened to be open. */
+@property (nonatomic, assign) int64_t cloudRunningSession;
+/* A message belongs to the call it was produced for. */
+@property (nonatomic, assign) int64_t actionMessageSession;
 @end
 
 @implementation AscoltoCallsViewController
@@ -1010,7 +1014,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     if (task.running) [task terminate];
     NSTask* cloud = self.cloudTask;
     self.cloudTask = nil;
-    self.cloudRunning = NO;
+    self.cloudRunningSession = 0;
     if (cloud.running) [cloud terminate];
     /* Closing the window ends an uncommitted audio preparation only: a job
      * already in the queue keeps running. */
@@ -1808,7 +1812,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     BOOL translated = self.detail.translated && self.detail.turns.count;
     BOOL noAudio = ![self hasKeptAudio];
     BOOL cloud = [self cloudTranscriptionOffered];
-    if (!translated && !noAudio && !cloud && !self.cloudRunning) return nil;
+    if (!translated && !noAudio && !cloud && !self.cloudTaskRunning) return nil;
     NSView* row = [[NSView alloc] initWithFrame:NSZeroRect];
     row.identifier = @"transcriptHeader";
     row.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1829,7 +1833,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     /* One trailing control: the cloud action, its own progress, or the note of
      * a call whose audio was not kept. */
     NSView* trailing = nil;
-    if (self.cloudRunning) {
+    if (self.cloudTaskRunning) {
         NSTextField* status = [AscoltoTheme label:ASTR(@"Cloud transcription in progress…") font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
         status.identifier = @"cloudStatus";
         status.alignment = NSTextAlignmentRight;
@@ -1865,8 +1869,28 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 
 /* Offered only for a finished call with kept audio while cloud transcription is
  * enabled, and never twice at once. */
+- (void)clearActionMessage {
+    [self clearActionMessage];
+}
+
+/* A cloud request in flight belongs to one call only. */
+- (BOOL)cloudRunningFor:(AscoltoCallRecord*)call {
+    return call && self.cloudRunningSession == call.sessionID;
+}
+
+- (BOOL)cloudTaskRunning {
+    return self.cloudRunningSession != 0;
+}
+
+/* The message shown for one call: another call's error never appears on it. */
+- (NSString*)messageFor:(AscoltoCallRecord*)call {
+    if (!self.actionMessage.length) return nil;
+    if (!call || self.actionMessageSession == 0) return self.actionMessage;
+    return self.actionMessageSession == call.sessionID ? self.actionMessage : nil;
+}
+
 - (BOOL)cloudTranscriptionOffered {
-    if (!self.selected || self.cloudRunning) return NO;
+    if (!self.selected || [self cloudRunningFor:self.selected]) return NO;
     if (!self.detail.cloudTranscriptionAllowed || !self.detail.cloudTranscriptionProvider.length ||
         !self.detail.cloudTranscriptionModelID.length) return NO;
     if (![@[@"completed", @"failed"] containsObject:self.selected.machineState ?: @""]) return NO;
@@ -2798,8 +2822,9 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     meta.identifier = self.renaming ? @"detailRenameHint" : @"detailMeta";
     [header addArrangedSubview:meta];
     [header setCustomSpacing:20 afterView:meta];
-    if (self.actionMessage.length) {
-        NSTextField* message = [AscoltoTheme label:self.actionMessage font:[AscoltoTheme captionFont]
+    NSString* callMessage = [self messageFor:self.selected];
+    if (callMessage.length) {
+        NSTextField* message = [AscoltoTheme label:callMessage font:[AscoltoTheme captionFont]
                                              color:[AscoltoTheme toneInk:AscoltoToneRequired]];
         message.identifier = @"detailActionMessage";
         [header setCustomSpacing:6 afterView:meta];
@@ -2888,7 +2913,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     (void)sender;
     if (!self.selected || self.renaming) return;
     self.renaming = YES;
-    self.actionMessage = nil;
+    [self clearActionMessage];
     [self renderDetail];
     [self.view.window makeFirstResponder:self.titleField];
     [self.titleField selectText:nil];
@@ -2909,7 +2934,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     if (!call) { [self renderDetail]; return; }
     if (!title.length || [title isEqual:call.title]) { [self renderDetail]; return; }
     call.title = title;
-    self.actionMessage = nil;
+    [self clearActionMessage];
     [self renderDetail];
     NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
     __weak AscoltoCallsViewController* weakSelf = self;
@@ -2940,7 +2965,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [self dismissSpeakerEditor];
     self.speakerLabel = turn.speakerLabel;
     self.speakerChannel = turn.channel;
-    self.actionMessage = nil;
+    [self clearActionMessage];
     [self showSpeakerEditorFrom:sender];
 }
 
@@ -3094,7 +3119,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     if (!call || !label.length || !channel.length || !name.length) return;
     if ([name caseInsensitiveCompare:AscoltoSpeakerName(label)] == NSOrderedSame) return;
     NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
-    self.actionMessage = nil;
+    [self clearActionMessage];
     __weak AscoltoCallsViewController* weakSelf = self;
     AscoltoRenameSpeaker(config, call.sessionID, channel, label, name, ^(BOOL saved) {
         AscoltoCallsViewController* strongSelf = weakSelf;
@@ -3262,7 +3287,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 - (void)cloudSend:(id)sender {
     (void)sender;
     AscoltoCallRecord* call = self.selected;
-    if (!call || self.cloudRunning || self.cloudSessionID <= 0) { [self dismissCloudConfirmation]; return; }
+    if (!call || [self cloudRunningFor:call] || self.cloudSessionID <= 0) { [self dismissCloudConfirmation]; return; }
     [self dismissCloudConfirmation];
     [self startCloudTranscriptionForCall:call];
 }
@@ -3275,6 +3300,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     char script[2300], python[2300];
     if (!config.length || ascolto_ai_worker_paths("ai_providers.py", script, sizeof(script), python, sizeof(python))) {
         self.actionMessage = ASTR(@"Cloud transcription is unavailable in this build.");
+        self.actionMessageSession = call.sessionID;
         [self renderDetail];
         return;
     }
@@ -3290,8 +3316,8 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     task.standardOutput = outPipe;
     task.standardError = [NSFileHandle fileHandleWithNullDevice];
     self.cloudTask = task;
-    self.cloudRunning = YES;
-    self.actionMessage = nil;
+    self.cloudRunningSession = call.sessionID;
+    [self clearActionMessage];
     [self renderDetail];
     __weak AscoltoCallsViewController* weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -3311,7 +3337,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
             AscoltoCallsViewController* strongSelf = weakSelf;
             if (!strongSelf || strongSelf.cloudTask != task) return;
             strongSelf.cloudTask = nil;
-            strongSelf.cloudRunning = NO;
+            if (strongSelf.cloudRunningSession == call.sessionID) strongSelf.cloudRunningSession = 0;
             if ([result[@"ok"] boolValue]) {
                 /* The result belongs to this call: re-read it, never a new row. */
                 [strongSelf loadDetailFor:call];
@@ -3320,6 +3346,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
             NSString* message = [result[@"message"] isKindOfClass:NSString.class] ? result[@"message"] : nil;
             strongSelf.actionMessage = message.length ? message
                 : ASTR(@"Cloud transcription failed. The previous transcript is preserved.");
+            strongSelf.actionMessageSession = call.sessionID;
             [strongSelf renderDetail];
         });
     });
@@ -3424,7 +3451,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [self dismissDeleteConfirmation];
     if (!call || [self isRecordingCall:call]) return;
     NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
-    self.actionMessage = nil;
+    [self clearActionMessage];
     __weak AscoltoCallsViewController* weakSelf = self;
     AscoltoDeleteCall(config, call.sessionID, ^(BOOL deleted, NSArray<NSString*>* trashedPaths) {
         (void)trashedPaths;
@@ -3476,7 +3503,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [self dismissSpeakerEditor];
     self.renaming = NO;
     self.titleField = nil;
-    self.actionMessage = nil;
+    [self clearActionMessage];
     self.selected = record;
     self.detail = nil;
     self.detailTab = 0;
@@ -3680,7 +3707,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [self dismissCloudConfirmation];
     self.renaming = NO;
     self.titleField = nil;
-    self.actionMessage = nil;
+    [self clearActionMessage];
     self.selected = nil;
     self.detail = nil;
     self.summaryMessage = nil;
