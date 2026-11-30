@@ -54,6 +54,10 @@ typedef struct {
     double resample_phase;
     uint32_t tap_channels;
     _Atomic bool running;
+    /* Measured on what the tap actually delivered: digital silence here means
+       the stream is muted or not permitted, not that the room is quiet. */
+    float peak;
+    long peak_frames;
 } ca_sys_tap_t;
 
 struct ascolto_macos_capture_s {
@@ -203,6 +207,17 @@ static OSStatus sys_tap_io_proc(
             if (start_sample >= 0) start_sample += out_frames;
             out_frames = 0;
         }
+    }
+    for (int i = 0; i < out_frames; i++) {
+        float v = out_16k[i] < 0 ? -out_16k[i] : out_16k[i];
+        if (v > tap->peak) tap->peak = v;
+    }
+    tap->peak_frames += out_frames;
+    if (tap->peak_frames >= (long)(ASCOLTO_SAMPLE_RATE * 5)) {
+        ascolto_diagnostic("sys tap peak=%.5f over_ms=%.0f", tap->peak,
+                          (double)tap->peak_frames * 1000.0 / ASCOLTO_SAMPLE_RATE);
+        tap->peak = 0.0f;
+        tap->peak_frames = 0;
     }
     tap->resample_phase = pos - (double)in_frames;
     if (tap->resample_phase < 0.0) tap->resample_phase = 0.0;
