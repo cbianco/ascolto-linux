@@ -17,6 +17,9 @@ ubsan.log*
 third_party/whistle/*.cact
 *.wav.raw
 
+# Distribution images (make dmg writes them here)
+dist/
+
 # Runtime sockets, logs, and temporary files
 *.sock
 *.pid
