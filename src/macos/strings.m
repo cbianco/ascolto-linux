@@ -590,6 +590,29 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"Download model": @"Scarica modello",
             @"Next call": @"Prossima call",
             @"Always on top": @"Sempre in primo piano",
+            /* Folder import */
+            @"Import folder…": @"Importa cartella…",
+            @"Importing…": @"Importazione…",
+            @"Import": @"Importa",
+            @"Choose a folder containing Ascolto calls to import. Existing files keep their current paths.":
+                @"Scegli una cartella contenente call di Ascolto da importare. I file esistenti restano dove sono.",
+            @"Folder import completed": @"Importazione completata",
+            @"Import failed": @"Importazione non riuscita",
+            @"Imported: %ld · Already present: %ld · Failed: %ld":
+                @"Importate: %ld · Già presenti: %ld · Non riuscite: %ld",
+            @"Changed since it was imported; the saved call was not overwritten.":
+                @"Modificato dopo l’importazione; la call salvata non è stata sovrascritta.",
+            @"Failed files": @"File non riusciti",
+            @"Audio files not found (transcripts imported)":
+                @"File audio non trovati (trascrizioni importate)",
+            @"No Ascolto call transcripts were found in this folder.":
+                @"Nessuna trascrizione di Ascolto trovata in questa cartella.",
+            @"Import is unavailable because no configuration is loaded.":
+                @"L’importazione non è disponibile perché non c’è alcuna configurazione caricata.",
+            @"The import worker is missing. Rebuild the app bundle.":
+                @"Manca il worker di importazione. Ricompila il bundle dell’app.",
+            @"The folder import could not be completed.":
+                @"Non è stato possibile completare l’importazione della cartella.",
         };
     });
     return table;

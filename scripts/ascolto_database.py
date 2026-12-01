@@ -567,6 +567,79 @@ def _backup(path, data, digest):
     return target
 
 
+def session_candidates(folder, platform=None):
+    """Return sorted native session transcript candidates in folder using bootstrap patterns."""
+    root = Path(folder).expanduser()
+    if not root.is_dir():
+        return []
+    if platform is None or platform == 'all':
+        platforms = ('macos', 'linux')
+    elif platform in ('macos', 'linux'):
+        platforms = (platform,)
+    else:
+        raise DatabaseError('Explicit macos or linux platform is required')
+    candidates = []
+    if 'macos' in platforms:
+        candidates += list(root.glob('????-??-??_??-??-??*_call.jsonl'))
+    if 'linux' in platforms:
+        candidates += list(root.glob('call_????-??-??_??-??-??_*/transcript.jsonl'))
+    candidates += list(root.glob('????-??-??_*/Data/transcript.jsonl'))
+    if 'macos' in platforms:
+        candidates += [p for p in root.glob('????-??-??_??-??-??*_call.md') if not p.with_suffix('.jsonl').exists()]
+    if 'linux' in platforms:
+        candidates += [p for p in root.glob('call_????-??-??_??-??-??_*/transcript.md') if not p.with_suffix('.jsonl').exists()]
+    seen, ordered = set(), []
+    for candidate in sorted(candidates):
+        resolved = str(candidate.resolve())
+        if resolved not in seen:
+            seen.add(resolved)
+            ordered.append(candidate)
+    return ordered
+
+
+def import_folder(db, folder, platform=None, legacy_timezone=None):
+    """Import every native session found in folder, each in its own transaction."""
+    root = Path(folder).expanduser()
+    if not root.is_dir():
+        raise DatabaseError('Import folder does not exist')
+    candidates = session_candidates(root, platform)
+    known_artifacts = {r[0] for r in db.connection.execute('SELECT path FROM artifacts')}
+    imported, already_present, failed, warnings = 0, 0, [], []
+    for source in candidates:
+        resolved = str(source.resolve())
+        is_legacy = db.connection.execute('SELECT 1 FROM legacy_imports WHERE source_path=?', (resolved,)).fetchone() is not None
+        if not is_legacy and resolved in known_artifacts:
+            already_present += 1
+            continue
+        try:
+            session_id = db.import_session(source, legacy_timezone=legacy_timezone)
+        except Exception as error:
+            if isinstance(error, DatabaseError) and 'changed after import' in str(error):
+                reason = 'changed since import; needs reconciliation'
+            else:
+                reason = str(error) or type(error).__name__
+            failed.append({'path': str(source), 'reason': reason})
+            continue
+        if session_id is None:
+            already_present += 1
+            continue
+        imported += 1
+        known_artifacts.add(resolved)
+        for row in db.connection.execute('SELECT path FROM artifacts WHERE session_id=?', (session_id,)):
+            known_artifacts.add(row[0])
+        meta_row = db.connection.execute('SELECT metadata_json FROM sessions WHERE id=?', (session_id,)).fetchone()
+        has_audio = db.connection.execute("SELECT 1 FROM artifacts WHERE session_id=? AND kind LIKE 'audio_%'", (session_id,)).fetchone()
+        if meta_row and not has_audio:
+            meta = json.loads(meta_row[0] or '{}')
+            audio_ref = meta.get('audio_m4a')
+            if isinstance(audio_ref, str) and audio_ref:
+                warnings.append({'path': str(source), 'audio_path': audio_ref, 'reason': f'missing audio file: {audio_ref}'})
+    summary = {'imported': imported, 'already_present': already_present, 'failed': failed}
+    if warnings:
+        summary['warnings'] = warnings
+    return summary
+
+
 def main():
     parser = argparse.ArgumentParser(description='Explicit non-destructive Ascolto legacy adoption')
     parser.add_argument('--database', required=True)

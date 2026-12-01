@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import ascolto_database as storage
+import ascolto_runtime
 
 
 class DatabaseTests(unittest.TestCase):
@@ -400,6 +401,137 @@ class DatabaseTests(unittest.TestCase):
         job = self.db.connection.execute("INSERT INTO recap_jobs(session_id,connection_id,provider_code_snapshot,model_id_snapshot,model_label_snapshot,language,input_hash,attempt,status,queued_at_ms) VALUES(?,?,'openrouter','actual/model','Original name','Italian',?,1,'queued',1000)", (a, connection, 'a' * 64)).lastrowid
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.connection.execute("INSERT INTO artifacts(session_id,recap_job_id,kind,path,state,created_at_ms) VALUES(?,?,'recap_md','wrong.md','ready',1000)", (b, job))
+
+    def test_import_folder_layouts_duplicate_corrupt_and_changed(self):
+        import_dir = self.root / 'archive-import'
+        import_dir.mkdir()
+        # 1. macOS flat layout (reusing mac_fixture pattern)
+        mac_src = self.mac_fixture()
+        mac_path = import_dir / mac_src.name
+        mac_path.write_bytes(mac_src.read_bytes())
+        mac_path.with_suffix('.md').write_bytes(mac_src.with_suffix('.md').read_bytes())
+        mac_path.with_suffix('.m4a').write_bytes(mac_src.with_suffix('.m4a').read_bytes())
+        # 2. new Data/ layout
+        new_call = import_dir / '2026-10-16_09-00-00_team-sync'
+        (new_call / 'Data').mkdir(parents=True)
+        (new_call / 'Audio').mkdir()
+        new_jsonl = new_call / 'Data' / 'transcript.jsonl'
+        new_jsonl.write_text(
+            json.dumps({'event': 'session_start', 'capture_backend': 'coreaudio', 'window_title': 'Team Sync'}) + '\n' +
+            json.dumps({'event': 'utterance', 'channel': 'MIC', 'speaker': 'ME', 'start_s': 0.5, 'end_s': 2.0, 'text': 'New layout turn'}) + '\n' +
+            json.dumps({'event': 'session_end', 'duration_s': 3.0}) + '\n'
+        )
+        (new_call / 'transcript.md').write_text('# Call\n')
+        (new_call / 'Audio' / 'recording.m4a').write_bytes(b'new-layout-audio')
+        # 3. Linux layout
+        linux_call = import_dir / 'call_2026-10-15_10-30-00_17'
+        linux_call.mkdir()
+        linux_jsonl = linux_call / 'transcript.jsonl'
+        linux_jsonl.write_text(json.dumps({'seq_id': 1, 'channel': 'SYS', 'speaker': 'SPEAKER_1', 'start_sec': 0.25, 'end_sec': 1.75, 'text': 'Linux speech'}) + '\n')
+        (linux_call / 'transcript.md').write_text('*Sessione terminata (manual) - Interlocutori remoti rilevati: 1*\n')
+        (linux_call / 'mic.flac').write_bytes(b'mic-bytes')
+        (linux_call / 'sys.flac').write_bytes(b'sys-bytes')
+        # 4. Corrupt JSONL (must fail individually without aborting valid sessions)
+        corrupt = import_dir / '2026-10-17_12-00-00_call.jsonl'
+        corrupt.write_text('{"event":"session_start"}\n{not valid json\n')
+
+        originals = {p: p.read_bytes() for p in (mac_path, new_jsonl, linux_jsonl, mac_path.with_suffix('.m4a'))}
+        summary = storage.import_folder(self.db, import_dir, None, legacy_timezone='UTC')
+        self.assertEqual(summary['imported'], 3)
+        self.assertEqual(summary['already_present'], 0)
+        self.assertEqual(len(summary['failed']), 1)
+        self.assertEqual(Path(summary['failed'][0]['path']).resolve(), corrupt.resolve())
+        self.assertTrue(summary['failed'][0]['reason'])
+        self.assertEqual(self.scalar('SELECT count(*) FROM sessions'), 3)
+        self.assertEqual(self.scalar('SELECT count(*) FROM utterances'), 4)
+        for path, data in originals.items():
+            self.assertEqual(path.read_bytes(), data)
+        # Artifacts keep their own original paths (no copying).
+        artifact_paths = {r[0] for r in self.db.connection.execute('SELECT path FROM artifacts')}
+        self.assertIn(str(mac_path.resolve()), artifact_paths)
+        self.assertIn(str(new_jsonl.resolve()), artifact_paths)
+        self.assertIn(str(linux_jsonl.resolve()), artifact_paths)
+
+        # Duplicate import without corrupt file => all already_present.
+        corrupt.unlink()
+        duplicate = storage.import_folder(self.db, import_dir, None, legacy_timezone='UTC')
+        self.assertEqual(duplicate, {'imported': 0, 'already_present': 3, 'failed': []})
+
+        # Changed source must be reported as failed without overwriting DB history.
+        mac_path.write_text(mac_path.read_text() + json.dumps({'event': 'utterance', 'channel': 'MIC', 'speaker': 'ME', 'start_s': 3.2, 'end_s': 3.5, 'text': 'Edited'}) + '\n')
+        changed = storage.import_folder(self.db, import_dir, None, legacy_timezone='UTC')
+        self.assertEqual(changed['imported'], 0)
+        self.assertEqual(changed['already_present'], 2)
+        self.assertEqual(len(changed['failed']), 1)
+        self.assertEqual(changed['failed'][0]['reason'], 'changed since import; needs reconciliation')
+        self.assertEqual(self.scalar('SELECT count(*) FROM utterances'), 4)
+
+    def test_import_folder_other_user_home_missing_audio_and_platform_scope(self):
+        other_dir = self.root / 'other-user-archive'
+        other_dir.mkdir()
+        mac_other = other_dir / '2026-10-18_11-00-00_call.jsonl'
+        missing_audio = '/Users/someoneelse/Documents/Ascolto/2026-10-18_11-00-00_call.m4a'
+        mac_other.write_text(
+            json.dumps({'event': 'session_start', 'window_title': 'Cross user call'}) + '\n' +
+            json.dumps({'event': 'utterance', 'channel': 'MIC', 'speaker': 'ME', 'start_s': 0.1, 'end_s': 1.2, 'text': 'Transcript preserved'}) + '\n' +
+            json.dumps({'event': 'session_end', 'duration_s': 2.0, 'audio_m4a': missing_audio}) + '\n'
+        )
+        linux_other = other_dir / 'call_2026-10-18_12-00-00_2'
+        linux_other.mkdir()
+        (linux_other / 'transcript.jsonl').write_text(json.dumps({'channel': 'SYS', 'speaker': 'SPEAKER_1', 'start_sec': 0.0, 'end_sec': 1.0, 'text': 'Ignored for macos scope'}) + '\n')
+
+        summary = storage.import_folder(self.db, other_dir, 'macos', legacy_timezone='UTC')
+        self.assertEqual(summary['imported'], 1)
+        self.assertEqual(summary['already_present'], 0)
+        self.assertEqual(summary['failed'], [])
+        self.assertEqual(len(summary.get('warnings', [])), 1)
+        self.assertEqual(summary['warnings'][0]['audio_path'], missing_audio)
+        self.assertEqual(self.scalar('SELECT count(*) FROM sessions'), 1)
+        self.assertEqual(self.scalar('SELECT text FROM utterances'), 'Transcript preserved')
+        self.assertEqual(self.scalar("SELECT count(*) FROM artifacts WHERE kind LIKE 'audio_%'"), 0)
+
+    def test_runtime_import_folder_cli_and_bootstrap_patterns(self):
+        cfg_dir = self.root / 'cfg'
+        cfg_dir.mkdir()
+        archive_dir = self.root / 'runtime-archive'
+        archive_dir.mkdir()
+        config_path = cfg_dir / 'config.json'
+        config_path.write_text(json.dumps({'output_dir': str(archive_dir)}))
+        mac_call = archive_dir / '2026-10-19_10-00-00_call.jsonl'
+        mac_call.write_text(
+            json.dumps({'event': 'utterance', 'channel': 'MIC', 'speaker': 'ME', 'start_s': 0.0, 'end_s': 1.0, 'text': 'Bootstrapped'}) + '\n' +
+            json.dumps({'event': 'session_end', 'duration_s': 1.5}) + '\n'
+        )
+        linux_call = archive_dir / 'call_2026-10-19_11-00-00_1'
+        linux_call.mkdir()
+        (linux_call / 'transcript.jsonl').write_text(json.dumps({'channel': 'SYS', 'speaker': 'SPEAKER_1', 'start_sec': 0.0, 'end_sec': 1.0, 'text': 'Linux call'}) + '\n')
+
+        # Bootstrap on macOS adopts only macOS + Data/ patterns, keeping identical behavior.
+        ascolto_runtime.bootstrap(config_path, 'macos')
+        with storage.Database(cfg_dir / 'ascolto.sqlite3') as db:
+            self.assertEqual(db.connection.execute('SELECT count(*) FROM sessions').fetchone()[0], 1)
+
+        # CLI import-folder prints one JSON summary line on stdout.
+        extra_dir = self.root / 'extra-folder'
+        extra_dir.mkdir()
+        new_call = extra_dir / '2026-10-20_08-30-00_sync'
+        (new_call / 'Data').mkdir(parents=True)
+        (new_call / 'Data' / 'transcript.jsonl').write_text(
+            json.dumps({'event': 'utterance', 'channel': 'MIC', 'speaker': 'ME', 'start_s': 0.0, 'end_s': 1.0, 'text': 'CLI imported'}) + '\n' +
+            json.dumps({'event': 'session_end', 'duration_s': 1.5}) + '\n'
+        )
+        completed = subprocess.run(
+            [sys.executable, str(Path(storage.__file__).with_name('ascolto_runtime.py')),
+             'import-folder', '--config', str(config_path), '--folder', str(extra_dir), '--platform', 'macos'],
+            capture_output=True, text=True, check=True
+        )
+        lines = [line for line in completed.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1)
+        payload = json.loads(lines[0])
+        self.assertTrue(payload['ok'])
+        self.assertEqual(payload['result'], {'imported': 1, 'already_present': 0, 'failed': []})
+        with storage.Database(cfg_dir / 'ascolto.sqlite3') as db:
+            self.assertEqual(db.connection.execute('SELECT count(*) FROM sessions').fetchone()[0], 2)
 
 
 if __name__ == '__main__':

@@ -19,7 +19,12 @@
 /* Session actions of the recording card; the menu controller owns the queue. */
 @property (nonatomic, copy) void (^togglePause)(void);
 @property (nonatomic, copy) void (^stopRecording)(void);
+/* Optional override for folder import so AppKit tests can supply a mocked
+ * summary without spawning Python. */
+@property (nonatomic, copy) void (^importFolderHandler)(NSString* folderPath, NSString* configPath,
+                                                      void (^completion)(NSDictionary* summary, NSString* errorMessage));
 - (void)reload;
+- (void)importFolderAtPath:(NSString*)folderPath;
 - (void)stopLoading;
 /* Re-reads copied permission and session state so the setup banner and the
  * recording card follow Settings. */

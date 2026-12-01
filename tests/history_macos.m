@@ -3255,6 +3255,100 @@ static void verify_cloud_retranscription(AscoltoSettingsWindow *mainWindow,
   }];
 }
 
+static void verify_import_folder(AscoltoSettingsWindow *mainWindow,
+                                 AscoltoCallsViewController *calls,
+                                 NSString *previews, const char *directory) {
+  NSWindow *window = mainWindow.window;
+  [window setContentSize:NSMakeSize(1080, 720)];
+  [mainWindow layoutSharedWindow];
+  [window.contentView layoutSubtreeIfNeeded];
+
+  NSButton *importButton = (NSButton *)view_with_identifier(calls.view, @"importFolder");
+  NSProgressIndicator *progress = (NSProgressIndicator *)view_with_identifier(calls.view, @"importFolderProgress");
+  assert(importButton != nil && progress != nil);
+  assert(importButton.action == NSSelectorFromString(@"importFolderPressed:"));
+  assert([importButton.title isEqualToString:@"Importa cartella…"]);
+  assert(importButton.enabled && progress.hidden);
+
+  __block NSString *capturedFolder = nil;
+  __block NSString *capturedConfig = nil;
+  __block void (^pendingCompletion)(NSDictionary *, NSString *) = nil;
+  calls.importFolderHandler = ^(NSString *folderPath, NSString *configPath,
+                                void (^completion)(NSDictionary *, NSString *)) {
+    capturedFolder = [folderPath copy];
+    capturedConfig = [configPath copy];
+    pendingCompletion = [completion copy];
+  };
+
+  [calls importFolderAtPath:@"/tmp/mock-import-folder"];
+  assert([capturedFolder isEqualToString:@"/tmp/mock-import-folder"]);
+  assert(capturedConfig.length > 0);
+  assert(!importButton.enabled && [importButton.title isEqualToString:@"Importazione…"]);
+  assert(!progress.hidden);
+
+  sqlite3 *db = open_database(directory);
+  int64_t importedSession = insert_session(db, "Imported Folder Call", local_day_ms(0, 8, 15),
+                                           local_day_ms(0, 8, 25), "{\"timestamp_source\":\"legacy_filename\"}");
+  int64_t speaker = insert_speaker(db, importedSession, "ME");
+  insert_utterance(db, importedSession, speaker, 0, 1500, "Imported call line");
+  sqlite3_close(db);
+
+  pendingCompletion(@{
+    @"imported": @2,
+    @"already_present": @1,
+    @"failed": @[@{@"path": @"/tmp/mock-import-folder/2026-10-15_call.jsonl",
+                   @"reason": @"changed since import; needs reconciliation"}]
+  }, nil);
+  pump_run_loop(0.5);
+
+  assert(importButton.enabled && [importButton.title isEqualToString:@"Importa cartella…"]);
+  assert(progress.hidden);
+  assert(window.attachedSheet != nil);
+  NSView *sheetView = window.attachedSheet.contentView;
+  NSTextField *summary = (NSTextField *)view_with_identifier(sheetView, @"importSummaryMessage");
+  NSTextView *details = (NSTextView *)view_with_identifier(sheetView, @"importFailedDetails");
+  NSButton *close = (NSButton *)view_with_identifier(sheetView, @"importSummaryClose");
+  assert(summary && [summary.stringValue isEqualToString:@"Importate: 2 · Già presenti: 1 · Non riuscite: 1"]);
+  assert(details && [details.string containsString:@"/tmp/mock-import-folder/2026-10-15_call.jsonl"]);
+  assert([details.string containsString:@"Modificato dopo l’importazione"]);
+  assert(close != nil);
+
+  BOOL sawImportedCard = NO;
+  for (NSView *card in call_cards(calls)) {
+    if (view_contains_text(card, @"Imported Folder Call")) { sawImportedCard = YES; break; }
+  }
+  assert(sawImportedCard);
+
+  write_sheet_preview(mainWindow, window.attachedSheet, @"call-list-import-summary.png", previews);
+  [close performClick:nil];
+  pump_run_loop(0.1);
+  assert(window.attachedSheet == nil);
+
+  /* Verify English summary copy as well without spawning Python. */
+  const char *prevLang = getenv("ASCOLTO_UI_LANGUAGE");
+  setenv("ASCOLTO_UI_LANGUAGE", "en", 1);
+  [calls refreshSetup];
+  assert([importButton.title isEqualToString:@"Import folder…"]);
+  calls.importFolderHandler = ^(NSString *folderPath, NSString *configPath,
+                                void (^completion)(NSDictionary *, NSString *)) {
+    (void)folderPath; (void)configPath;
+    completion(@{@"imported": @1, @"already_present": @2, @"failed": @[]}, nil);
+  };
+  [calls importFolderAtPath:@"/tmp/mock-import-en"];
+  pump_run_loop(0.3);
+  assert(window.attachedSheet != nil);
+  summary = (NSTextField *)view_with_identifier(window.attachedSheet.contentView, @"importSummaryMessage");
+  close = (NSButton *)view_with_identifier(window.attachedSheet.contentView, @"importSummaryClose");
+  assert(summary && [summary.stringValue isEqualToString:@"Imported: 1 · Already present: 2 · Failed: 0"]);
+  [close performClick:nil];
+  pump_run_loop(0.1);
+  assert(window.attachedSheet == nil);
+  if (prevLang) setenv("ASCOLTO_UI_LANGUAGE", prevLang, 1);
+  else setenv("ASCOLTO_UI_LANGUAGE", "it", 1);
+  [calls refreshSetup];
+  calls.importFolderHandler = nil;
+}
+
 /* The panel is part of the agreed seam: the real app driven through its
  * floating window. Assertions cover what a user sees and the actions that
  * change the session or the settings window. */
@@ -4879,6 +4973,8 @@ int main(int argc, const char **argv) {
           /* Ticket 15: cloud retranscription of this call, confirmed first. */
           if (history_check_enabled("cloud_retranscription")) verify_cloud_retranscription(mainWindow, calls, previewDirectory, archiveDirectory,
                                        detail_session, files_session, translation_session);
+          /* Ticket 09: in-app folder import action and summary sheet (mocked worker). */
+          if (history_check_enabled("import_folder")) verify_import_folder(mainWindow, calls, previewDirectory, archiveDirectory);
         }];
         if (history_check_enabled("delete_flat_legacy")) verify_delete_flat_legacy(directory);
         if (history_check_enabled("delete_shared_root")) verify_delete_shared_root(directory);
@@ -4980,6 +5076,8 @@ int main(int argc, const char **argv) {
     puts("Menu bar and quit: clean 280px menu with status dot, missing required "
          "permission highlighted entry, ⌘L/⌥⌘L translation actions, quit confirmation "
          "card with Cancel default and audio drain PASS; build/menu-previews/ written");
+    puts("Folder import: Call list header action, busy state, mocked completion summary "
+         "and failed details sheet (IT/EN) PASS; build/history-previews/call-list-import-summary.png written");
   }
   return 0;
 }

@@ -1086,6 +1086,12 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 @property (nonatomic, assign) int64_t cloudRunningSession;
 /* A message belongs to the call it was produced for. */
 @property (nonatomic, assign) int64_t actionMessageSession;
+/* Archive folder import from the Call list header. */
+@property (nonatomic, strong) AscoltoButton* importButton;
+@property (nonatomic, strong) NSProgressIndicator* importProgress;
+@property (nonatomic, strong) NSTask* importTask;
+@property (nonatomic, assign) BOOL importing;
+@property (nonatomic, strong) NSPanel* importSummarySheet;
 @end
 
 @implementation AscoltoCallsViewController
@@ -1162,6 +1168,15 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         [self.retranscriptionSheet.sheetParent endSheet:self.retranscriptionSheet];
         self.retranscriptionSheet = nil;
     }
+    NSTask* importTask = self.importTask;
+    self.importTask = nil;
+    self.importing = NO;
+    [self updateImportBusyState];
+    if (importTask.running) [importTask terminate];
+    if (self.importSummarySheet) {
+        [self.importSummarySheet.sheetParent endSheet:self.importSummarySheet];
+        self.importSummarySheet = nil;
+    }
 }
 
 - (NSInteger)missingRequiredPermissions {
@@ -1180,6 +1195,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     self.search.accessibilityLabel = ASTR(@"Search calls");
     self.bannerTitle.stringValue = ASTR(@"Complete setup");
     if (![self.setupButton.title isEqual:ASTR(@"Open settings")]) self.setupButton.title = ASTR(@"Open settings");
+    [self updateImportBusyState];
 }
 
 /* The archive follows the post-call queue: a job that moves between queued,
@@ -1294,9 +1310,45 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     ]];
 
     NSTextField* title = [AscoltoTheme label:ASTR(@"Call") font:[AscoltoTheme semiboldFontOfSize:24] color:AscoltoTheme.ink];
-    [layout addArrangedSubview:title];
-    [title.widthAnchor constraintEqualToAnchor:layout.widthAnchor].active = YES;
-    [layout setCustomSpacing:18 afterView:title];
+    title.identifier = @"callsTitle";
+    NSProgressIndicator* importProgress = [[NSProgressIndicator alloc] initWithFrame:NSZeroRect];
+    importProgress.style = NSProgressIndicatorStyleSpinning;
+    importProgress.controlSize = NSControlSizeSmall;
+    importProgress.displayedWhenStopped = NO;
+    importProgress.hidden = YES;
+    importProgress.identifier = @"importFolderProgress";
+    [importProgress.widthAnchor constraintEqualToConstant:16].active = YES;
+    [importProgress.heightAnchor constraintEqualToConstant:16].active = YES;
+    self.importProgress = importProgress;
+
+    AscoltoButton* importButton = [AscoltoButton title:ASTR(@"Import folder…")
+                                                 style:AscoltoButtonStylePlain
+                                                target:self
+                                                action:@selector(importFolderPressed:)];
+    importButton.identifier = @"importFolder";
+    importButton.layer.cornerRadius = 16;
+    importButton.image = [AscoltoTheme symbolNamed:@"folder.badge.plus" pointSize:12 weight:NSFontWeightSemibold]
+        ?: [AscoltoTheme symbolNamed:@"folder" pointSize:12 weight:NSFontWeightSemibold];
+    importButton.imagePosition = NSImageLeading;
+    importButton.imageHugsTitle = YES;
+    importButton.imageScaling = NSImageScaleProportionallyDown;
+    importButton.alignment = NSTextAlignmentCenter;
+    importButton.toolTip = ASTR(@"Import folder…");
+    importButton.accessibilityLabel = ASTR(@"Import folder…");
+    [importButton.heightAnchor constraintEqualToConstant:32].active = YES;
+    [importButton.widthAnchor constraintGreaterThanOrEqualToConstant:172].active = YES;
+    self.importButton = importButton;
+
+    NSView* headerSpacer = [[NSView alloc] initWithFrame:NSZeroRect];
+    [headerSpacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSStackView* headerRow = [NSStackView stackViewWithViews:@[title, headerSpacer, importProgress, importButton]];
+    headerRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    headerRow.alignment = NSLayoutAttributeCenterY;
+    headerRow.spacing = 10;
+    headerRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [layout addArrangedSubview:headerRow];
+    [headerRow.widthAnchor constraintEqualToAnchor:layout.widthAnchor].active = YES;
+    [layout setCustomSpacing:18 afterView:headerRow];
 
     /* Setup banner: only while a required permission is missing. */
     self.banner = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
@@ -4667,6 +4719,263 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 - (void)openFolder:(id)sender {
     (void)sender;
     if (self.selected.folderPath.length && self.openPath) self.openPath(self.selected.folderPath);
+}
+
+#pragma mark - Folder import
+
+- (void)updateImportBusyState {
+    if (!self.importButton) return;
+    BOOL busy = self.importing;
+    self.importButton.enabled = !busy;
+    NSString* wantedTitle = busy ? ASTR(@"Importing…") : ASTR(@"Import folder…");
+    if (![self.importButton.title isEqual:wantedTitle]) self.importButton.title = wantedTitle;
+    self.importButton.toolTip = ASTR(@"Import folder…");
+    self.importButton.accessibilityLabel = ASTR(@"Import folder…");
+    self.importProgress.hidden = !busy;
+    if (busy) [self.importProgress startAnimation:nil];
+    else [self.importProgress stopAnimation:nil];
+}
+
+- (void)importFolderPressed:(id)sender {
+    (void)sender;
+    if (self.importing) return;
+    NSOpenPanel* panel = [NSOpenPanel openPanel];
+    panel.canChooseDirectories = YES;
+    panel.canChooseFiles = NO;
+    panel.canCreateDirectories = NO;
+    panel.allowsMultipleSelection = NO;
+    panel.prompt = ASTR(@"Import");
+    panel.message = ASTR(@"Choose a folder containing Ascolto calls to import. Existing files keep their current paths.");
+    __weak AscoltoCallsViewController* weakSelf = self;
+    void (^handle)(NSModalResponse) = ^(NSModalResponse result) {
+        AscoltoCallsViewController* strongSelf = weakSelf;
+        if (!strongSelf || result != NSModalResponseOK || !panel.URL.path.length) return;
+        [strongSelf importFolderAtPath:panel.URL.path];
+    };
+    if (self.view.window) [panel beginSheetModalForWindow:self.view.window completionHandler:handle];
+    else [panel beginWithCompletionHandler:handle];
+}
+
+- (void)importFolderAtPath:(NSString*)folderPath {
+    if (self.importing || !folderPath.length) return;
+    NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
+    if (!config.length) {
+        [self presentImportSummary:nil errorMessage:ASTR(@"Import is unavailable because no configuration is loaded.")];
+        return;
+    }
+    self.importing = YES;
+    [self updateImportBusyState];
+    __weak AscoltoCallsViewController* weakSelf = self;
+    if (self.importFolderHandler) {
+        self.importFolderHandler([folderPath copy], [config copy], ^(NSDictionary* summary, NSString* errorMessage) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                AscoltoCallsViewController* strongSelf = weakSelf;
+                if (!strongSelf || !strongSelf.importing) return;
+                [strongSelf completeImportWithSummary:summary errorMessage:errorMessage];
+            });
+        });
+        return;
+    }
+    char script[2300], python[2300];
+    if (ascolto_ai_worker_paths("ascolto_runtime.py", script, sizeof(script), python, sizeof(python))) {
+        self.importing = NO;
+        [self updateImportBusyState];
+        [self presentImportSummary:nil errorMessage:ASTR(@"The import worker is missing. Rebuild the app bundle.")];
+        return;
+    }
+    NSTask* task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/env"];
+    task.arguments = @[@"PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+                       @"PYTHONDONTWRITEBYTECODE=1",
+                       @(python), @"-B", @(script),
+                       @"import-folder",
+                       @"--config", config,
+                       @"--folder", folderPath];
+    NSPipe* outPipe = [NSPipe pipe];
+    task.standardInput = [NSFileHandle fileHandleWithNullDevice];
+    task.standardOutput = outPipe;
+    task.standardError = [NSFileHandle fileHandleWithNullDevice];
+    self.importTask = task;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSData* output = nil;
+        @try {
+            if ([task launchAndReturnError:NULL]) {
+                output = [outPipe.fileHandleForReading readDataToEndOfFile];
+                [task waitUntilExit];
+            }
+        } @catch (NSException* exception) {
+            (void)exception;
+        }
+        NSDictionary* payload = output ? [NSJSONSerialization JSONObjectWithData:output options:0 error:NULL] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            AscoltoCallsViewController* strongSelf = weakSelf;
+            if (!strongSelf || strongSelf.importTask != task) return;
+            strongSelf.importTask = nil;
+            if ([payload[@"ok"] boolValue] && [payload[@"result"] isKindOfClass:NSDictionary.class]) {
+                [strongSelf completeImportWithSummary:payload[@"result"] errorMessage:nil];
+                return;
+            }
+            NSString* message = [payload[@"message"] isKindOfClass:NSString.class] ? payload[@"message"] : nil;
+            [strongSelf completeImportWithSummary:nil
+                                     errorMessage:message.length ? message : ASTR(@"The folder import could not be completed.")];
+        });
+    });
+}
+
+- (void)completeImportWithSummary:(NSDictionary*)summary errorMessage:(NSString*)errorMessage {
+    self.importing = NO;
+    [self updateImportBusyState];
+    if (summary) [self reload];
+    [self presentImportSummary:summary errorMessage:errorMessage];
+}
+
+- (void)presentImportSummary:(NSDictionary*)summary errorMessage:(NSString*)errorMessage {
+    if (self.importSummarySheet) {
+        [self.importSummarySheet.sheetParent endSheet:self.importSummarySheet];
+        self.importSummarySheet = nil;
+    }
+    NSWindow* window = self.view.window;
+    if (!window) return;
+
+    NSArray* failed = summary && [summary[@"failed"] isKindOfClass:NSArray.class] ? summary[@"failed"] : @[];
+    NSArray* warnings = summary && [summary[@"warnings"] isKindOfClass:NSArray.class] ? summary[@"warnings"] : @[];
+    NSInteger imported = [summary[@"imported"] integerValue];
+    NSInteger alreadyPresent = [summary[@"already_present"] integerValue];
+
+    NSMutableString* details = [NSMutableString string];
+    for (NSDictionary* entry in failed) {
+        if (![entry isKindOfClass:NSDictionary.class]) continue;
+        NSString* path = [entry[@"path"] description] ?: @"";
+        NSString* reason = [entry[@"reason"] description] ?: @"";
+        /* The worker reports reasons in English; the known one reads in the UI language. */
+        if ([reason isEqualToString:@"changed since import; needs reconciliation"])
+            reason = ASTR(@"Changed since it was imported; the saved call was not overwritten.");
+        if (details.length) [details appendString:@"\n"];
+        [details appendFormat:@"%@\n  %@", path, reason];
+    }
+    if (warnings.count) {
+        if (details.length) [details appendString:@"\n\n"];
+        [details appendString:ASTR(@"Audio files not found (transcripts imported)")];
+        for (NSDictionary* entry in warnings) {
+            if (![entry isKindOfClass:NSDictionary.class]) continue;
+            NSString* path = [entry[@"path"] description] ?: @"";
+            NSString* audio = [entry[@"audio_path"] description] ?: @"";
+            [details appendFormat:@"\n%@\n  %@", path, audio];
+        }
+    }
+
+    BOOL showDetails = details.length > 0;
+    BOOL showEmptyNote = summary && !showDetails && imported == 0 && alreadyPresent == 0;
+    CGFloat height = showDetails ? 344 : (showEmptyNote ? 186 : 164);
+
+    NSPanel* panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 520, height)
+                                                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+    panel.identifier = @"importSummarySheet";
+    panel.titleVisibility = NSWindowTitleHidden;
+    panel.titlebarAppearsTransparent = YES;
+    panel.backgroundColor = NSColor.clearColor;
+    panel.opaque = NO;
+    panel.hasShadow = YES;
+
+    AscoltoFillView* content = [[AscoltoFillView alloc] initWithFrame:NSMakeRect(0, 0, 520, height)];
+    content.fillColor = AscoltoTheme.card;
+    content.borderColor = AscoltoTheme.rule;
+    content.borderWidth = 1;
+    content.cornerRadius = 16;
+    content.topLeftOrigin = YES;
+    panel.contentView = content;
+
+    NSString* headingText = summary ? ASTR(@"Folder import completed") : ASTR(@"Import failed");
+    NSTextField* heading = [AscoltoTheme label:headingText
+                                          font:[NSFont systemFontOfSize:17 weight:NSFontWeightSemibold]
+                                         color:AscoltoTheme.ink];
+    heading.frame = NSMakeRect(28, 22, 464, 24);
+    [content addSubview:heading];
+
+    NSString* summaryText = summary
+        ? [NSString stringWithFormat:ASTR(@"Imported: %ld · Already present: %ld · Failed: %ld"),
+           (long)imported, (long)alreadyPresent, (long)failed.count]
+        : (errorMessage.length ? errorMessage : ASTR(@"The folder import could not be completed."));
+    NSTextField* body = [[NSTextField alloc] initWithFrame:NSMakeRect(28, 56, 464, 42)];
+    body.identifier = @"importSummaryMessage";
+    body.bezeled = NO;
+    body.bordered = NO;
+    body.drawsBackground = NO;
+    body.editable = NO;
+    body.selectable = YES;
+    body.font = [NSFont systemFontOfSize:13 weight:NSFontWeightRegular];
+    body.textColor = AscoltoTheme.ink;
+    body.stringValue = summaryText;
+    body.cell.wraps = YES;
+    body.cell.usesSingleLineMode = NO;
+    [content addSubview:body];
+
+    if (showEmptyNote) {
+        NSTextField* emptyNote = [AscoltoTheme label:ASTR(@"No Ascolto call transcripts were found in this folder.")
+                                                font:[AscoltoTheme captionFont]
+                                               color:AscoltoTheme.muted];
+        emptyNote.frame = NSMakeRect(28, 96, 464, 20);
+        [content addSubview:emptyNote];
+    }
+
+    if (showDetails) {
+        NSString* sectionTitle = failed.count ? ASTR(@"Failed files") : ASTR(@"Audio files not found (transcripts imported)");
+        NSTextField* detailsLabel = [AscoltoTheme label:sectionTitle
+                                                   font:[AscoltoTheme captionFont]
+                                                  color:AscoltoTheme.muted];
+        detailsLabel.frame = NSMakeRect(28, 102, 464, 18);
+        [content addSubview:detailsLabel];
+
+        AscoltoFillView* box = [[AscoltoFillView alloc] initWithFrame:NSMakeRect(28, 124, 464, 148)];
+        box.fillColor = AscoltoTheme.field;
+        box.borderColor = AscoltoTheme.rule;
+        box.borderWidth = 1;
+        box.cornerRadius = 10;
+        box.topLeftOrigin = YES;
+        [content addSubview:box];
+
+        NSScrollView* scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(1, 1, 462, 146)];
+        scroll.hasVerticalScroller = YES;
+        scroll.autohidesScrollers = YES;
+        scroll.drawsBackground = NO;
+        scroll.borderType = NSNoBorder;
+        NSTextView* textView = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 446, 146)];
+        textView.identifier = @"importFailedDetails";
+        textView.editable = NO;
+        textView.selectable = YES;
+        textView.drawsBackground = NO;
+        textView.font = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightRegular];
+        textView.textColor = AscoltoTheme.ink;
+        textView.textContainerInset = NSMakeSize(8, 8);
+        textView.verticallyResizable = YES;
+        textView.horizontallyResizable = NO;
+        textView.autoresizingMask = NSViewWidthSizable;
+        textView.textContainer.widthTracksTextView = YES;
+        textView.string = details;
+        scroll.documentView = textView;
+        [box addSubview:scroll];
+    }
+
+    AscoltoButton* closeButton = [AscoltoButton title:ASTR(@"Done")
+                                                style:AscoltoButtonStylePrimary
+                                               target:self
+                                               action:@selector(closeImportSummarySheet:)];
+    closeButton.identifier = @"importSummaryClose";
+    closeButton.accessibilityLabel = ASTR(@"Done");
+    closeButton.frame = NSMakeRect(392, height - 56, 100, 32);
+    [content addSubview:closeButton];
+
+    self.importSummarySheet = panel;
+    [window beginSheet:panel completionHandler:nil];
+}
+
+- (void)closeImportSummarySheet:(id)sender {
+    (void)sender;
+    NSPanel* panel = self.importSummarySheet;
+    if (panel) [panel.sheetParent endSheet:panel];
+    self.importSummarySheet = nil;
 }
 
 @end

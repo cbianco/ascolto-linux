@@ -633,6 +633,11 @@ static void verifySettingsShell(AscoltoSettingsWindow *controller, NSString *dir
     badgeRect = [badge convertRect:badge.bounds toView:sidebar];
     NSCAssert(fabs(NSMidY(badgeRect) - NSMidY(settingsRect)) < 4,
               @"On Call the permission badge sits on the Settings row");
+    NSButton *importButton = (NSButton *)viewWithIdentifier([controller valueForKey:@"page"], @"importFolder");
+    NSCAssert(importButton && importButton.action == NSSelectorFromString(@"importFolderPressed:"),
+              @"Call list header exposes Import folder action");
+    NSCAssert([importButton.title isEqual:@"Importa cartella…"],
+              @"Call list Import folder button uses localized copy");
 
     /* Verify absence of Recording page and routing fallback */
     NSArray *pageButtons = [controller valueForKey:@"pageButtons"];

@@ -217,6 +217,18 @@ removed. JSONL is preferred; Markdown-only imports retain supported speaker/time
 syntax. Invalid data, cross-call references, invalid offsets or inconsistent
 duration abort the import.
 
+On macOS, the Call list header's **Import folder…** action (backed by
+`import_folder()` in `scripts/ascolto_database.py` and `scripts/ascolto_runtime.py
+import-folder`) lets users pick any external or backup directory off the UI thread.
+It scans the same native session patterns as bootstrap across all supported
+layouts, imports each session in its own transaction, keeps imported artifacts at
+their original paths without copying into the active archive, and never rewrites,
+renames or removes original files. Re-importing an unchanged folder or already-known
+artifact path is a no-op (`already_present`), a changed previously imported source
+is reported as failed (`changed since import; needs reconciliation`) without
+overwriting database history, and missing audio files remain non-fatal so the
+transcript imports and displays the existing unavailable audio state.
+
 Legacy names contain local wall time without an offset. Use an explicit IANA
 zone when known; otherwise adoption records the machine-local interpretation.
 macOS `session_end.duration_s` establishes the legacy end timestamp. Linux files

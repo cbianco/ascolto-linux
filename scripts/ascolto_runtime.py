@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import sys
 
-from ascolto_database import Database, DatabaseError, now_ms
+from ascolto_database import Database, DatabaseError, import_folder, now_ms, session_candidates
 from ascolto_files import atomic_text
 from ascolto_job_diagnostics import JobDiagnostics, DiagnosticStorageError
 
@@ -52,12 +52,8 @@ def bootstrap(config, platform):
                 # Only real native session names in the configured archive root are candidates.
                 # No repository, fixture, benchmark, recursive or global search is performed.
                 if output:
-                    folder = Path(output).expanduser()
-                    candidates = list(folder.glob('????-??-??_??-??-??*_call.jsonl')) if platform == 'macos' else list(folder.glob('call_????-??-??_??-??-??_*/transcript.jsonl'))
-                    candidates += list(folder.glob('????-??-??_*/Data/transcript.jsonl'))
-                    candidates += [p for p in (folder.glob('????-??-??_??-??-??*_call.md') if platform == 'macos' else folder.glob('call_????-??-??_??-??-??_*/transcript.md')) if not p.with_suffix('.jsonl').exists()]
                     known = {r[0] for r in db.connection.execute('SELECT path FROM artifacts')}
-                    for source in sorted(candidates):
+                    for source in session_candidates(output, 'macos' if platform == 'macos' else 'linux'):
                         if str(source.resolve()) not in known:
                             db.import_session(source)
                 db.connection.execute('INSERT INTO bootstrap_state VALUES(?,?)', (str(config), now_ms()))
@@ -294,13 +290,21 @@ def main(argv=None):
     parser.add_argument('--config', required=True)
     parser.add_argument('--platform', choices=['macos', 'linux'])
     parser.add_argument('--transcript')
+    parser.add_argument('--folder')
     parser.add_argument('--input-budget', type=int, default=12000, help='Per-attempt recap source byte budget, also bounded by the model context')
-    parser.add_argument('action', choices=['bootstrap', 'automatic', 'automatic_audio', 'recap', 'transcription', 'plan_transcription'])
+    parser.add_argument('action', choices=['bootstrap', 'automatic', 'automatic_audio', 'recap', 'transcription', 'plan_transcription', 'import-folder'])
     args = parser.parse_args(argv)
     try:
         if args.action == 'bootstrap':
             bootstrap(args.config, args.platform)
             result = {'message': 'Storage bootstrap and export recovery completed.'}
+        elif args.action == 'import-folder':
+            if not args.folder:
+                raise DatabaseError('Choose a folder to import')
+            config = Path(args.config).expanduser().absolute()
+            config.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with Database(config.with_name('ascolto.sqlite3')) as db:
+                result = import_folder(db, args.folder, args.platform)
         else:
             from ai_providers import ProviderManager
             manager = ProviderManager(args.config)
