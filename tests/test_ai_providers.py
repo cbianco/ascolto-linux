@@ -33,6 +33,16 @@ class MemoryStore:
         self.records.pop(account, None)
 
 
+def catalog(go=("model-a",), zen=("model-a",)):
+    """models.dev shape: the plan's npm/api, then each model's own route."""
+    def plan(base, ids):
+        return {"npm": "@ai-sdk/openai-compatible", "api": base, "models": {
+            **{m: {"name": m.title(), "provider": {"api": base}, "modalities": {"input": ["text"], "output": ["text"]}} for m in ids},
+            "old-model": {"name": "Old", "status": "deprecated", "provider": {"api": base}},
+            **({"claude-x": {"name": "Claude X", "provider": {"npm": "@ai-sdk/anthropic", "api": base.replace("/openai/", "/anthropic/")}}} if ids else {})}}
+    return {"opencode": plan("https://opencode.ai/inference/openai/v1", zen),
+            "opencode-go": plan("https://opencode.ai/inference/go/openai/v1", go),
+            "openrouter": {"models": {"x": {}}}}
 class MockTransport:
     def __init__(self):
         self.requests = []
@@ -64,7 +74,10 @@ class MockTransport:
             self.refreshes += 1
             return {"access_token": "renewed-access", "refresh_token": "rotated-refresh", "expires_in": 3600}
         if url.endswith("api/v2/config"):
-            return {"providers": {name: {"package": "aisdk:@ai-sdk/openai-compatible", "settings": {"baseURL": "https://opencode.ai/inference/go/v1" if name.endswith("go") else "https://opencode.ai/inference/openai/v1"}, "models": {"model-a": {"name": "Model A"}}} for name in ("opencode", "opencode-go")}}
+            # The workspace config only overrides the public catalog.
+            return {"providers": {name: {"name": name, "headers": {"x-secret": "never-kept"}, "models": {}} for name in ("opencode", "opencode-go")}}
+        if url == ai.OPENCODE_CATALOG:
+            return catalog()
         if url == ai.RESOURCE+"/models":
             return {"models": [{"slug": "second", "display_name": "Second", "visibility": "list"}, {"slug": "first", "display_name": "First", "visibility": "list"}, {"slug": "hidden", "visibility": "hide"}]}
         if url.endswith("/models"):
@@ -190,15 +203,36 @@ class ProviderTests(unittest.TestCase):
         self.connect("opencode-zen", "zen-test-key"); self.connect("opencode-go", "go-test-key")
         self.assertEqual(self.store.records["opencode-zen"]["key"], "zen-test-key")
         self.assertEqual(self.store.records["opencode-go"]["key"], "go-test-key")
-        self.assertTrue(all(url.endswith("api/v2/config") for url, _, _ in self.transport.requests))
+        self.assertTrue(all(url.endswith("api/v2/config") or url == ai.OPENCODE_CATALOG for url, _, _ in self.transport.requests))
         self.assertTrue(all(not request.get("body") for _, _, request in self.transport.requests))
+        # The key goes only to OpenCode, never to the public catalog.
+        self.assertTrue(all(token is None for url, token, _ in self.transport.requests if url == ai.OPENCODE_CATALOG))
+    def test_opencode_models_come_from_the_catalog_minus_workspace_overrides(self):
+        # Live shape (2026-12): the workspace config lists only overrides; the
+        # routes are in models.dev. A Go key disables every Zen model.
+        def go_key(url, token, kwargs):
+            if url.endswith("api/v2/config"):
+                return {"providers": {"opencode": {"name": "OpenCode", "models": {"model-a": {"disabled": True}, "claude-x": {"disabled": True}}},
+                                      "opencode-go": {"name": "OpenCode Go", "models": {}}}}
+            return None
+        self.transport.callback = go_key
+        self.connect("opencode-go", "go-test-key")
+        models = {m["id"]: m for m in self.manager.load()["profiles"]["opencode-go"]["models"]}
+        self.assertEqual(set(models), {"model-a", "claude-x"})
+        self.assertEqual(models["model-a"]["api"], {"family": "chat", "base_url": "https://opencode.ai/inference/go/openai/v1"})
+        self.assertEqual(models["claude-x"]["api"], {"family": "messages", "base_url": "https://opencode.ai/inference/go/anthropic/v1"})
+        self.assertNotIn("never-kept", json.dumps(self.manager.load()))
+        with self.assertRaises(ai.ProviderError) as error:
+            self.connect("opencode-zen", "go-test-key")
+        self.assertEqual(error.exception.code, "wrong_plan")
+        self.transport.callback = None
     def test_key_for_the_other_opencode_plan_names_that_plan(self):
         # A Go key verified as Zen (or the reverse) must say which plan it has,
         # not only that there are no models.
         for chosen, other, owned in (("opencode-zen", "OpenCode Go", "opencode-go"), ("opencode-go", "OpenCode Zen", "opencode")):
             def plan_only(url, token, kwargs, owned=owned):
-                if url.endswith("api/v2/config"):
-                    return {"providers": {name: {"package": "aisdk:@ai-sdk/openai-compatible", "settings": {"baseURL": "https://opencode.ai/inference/go/v1"}, "models": {"model-a": {"name": "Model A"}} if name == owned else {}} for name in ("opencode", "opencode-go")}}
+                if url == ai.OPENCODE_CATALOG:
+                    return catalog(go=("model-a",) if owned == "opencode-go" else (), zen=("model-a",) if owned == "opencode" else ())
                 return None
             self.transport.callback = plan_only
             with self.assertRaises(ai.ProviderError) as error:

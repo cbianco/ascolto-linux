@@ -34,6 +34,10 @@ AUTH = "https://auth.openai.com"
 RESOURCE = "https://api.openai.com/v1"
 SCOPE = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
 MAX_RESPONSE = 8 * 1024 * 1024
+# Public catalog with each OpenCode plan's models and routes; the workspace
+# config (fetched with the key) only overrides it, e.g. disabled models.
+OPENCODE_CATALOG = "https://models.dev/api.json"
+OPENCODE_CATALOG_MAX = 32 * 1024 * 1024
 LANGUAGES = ("Italian", "English", "German", "French", "Spanish", "Dutch", "Polish")
 
 
@@ -202,7 +206,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Transport:
-    def request(self, url, token=None, body=None, form=None, headers=None, stream=False):
+    def request(self, url, token=None, body=None, form=None, headers=None, stream=False, max_bytes=MAX_RESPONSE):
         request_headers = {"User-Agent": "Ascolto/1.0 (call recap; local transcription)", "Accept": "application/json"}
         request_headers.update(headers or {})
         if token:
@@ -232,8 +236,8 @@ class Transport:
         if stream:
             return response
         with response:
-            data = response.read(MAX_RESPONSE + 1)
-        if len(data) > MAX_RESPONSE:
+            data = response.read(max_bytes + 1)
+        if len(data) > max_bytes:
             raise ProviderError("invalid_response", "The provider returned an oversized response.")
         if not data:
             return {}
@@ -304,6 +308,33 @@ def opencode_models(config):
                        "input_modalities": metadata.get("capabilities", {}).get("input", ["text"]),
                        "output_modalities": metadata.get("capabilities", {}).get("output", ["text"])})
     return models
+
+
+def opencode_plan_config(catalog, workspace, plan):
+    """One plan's models in the workspace-config shape opencode_models reads.
+
+    Routes come from the catalog only; the workspace may only disable or
+    rename a model, so its headers and any other field are never retained."""
+    entry = catalog.get(plan)
+    if not isinstance(entry, dict) or not isinstance(entry.get("models"), dict):
+        return {"models": {}}
+    overrides = workspace.get(plan, {}) if isinstance(workspace.get(plan), dict) else {}
+    overrides = overrides.get("models", {}) if isinstance(overrides.get("models"), dict) else {}
+    models = {}
+    for model, metadata in entry["models"].items():
+        if not isinstance(metadata, dict) or metadata.get("status") == "deprecated":
+            continue
+        route = metadata.get("provider") if isinstance(metadata.get("provider"), dict) else {}
+        modalities = metadata.get("modalities") if isinstance(metadata.get("modalities"), dict) else {}
+        merged = {"name": metadata.get("name", model),
+                  "package": "aisdk:" + str(route.get("npm", entry.get("npm", ""))),
+                  "settings": {"baseURL": str(route.get("api", entry.get("api", "")))},
+                  "capabilities": {"input": modalities.get("input", ["text"]), "output": modalities.get("output", ["text"])}}
+        override = overrides.get(model)
+        if isinstance(override, dict):
+            merged.update({key: override[key] for key in ("disabled", "name") if key in override})
+        models[model] = merged
+    return {"models": models}
 
 
 def opencode_api(config, metadata):
@@ -412,18 +443,22 @@ class ProviderManager:
     def models(self, provider, credential):
         token = credential.get("key") or credential["access_token"]
         if provider.startswith("opencode-"):
-            # The public model list accepts anonymous requests and does not verify a key.
+            # The workspace config needs the key (401 otherwise), so it verifies
+            # it; it carries only overrides. The catalog is public: no key sent.
             workspace = self.transport.request("https://opencode.ai/console/api/v2/config", token)
+            catalog = self.transport.request(OPENCODE_CATALOG, max_bytes=OPENCODE_CATALOG_MAX)
             wanted = "opencode-go" if provider == "opencode-go" else "opencode"
             providers = workspace.get("providers", {})
+            if not isinstance(providers, dict):
+                providers = {}
             config = providers.get(wanted)
-            models = opencode_models(config) if isinstance(config, dict) else []
+            models = opencode_models(opencode_plan_config(catalog, providers, wanted)) if isinstance(config, dict) else []
             if not models:
                 # One OpenCode key opens one plan: say which, instead of a bare
                 # "no models" when the other plan was chosen in Settings.
                 other = "opencode" if wanted == "opencode-go" else "opencode-go"
                 other_name = NAMES["opencode-zen" if other == "opencode" else "opencode-go"]
-                if isinstance(providers.get(other), dict) and opencode_models(providers[other]):
+                if isinstance(providers.get(other), dict) and opencode_models(opencode_plan_config(catalog, providers, other)):
                     raise ProviderError("wrong_plan", f"This key is for {other_name}, not {NAMES[provider]}. Choose {other_name} as the service and verify again.")
             if not isinstance(config, dict):
                 raise ProviderError("profile_unavailable", f"This key has no {NAMES[provider]} profile. Check the access plan and key in OpenCode Console.")

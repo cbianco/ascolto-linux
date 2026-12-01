@@ -53,7 +53,12 @@ Catalog modality/context fields are documented in the [Models API](https://openr
 A listed model is not a guarantee of account permission, credit or capacity.
 
 OpenCode's model list and inference routes change independently of the model
-name; the provider worker uses returned API metadata. Current docs redirect the
+name. The worker reads each plan's models and routes (npm package, API base)
+from the public [models.dev catalog](https://models.dev/api.json), sent without
+the key, and applies the key's workspace config
+(`opencode.ai/console/api/v2/config`, which needs the key and so verifies it) as
+overrides only: a model it disables is dropped. A deprecated catalog model is
+not offered. Current docs redirect the
 former Zen page to Console models. Go is intended for typical coding-agent
 traffic and requests an honest client user agent and stable session identifier.
 Meeting traffic is outside that documented workload; acknowledging the warning
