@@ -125,6 +125,66 @@ static void test_vad_flush(void) {
     free(samples);
 }
 
+typedef struct {
+    int calls;
+    int fail_on;
+    bool empty_on;
+} sentence_translate_t;
+
+static int sentence_translate(void *ctx, const char *text, const char *source_language,
+                              char *translated, size_t translated_cap,
+                              char *error, size_t error_cap) {
+    sentence_translate_t *fake = ctx;
+    (void)source_language;
+    fake->calls++;
+    if (fake->fail_on == fake->calls) {
+        if (error && error_cap) snprintf(error, error_cap, "failed");
+        return -1;
+    }
+    if (fake->empty_on && fake->empty_on == fake->calls) {
+        snprintf(translated, translated_cap, "%s", "");
+        return 0;
+    }
+    snprintf(translated, translated_cap, "[%s]", text);
+    return 0;
+}
+
+/* The portable sentence loop is the pipeline's all-or-nothing translation. */
+static void test_translate_sentences(void) {
+    char out[256] = {0};
+    sentence_translate_t fake = {0};
+    CHECK(ascolto_live_translate_sentences(sentence_translate, &fake,
+                                           "Hello. How are you?", "en",
+                                           out, sizeof(out)) == 0);
+    CHECK(fake.calls == 2);
+    CHECK(strcmp(out, "[Hello.] [How are you?]") == 0);
+
+    fake.calls = 0;
+    fake.fail_on = 2;
+    out[0] = 'x';
+    CHECK(ascolto_live_translate_sentences(sentence_translate, &fake,
+                                           "Hello. How are you?", "en",
+                                           out, sizeof(out)) != 0);
+    CHECK(out[0] == '\0');
+
+    fake.calls = 0;
+    fake.fail_on = 0;
+    fake.empty_on = 1;
+    out[0] = 'x';
+    CHECK(ascolto_live_translate_sentences(sentence_translate, &fake,
+                                           "Hello. How are you?", "en",
+                                           out, sizeof(out)) != 0);
+    CHECK(out[0] == '\0');
+
+    fake.calls = 0;
+    fake.empty_on = 0;
+    char tiny[4] = {0};
+    CHECK(ascolto_live_translate_sentences(sentence_translate, &fake,
+                                           "Hello. How are you?", "en",
+                                           tiny, sizeof(tiny)) != 0);
+    CHECK(tiny[0] == '\0');
+}
+
 static void test_queue(void) {
     ascolto_live_queue_t *queue = ascolto_live_queue_create(10);
     CHECK(queue);
@@ -637,6 +697,39 @@ static void test_turn_store_replace(void) {
     CHECK(valid_utf8(turn->text) && strlen(turn->text) % 2 == 0);
 }
 
+/* A translation is stored only for the exact text it was made from. */
+static void test_turn_store_set_translation(void) {
+    ascolto_live_turns_t turns = {0};
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 0, 2, "en",
+                                    "draft text", NULL) == 1);
+    ascolto_live_turn_t *turn = ascolto_live_turns_find(&turns, ASCOLTO_CHANNEL_SYS, 1);
+    CHECK(turn != NULL && !turn->translated);
+
+    CHECK(!ascolto_live_turns_set_translation(&turns, ASCOLTO_CHANNEL_SYS, 1, "other",
+                                              "traduzione", true));
+    CHECK(!ascolto_live_turns_set_translation(&turns, ASCOLTO_CHANNEL_SYS, 1, "draft text",
+                                              "traduzione", false));
+    CHECK(!ascolto_live_turns_set_translation(&turns, ASCOLTO_CHANNEL_SYS, 1, "draft text",
+                                              "", true));
+    CHECK(!ascolto_live_turns_set_translation(&turns, ASCOLTO_CHANNEL_MIC, 1, "draft text",
+                                              "traduzione", true));
+    CHECK(!turn->translated && !turn->translation[0]);
+
+    CHECK(ascolto_live_turns_set_translation(&turns, ASCOLTO_CHANNEL_SYS, 1, "draft text",
+                                             "traduzione", true));
+    CHECK(turn->translated && !strcmp(turn->translation, "traduzione"));
+
+    /* A newer refinement invalidates the old source, so its translation stays. */
+    CHECK(ascolto_live_turns_replace(&turns, ASCOLTO_CHANNEL_SYS, 1, "refined text"));
+    CHECK(!turn->translated && !turn->translation[0]);
+    CHECK(!ascolto_live_turns_set_translation(&turns, ASCOLTO_CHANNEL_SYS, 1, "draft text",
+                                              "vecchia", true));
+    CHECK(!turn->translated && !turn->translation[0]);
+    CHECK(ascolto_live_turns_set_translation(&turns, ASCOLTO_CHANNEL_SYS, 1, "refined text",
+                                             "nuova", true));
+    CHECK(turn->translated && !strcmp(turn->translation, "nuova"));
+}
+
 /* The window ends at the refined turn and never reaches past the watermark. */
 static void test_plan_window(void) {
     ascolto_live_turns_t turns = {0};
@@ -832,6 +925,7 @@ int main(void) {
     test_vad_flush();
     test_queue();
     test_sentences();
+    test_translate_sentences();
     memset(long_text_buffer, 0, sizeof(long_text_buffer));
     for (int i = 0; i < 33; i++) strcat(long_text_buffer, "Yes. ");
     strcat(long_text_buffer, "Last sentence.");
@@ -846,6 +940,7 @@ int main(void) {
     test_turn_store_eviction();
     test_turn_store_truncates_utf8();
     test_turn_store_replace();
+    test_turn_store_set_translation();
     test_plan_window();
     test_plan_catchup();
     test_assign_words();

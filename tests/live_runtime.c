@@ -3,6 +3,7 @@
 #include "ascolto/offline.h"
 #include "live_refiner.h"
 
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -82,7 +83,10 @@ static int fake_refine(void *context, const float *pcm, int count, double window
     int written = 0;
     size_t used = 0;
     double length = (double)count / ASCOLTO_SAMPLE_RATE;
-    for (double at = 0.1; at < length && written < words_cap; at += 0.5) {
+    /* Align words on the absolute timeline, so the same turn gets the same
+       text in overlapping windows and a second window changes nothing. */
+    double first = ceil(window_start_s * 2.0 - 1e-9) / 2.0;
+    for (double at = first - window_start_s; at < length && written < words_cap; at += 0.5) {
         ascolto_stt_word_t *word = &words[written];
         memset(word, 0, sizeof(*word));
         word->start_s = (float)at;
@@ -102,6 +106,25 @@ static int fake_refine(void *context, const float *pcm, int count, double window
 }
 
 typedef struct {
+    int calls;
+    char sources[64][ASCOLTO_LIVE_TURN_TEXT_MAX];
+} fake_translator_t;
+
+static int fake_translate(void *context, const char *text, const char *source_language,
+                          char *translated, size_t translated_cap,
+                          char *error, size_t error_cap) {
+    fake_translator_t *fake = context;
+    (void)source_language;
+    (void)error;
+    (void)error_cap;
+    if (fake && fake->calls < 64)
+        snprintf(fake->sources[fake->calls], sizeof(fake->sources[0]), "%s", text ? text : "");
+    if (fake) fake->calls++;
+    snprintf(translated, translated_cap, "IT:%s", text ? text : "");
+    return 0;
+}
+
+typedef struct {
     char directory[64];
     char jsonl_path[1024];
     char md_path[1024];
@@ -110,8 +133,8 @@ typedef struct {
     ascolto_live_runtime_t *runtime;
 } refine_session_t;
 
-static bool refine_session_open(refine_session_t *session, ascolto_whistle_t *whistle,
-                                const ascolto_live_refiner_t *refiner) {
+static bool refine_session_open_translate(refine_session_t *session, ascolto_whistle_t *whistle,
+                                          const ascolto_live_refiner_t *refiner, bool translate) {
     char directory[] = "/tmp/ascolto-live-refine-XXXXXX";
     if (!mkdtemp(directory)) return false;
     snprintf(session->directory, sizeof(session->directory), "%s", directory);
@@ -122,8 +145,7 @@ static bool refine_session_open(refine_session_t *session, ascolto_whistle_t *wh
     snprintf(session->config.output_dir, sizeof(session->config.output_dir), "%s",
              session->directory);
     snprintf(session->config.language, sizeof(session->config.language), "en");
-    /* Translation is a separate tier: it must not colour these checks. */
-    session->config.live_translation = false;
+    session->config.live_translation = translate;
     if (ascolto_config_save(&session->config, NULL) != 0) return false;
     ascolto_db_t *database = NULL;
     if (ascolto_storage_open(session->config.config_path, &database) != 0) return false;
@@ -147,6 +169,11 @@ static bool refine_session_open(refine_session_t *session, ascolto_whistle_t *wh
     snprintf(session->md_path, sizeof(session->md_path),
              "%s/Live-translation/live-translation.md", session->directory);
     return session->runtime != NULL;
+}
+
+static bool refine_session_open(refine_session_t *session, ascolto_whistle_t *whistle,
+                                const ascolto_live_refiner_t *refiner) {
+    return refine_session_open_translate(session, whistle, refiner, false);
 }
 
 /* Speech on SYS; the microphone gets either the same speech or silence, so a
@@ -367,6 +394,43 @@ static void check_refined_events(const char *jsonl, const ascolto_live_turns_t *
     check(listed_something, "a refined event lists the turns it replaced");
     check(drafts_first, "every corrected turn has an earlier draft event");
     check(final_stable, "a final turn is never named by a later window");
+}
+
+typedef struct {
+    int channel;
+    uint32_t turn;
+    char source[ASCOLTO_LIVE_TURN_TEXT_MAX];
+    bool ok;
+} translated_event_t;
+
+static int collect_translated_events(const char *jsonl, translated_event_t *out, int cap) {
+    char line[8192];
+    size_t offset = 0;
+    int count = 0;
+    while (jsonl && next_line(jsonl, &offset, line, sizeof(line))) {
+        if (!strstr(line, "\"event\":\"translated\"")) continue;
+        translated_event_t event = {0};
+        event.channel = strstr(line, "\"channel\":\"MIC\"") ? 0 : 1;
+        const char *turn = strstr(line, "\"turn\":");
+        if (!turn) continue;
+        event.turn = (uint32_t)strtoul(turn + strlen("\"turn\":"), NULL, 10);
+        const char *source = strstr(line, "\"source\":");
+        if (source) {
+            source += strlen("\"source\":");
+            while (*source == ' ') source++;
+            if (*source == '"') source++;
+            size_t used = 0;
+            while (*source && *source != '"' && used + 1 < sizeof(event.source)) {
+                if (*source == '\\' && source[1]) source++;
+                event.source[used++] = *source++;
+            }
+            event.source[used] = '\0';
+        }
+        event.ok = strstr(line, "\"status\":\"ok\"") != NULL;
+        if (out && count < cap) out[count] = event;
+        count++;
+    }
+    return count;
 }
 
 static int count_channel_events(const char *jsonl, const char *event, const char *channel) {
@@ -690,6 +754,110 @@ static void test_stop_drain(ascolto_whistle_t *whistle,
     free(md);
 }
 
+/* With correction active, only refined text is translated; identical text in a
+ * later window is not translated again. */
+static void test_refined_translation(ascolto_whistle_t *whistle,
+                                     const ascolto_audio_buffer_t *audio) {
+    fake_refiner_t fast = {0};
+    ascolto_live_refiner_t refiner = { fake_refine, &fast, "fake-refiner" };
+    fake_translator_t translator = {0};
+    refine_session_t session;
+    ascolto_live_turns_t turns = {0};
+    char *jsonl = NULL, *md = NULL;
+    if (!refine_session_open_translate(&session, whistle, &refiner, true)) {
+        check(0, "translated refinement runtime starts");
+        return;
+    }
+    ascolto_live_runtime_set_translator_for_testing(session.runtime, fake_translate, &translator);
+    refine_session_feed(&session, audio, 10, false);
+    refine_session_close(&session, &turns, &jsonl, &md);
+
+    check(jsonl != NULL, "translated refinement writes its JSONL");
+    if (!jsonl) return;
+    check(translator.calls > 0, "refined turns reach the translator");
+    check(strstr(jsonl, "\"status\":\"pending\"") != NULL,
+          "draft captions carry translation pending");
+    check(strstr(jsonl, "\"event\":\"translated\"") != NULL,
+          "the JSONL records translation requests");
+
+    bool refined_sources = true;
+    for (int index = 0; index < translator.calls && index < 64; index++)
+        if (translator.sources[index][0] != 'R') refined_sources = false;
+    check(refined_sources, "correction translates refined text, never a Whistle draft");
+
+    bool unique_calls = true;
+    for (int left = 0; left < translator.calls && left < 64; left++)
+        for (int right = left + 1; right < translator.calls && right < 64; right++)
+            if (!strcmp(translator.sources[left], translator.sources[right]))
+                unique_calls = false;
+    check(unique_calls, "identical refined text is not translated twice");
+
+    translated_event_t events[128];
+    int event_count = collect_translated_events(jsonl, events, 128);
+    bool every_turn = true;
+    for (int position = 0; position < turns.count; position++) {
+        const ascolto_live_turn_t *turn = &turns.turns[position];
+        if (turn->channel != ASCOLTO_CHANNEL_SYS) continue;
+        bool matched = false;
+        for (int index = 0; index < event_count && index < 128; index++)
+            if (events[index].channel == 1 && events[index].turn == turn->ordinal &&
+                !strcmp(events[index].source, turn->text))
+                matched = true;
+        if (!matched) every_turn = false;
+    }
+    check(every_turn, "every refined turn carries a translation of its final text");
+
+    bool once_per_text = true;
+    for (int left = 0; left < event_count && left < 128; left++)
+        for (int right = left + 1; right < event_count && right < 128; right++)
+            if (events[left].channel == events[right].channel &&
+                events[left].turn == events[right].turn &&
+                !strcmp(events[left].source, events[right].source))
+                once_per_text = false;
+    check(once_per_text, "a turn is translated once per distinct text");
+    free(jsonl);
+    free(md);
+}
+
+/* A failing refinement falls back to translating each draft exactly once. */
+static void test_failed_refinement_translation(ascolto_whistle_t *whistle,
+                                               const ascolto_audio_buffer_t *audio) {
+    fake_refiner_t failing = {0};
+    failing.fail = true;
+    ascolto_live_refiner_t refiner = { fake_refine, &failing, "fake-refiner" };
+    fake_translator_t translator = {0};
+    refine_session_t session;
+    ascolto_live_turns_t turns = {0};
+    char *jsonl = NULL, *md = NULL;
+    if (!refine_session_open_translate(&session, whistle, &refiner, true)) {
+        check(0, "failed-translation runtime starts");
+        return;
+    }
+    ascolto_live_runtime_set_translator_for_testing(session.runtime, fake_translate, &translator);
+    refine_session_feed(&session, audio, 10, false);
+    refine_session_close(&session, &turns, &jsonl, &md);
+
+    check(jsonl != NULL, "failed-refinement translation writes its JSONL");
+    if (!jsonl) return;
+    check(translator.calls > 0, "a failed refinement falls back to the draft");
+    translated_event_t events[128];
+    int event_count = collect_translated_events(jsonl, events, 128);
+    bool every_turn = true;
+    for (int position = 0; position < turns.count; position++) {
+        const ascolto_live_turn_t *turn = &turns.turns[position];
+        if (turn->channel != ASCOLTO_CHANNEL_SYS) continue;
+        int matching = 0;
+        for (int index = 0; index < event_count && index < 128; index++)
+            if (events[index].channel == 1 && events[index].turn == turn->ordinal &&
+                !strcmp(events[index].source, turn->text))
+                matching++;
+        if (matching != 1) every_turn = false;
+    }
+    check(every_turn, "a failed refinement translates each draft exactly once");
+    free(jsonl);
+    free(md);
+}
+
 /* Opt-in smoke check against the installed turbo model and the real config
  * directory. It never downloads, selects or removes a model. */
 static void test_real_turbo(ascolto_whistle_t *whistle, const ascolto_audio_buffer_t *audio) {
@@ -827,6 +995,8 @@ int main(void) {
     test_refinement_with_fake(&whistle, &audio);
     test_coalescing_queue(&whistle, &audio);
     test_stop_drain(&whistle, &audio);
+    test_refined_translation(&whistle, &audio);
+    test_failed_refinement_translation(&whistle, &audio);
     test_real_turbo(&whistle, &audio);
     ascolto_audio_free(&audio);
 
@@ -877,6 +1047,8 @@ int main(void) {
         check(strstr(jsonl, "\"translation\":") != NULL, "JSONL contains a translation object");
         check(strstr(jsonl, "\"target_language\":\"it\"") != NULL, "translation target is Italian");
         check(strstr(jsonl, "\"status\":\"ok\"") != NULL, "translation succeeded");
+        check(strstr(jsonl, "\"event\":\"translated\"") == NULL,
+              "without a refiner translation stays in the draft caption");
     }
     if (md) check(strstr(md, "# Live translation") != NULL, "Markdown header");
     check_markdown_turns(md, &turns, "baseline");

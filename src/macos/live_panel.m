@@ -77,6 +77,12 @@ static BOOL live_turn_translated(AscoltoLiveTurn* turn, BOOL languageMissing) {
            ![turn.translation isEqualToString:@"Traduzione non disponibile"];
 }
 
+/* With correction active, a draft waits for its refined text before it has a
+ * translation. That is not a failure and must not show the unavailable note. */
+static BOOL live_turn_translation_pending(AscoltoLiveTurn* turn, BOOL translationEnabled) {
+    return translationEnabled && !turn.refined && !turn.settled && !turn.translation.length;
+}
+
 static NSArray<AscoltoLiveSearchMatch*>* ascolto_live_search_matches(
     NSArray<AscoltoLiveTurn*>* turns, NSString* query, BOOL languageMissing) {
     if (!query.length) return @[];
@@ -1108,6 +1114,7 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
 
     NSString* unavailable = ASTR(@"Translation unavailable");
     BOOL translated = live_turn_translated(turn, _languageMissing);
+    BOOL translationPending = live_turn_translation_pending(turn, _translationEnabled);
     /* The source text of a draft that can still change is the accent; a
        settled or refined turn keeps the normal label colour. Translation text
        is never coloured by this rule. */
@@ -1160,8 +1167,9 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
                                                                    originalColor, secondaryRanges,
                                                                    secondaryCurrent);
         [lines addObject:original];
-    } else if (!translated && !_languageMissing && _translationEnabled) {
-        /* No note when translation is simply off: the turn is a transcript. */
+    } else if (!translated && !translationPending && !_languageMissing && _translationEnabled) {
+        /* No note while the refined text, and therefore its translation, is
+           still pending. No note either when translation is simply off. */
         NSTextField* note = live_wrapping_label(unavailable, [AscoltoTheme captionFont], AscoltoTheme.muted);
         note.identifier = @"liveNote";
         [lines addObject:note];

@@ -388,6 +388,49 @@ int ascolto_translation_split_sentences(
     return ascolto_translation_split_sentences_ex(text, segments, max_segments, NULL);
 }
 
+int ascolto_live_translate_sentences(ascolto_live_translate_cb_t translate, void *ctx,
+                                     const char *text, const char *source_language,
+                                     char *out, size_t out_cap) {
+    if (!translate || !text || !out || out_cap == 0) return -1;
+    out[0] = '\0';
+    char segments[ASCOLTO_TRANSLATION_SEGMENTS_MAX][ASCOLTO_TRANSLATION_SEGMENT_MAX];
+    char joined[4096] = {0};
+    const char *source = source_language && source_language[0] ? source_language : "auto";
+    bool complete = true, any = false;
+    const char *remaining = text;
+    while (remaining && *remaining && complete) {
+        const char *rest = NULL;
+        int segment_count = ascolto_translation_split_sentences_ex(
+            remaining, segments, ASCOLTO_TRANSLATION_SEGMENTS_MAX, &rest);
+        if (segment_count <= 0) { complete = false; break; }
+        for (int index = 0; index < segment_count; index++) {
+            char part[ASCOLTO_TRANSLATION_SEGMENT_MAX * 2] = {0};
+            char error[128] = {0};
+            if (translate(ctx, segments[index], source, part, sizeof(part),
+                          error, sizeof(error)) != 0 || !part[0]) {
+                complete = false;
+                break;
+            }
+            size_t used = strlen(joined);
+            size_t add = strlen(part);
+            if (used + add + (any || index > 0 ? 1 : 0) >= sizeof(joined)) {
+                complete = false;
+                break;
+            }
+            if (any || index > 0) joined[used++] = ' ';
+            memcpy(joined + used, part, add + 1);
+            any = true;
+        }
+        if (!rest) break;
+        remaining = rest;
+    }
+    if (!complete || !any) return -1;
+    size_t length = strlen(joined);
+    if (length + 1 > out_cap) return -1;
+    memcpy(out, joined, length + 1);
+    return 0;
+}
+
 struct ascolto_live_pipeline {
     ascolto_live_vad_t *vad;
     ascolto_live_transcribe_cb_t transcribe;
@@ -405,44 +448,15 @@ static void pipeline_turn(const float *pcm, int count, double start_s, double en
                              language, sizeof(language)) != 0 || !text[0])
         return;
 
-    char segments[ASCOLTO_TRANSLATION_SEGMENTS_MAX][ASCOLTO_TRANSLATION_SEGMENT_MAX];
     char translated[4096] = {0};
-    bool complete = true;
-    bool any = false;
     const char *source_language = language[0] ? language : "auto";
     /* Long dictation arrives in batches, but every sentence is translated:
        stopping at the array bound would publish a partial translation as whole. */
-    const char *remaining = text;
-    while (remaining && *remaining && complete) {
-        const char *rest = NULL;
-        int segment_count = ascolto_translation_split_sentences_ex(
-            remaining, segments, ASCOLTO_TRANSLATION_SEGMENTS_MAX, &rest);
-        if (segment_count <= 0) { complete = false; break; }
-        for (int i = 0; i < segment_count; i++) {
-            char part[ASCOLTO_TRANSLATION_SEGMENT_MAX * 2] = {0};
-            char error[128] = {0};
-            if (pipeline->translate(pipeline->ctx, segments[i], source_language,
-                                    part, sizeof(part), error, sizeof(error)) != 0 || !part[0]) {
-                complete = false;
-                break;
-            }
-            size_t used = strlen(translated);
-            size_t add = strlen(part);
-            if (used + add + (any || i > 0 ? 1 : 0) >= sizeof(translated)) {
-                complete = false;
-                break;
-            }
-            if ((any || i > 0)) translated[used++] = ' ';
-            memcpy(translated + used, part, add + 1);
-            any = true;
-        }
-        if (!rest) break;
-        remaining = rest;
-    }
+    bool complete = ascolto_live_translate_sentences(
+        pipeline->translate, pipeline->ctx, text, source_language,
+        translated, sizeof(translated)) == 0;
     /* With translation switched off nothing is translated, but the turn is
        still a caption: the panel shows the original and never loses a turn. */
-    if (!any) translated[0] = '\0';
-    if (!complete) translated[0] = '\0';
     pipeline->caption(pipeline->ctx, start_s, end_s, text, translated,
                       source_language, complete);
 }
@@ -598,6 +612,17 @@ bool ascolto_live_turns_replace(ascolto_live_turns_t *turns, ascolto_channel_t c
         turn->translated = false;
     }
     turn->state = ASCOLTO_LIVE_TURN_REFINED;
+    return true;
+}
+
+bool ascolto_live_turns_set_translation(ascolto_live_turns_t *turns, ascolto_channel_t channel,
+                                        uint32_t ordinal, const char *source,
+                                        const char *translation, bool ok) {
+    ascolto_live_turn_t *turn = ascolto_live_turns_find(turns, channel, ordinal);
+    if (!turn || !source || strcmp(turn->text, source) != 0) return false;
+    if (!ok || !translation || !translation[0]) return false;
+    copy_utf8(turn->translation, sizeof(turn->translation), translation);
+    turn->translated = true;
     return true;
 }
 

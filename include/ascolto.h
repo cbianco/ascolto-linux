@@ -432,6 +432,12 @@ ascolto_live_runtime_t* ascolto_live_runtime_start(ascolto_live_app_t* app);
 ascolto_live_runtime_t* ascolto_live_runtime_start_with_refiner(
     ascolto_live_app_t* app, const ascolto_live_refiner_t* refiner);
 void ascolto_live_runtime_stop(ascolto_live_runtime_t* runtime);
+/* Test seam: replaces the Apple translator without changing production wiring. */
+typedef int (*ascolto_live_translate_test_cb_t)(void *ctx, const char *text,
+    const char *source_language, char *translated, size_t translated_cap,
+    char *error, size_t error_cap);
+void ascolto_live_runtime_set_translator_for_testing(ascolto_live_runtime_t* runtime,
+    ascolto_live_translate_test_cb_t translate, void* ctx);
 /* Both channels are captioned: the microphone as "Io" and system audio as
    "Altri", each with its own pipeline. */
 void ascolto_live_runtime_set_translation(struct ascolto_live_runtime* runtime, bool enabled);

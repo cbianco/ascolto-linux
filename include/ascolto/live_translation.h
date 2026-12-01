@@ -102,6 +102,13 @@ typedef void (*ascolto_live_caption_cb_t)(
     const char *source_text, const char *translated_text,
     const char *language, bool translated);
 
+/* Splits the text into sentences, translates each one and joins them with a
+ * space. Returns 0 only when every sentence translated and the result is not
+ * empty; a single failed or empty part leaves out empty (all-or-nothing). */
+int ascolto_live_translate_sentences(ascolto_live_translate_cb_t translate, void *ctx,
+                                     const char *text, const char *source_language,
+                                     char *out, size_t out_cap);
+
 typedef struct ascolto_live_pipeline ascolto_live_pipeline_t;
 
 ascolto_live_pipeline_t *ascolto_live_pipeline_create(
@@ -179,6 +186,14 @@ ascolto_live_turn_t *ascolto_live_turns_find(ascolto_live_turns_t *turns,
  * a turn already gone, change nothing and return false. */
 bool ascolto_live_turns_replace(ascolto_live_turns_t *turns, ascolto_channel_t channel,
                                 uint32_t ordinal, const char *text);
+
+/* Stores a completed translation only if the turn still has the `source` text
+ * that was translated; a newer refinement may have changed it meanwhile. A
+ * failed request leaves the turn untouched, so an earlier translation is not
+ * lost. Returns true when the turn now carries the translation. */
+bool ascolto_live_turns_set_translation(ascolto_live_turns_t *turns, ascolto_channel_t channel,
+                                        uint32_t ordinal, const char *source,
+                                        const char *translation, bool ok);
 
 /* --------------------------------------------------------------------------
  * Refinement window: which turns are re-transcribed together, and which of the
