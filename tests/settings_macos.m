@@ -11,9 +11,13 @@
 @end
 
 @interface SettingsPreviewTarget : NSObject
+@property NSString* liveCorrection;
 @end
 @implementation SettingsPreviewTarget
 - (void)onToggleAutoTrigger:(id)sender { (void)sender; }
+- (void)onToggleLiveCorrection:(NSSwitch*)sender {
+    self.liveCorrection = sender.state == NSControlStateValueOn ? @"on" : @"off";
+}
 @end
 
 static void verifySignInButton(AscoltoSettingsWindow *controller, NSString *directory, NSString *theme) {
@@ -969,10 +973,99 @@ static void verifySummariesSettings(AscoltoSettingsWindow *controller, NSString 
     setenv("ASCOLTO_UI_LANGUAGE", "en", 1);
 }
 
+/* The correction row follows the Whisper turbo package: disabled with a
+ * Download action while it is missing, enabled with the saved value once
+ * READY. Downloading it never changes the post-call engine selection. */
+static void verifyLiveCorrectionSettings(AscoltoSettingsWindow *controller, NSString *directory,
+                                         ascolto_local_models_snapshot_t *modelsPtr,
+                                         NSString* (^lastModelAction)(void)) {
+    const char *previousLanguage = getenv("ASCOLTO_UI_LANGUAGE");
+    char savedLanguage[8] = "en";
+    if (previousLanguage && (*previousLanguage == 'i' || *previousLanguage == 'e'))
+        snprintf(savedLanguage, sizeof(savedLanguage), "%s", *previousLanguage == 'i' ? "it" : "en");
+    char savedSelected[40];
+    snprintf(savedSelected, sizeof(savedSelected), "%s", modelsPtr->selected);
+    setenv("ASCOLTO_UI_LANGUAGE", "it", 1);
+    [controller setValue:@"Transcription" forKey:@"category"];
+
+    modelsPtr->models[1].state = ASCOLTO_MODEL_MISSING;
+    modelsPtr->models[1].transferred = 0;
+    modelsPtr->revision++;
+    controller.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    __block NSView *blockMissingPage = nil;
+    __block NSSwitch *blockMissingToggle = nil;
+    __block NSButton *blockMissingDownload = nil;
+    [controller.window.appearance performAsCurrentDrawingAppearance:^{
+        [controller buildPage];
+        [controller.window.contentView layoutSubtreeIfNeeded];
+        [controller.window displayIfNeeded];
+        NSView *page = [controller valueForKey:@"page"];
+        NSCAssert(containsLabel(page, @"Correggi il testo live"), @"The correction row exists");
+        NSCAssert(containsLabel(page, @"Richiede Whisper turbo (574 MB)"), @"Missing turbo explains the requirement");
+        NSSwitch *rowToggle = (NSSwitch *)viewWithIdentifier(page, @"liveCorrectionToggle");
+        NSButton *rowDownload = (NSButton *)viewWithIdentifier(page, @"liveCorrectionDownload");
+        NSCAssert(rowToggle && !rowToggle.enabled && rowToggle.state == NSControlStateValueOff,
+                  @"The switch is disabled and off while turbo is missing");
+        NSCAssert(rowDownload && !rowDownload.hidden && [rowDownload.title isEqual:@"Scarica"],
+                  @"A Download action is offered while turbo is missing");
+        NSCAssert([windowPNG(controller) writeToFile:
+            [directory stringByAppendingPathComponent:@"settings-light-transcription-live-correction-missing.png"]
+            atomically:YES], @"Missing turbo preview must render");
+        blockMissingPage = page;
+        blockMissingToggle = rowToggle;
+        blockMissingDownload = rowDownload;
+    }];
+    (void)blockMissingPage;
+
+    [NSApp sendAction:blockMissingDownload.action to:blockMissingDownload.target from:blockMissingDownload];
+    NSCAssert([lastModelAction() isEqual:@"download:whisper-turbo-q5"],
+              @"Download starts the Whisper turbo package through the model action");
+    NSCAssert(!strcmp(modelsPtr->selected, savedSelected),
+              @"Downloading turbo does not change the post-call model selection");
+    NSCAssert(blockMissingToggle.enabled && blockMissingToggle.state == NSControlStateValueOn,
+              @"The switch becomes enabled and keeps the saved on value once turbo is ready");
+    NSView *readyPage = [controller valueForKey:@"page"];
+    NSCAssert(containsLabel(readyPage, @"Corregge i sottotitoli live pochi secondi dopo con Whisper turbo."),
+              @"Ready turbo explains what the correction does");
+    NSCAssert(blockMissingDownload.hidden, @"No download action is needed once turbo is ready");
+    [controller.window.appearance performAsCurrentDrawingAppearance:^{
+        NSCAssert([windowPNG(controller) writeToFile:
+            [directory stringByAppendingPathComponent:@"settings-light-transcription-live-correction-ready.png"]
+            atomically:YES], @"Ready turbo preview must render");
+    }];
+
+    controller.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    [controller.window.appearance performAsCurrentDrawingAppearance:^{
+        [controller buildPage];
+        [controller.window.contentView layoutSubtreeIfNeeded];
+        NSSwitch *rowToggle = (NSSwitch *)viewWithIdentifier([controller valueForKey:@"page"], @"liveCorrectionToggle");
+        NSCAssert(rowToggle && rowToggle.enabled && rowToggle.state == NSControlStateValueOn,
+                  @"Dark appearance keeps the enabled switch on");
+        NSCAssert([windowPNG(controller) writeToFile:
+            [directory stringByAppendingPathComponent:@"settings-dark-transcription-live-correction-ready.png"]
+            atomically:YES], @"Ready turbo dark preview must render");
+    }];
+
+    modelsPtr->models[1].state = ASCOLTO_MODEL_MISSING;
+    modelsPtr->revision++;
+    [controller.window.appearance performAsCurrentDrawingAppearance:^{
+        [controller buildPage];
+        [controller.window.contentView layoutSubtreeIfNeeded];
+        NSSwitch *rowToggle = (NSSwitch *)viewWithIdentifier([controller valueForKey:@"page"], @"liveCorrectionToggle");
+        NSCAssert(rowToggle && !rowToggle.enabled && rowToggle.state == NSControlStateValueOff,
+                  @"Removing turbo disables the switch in dark appearance too");
+        NSCAssert([windowPNG(controller) writeToFile:
+            [directory stringByAppendingPathComponent:@"settings-dark-transcription-live-correction-missing.png"]
+            atomically:YES], @"Missing turbo dark preview must render");
+    }];
+
+    if (previousLanguage) setenv("ASCOLTO_UI_LANGUAGE", savedLanguage, 1);
+    else setenv("ASCOLTO_UI_LANGUAGE", "en", 1);
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
-        if (argc != 2) return 2;
-        [NSApplication sharedApplication];
+        if (argc != 2) return 2;        [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         NSString *directory = @(argv[1]);
         [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:NULL];
@@ -1002,17 +1095,20 @@ int main(int argc, const char **argv) {
         __block NSDictionary *localQueueFixture = nil;
         __block NSString *localQueueActionCalled = nil;
         __block NSInteger localQueueJob = 0;
+        __block NSString *lastModelAction = nil;
+        __block NSString *lastModelId = nil;
         __block NSMenu* languageMenuFixture = nil;
         __block NSMenu* speakersMenuFixture = nil;
         __block NSMenu* micMenuFixture = nil;
         __block NSMenu* sysMenuFixture = nil;
         AscoltoSettingsWindow *controller = [[AscoltoSettingsWindow alloc] initWithOptions:^NSDictionary* {
-            return @{@"localModelsFixture":[NSData dataWithBytes:&localModels length:sizeof(localModels)], @"config": @"/tmp/ascolto-settings-preview/config.json", @"output": @"~/Documents/Ascolto", @"automatic": @YES, @"saveAudio": @YES, @"cloudRecap": @NO, @"tts": @NO, @"busy": @NO,
+            return @{@"localModelsFixture":[NSData dataWithBytes:&localModels length:sizeof(localModels)], @"config": @"/tmp/ascolto-settings-preview/config.json", @"output": @"~/Documents/Ascolto", @"automatic": @YES, @"saveAudio": @YES, @"liveCorrection": @YES, @"cloudRecap": @NO, @"tts": @NO, @"busy": @NO,
                      @"microphonePermission": @(microphonePermission), @"audioCapturePermission": @(audioPermission),
                      @"accessibilityPermission": @(accessibilityPermission), @"calendarPermission": @(calendarPermission),
                      @"localQueue": ^NSDictionary* { return localQueueFixture ?: @{}; },
                      @"localQueueAction": ^(NSString* action, NSNumber* job) { localQueueActionCalled = action; localQueueJob = job.integerValue; },
                      @"localModelAction": ^(NSString* action, NSString* modelId) {
+                         lastModelAction = action; lastModelId = modelId;
                          if ([action isEqual:@"use"]) {
                              snprintf(localModels.selected, sizeof(localModels.selected), "%s", modelId.UTF8String);
                              for (int i = 0; i < ASCOLTO_LOCAL_MODEL_COUNT; i++) {
@@ -1221,6 +1317,8 @@ int main(int argc, const char **argv) {
             ^NSInteger { return localQueueJob; });
         verifyTranslationSettings(controller, directory);
         verifySummariesSettings(controller, directory);
+        verifyLiveCorrectionSettings(controller, directory, &localModels,
+            ^NSString* { return [NSString stringWithFormat:@"%@:%@", lastModelAction ?: @"", lastModelId ?: @""]; });
 
         [controller setValue:@"General" forKey:@"category"];
         [controller buildPage];

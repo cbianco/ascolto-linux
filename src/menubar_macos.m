@@ -547,6 +547,7 @@ static NSString* menu_text(const char* text) {
             values[@"output"] = menu_text(snapshot.config.output_dir);
             values[@"automatic"] = @(snapshot.config.auto_trigger_mic);
             values[@"saveAudio"] = @(snapshot.config.save_audio);
+            values[@"liveCorrection"] = @(snapshot.config.live_correction);
             values[@"cloudRecap"] = @(snapshot.config.cloud_recap);
             values[@"tts"] = @(snapshot.config.recap_tts);
             values[@"busy"] = @(owner.sessionTransitionPending || owner.terminationPending);
@@ -844,6 +845,17 @@ static NSString* menu_text(const char* text) {
         ascolto_live_snapshot_t snapshot;
         ascolto_live_app_read_snapshot(app, &snapshot);
         ascolto_live_app_set_save_audio(app, !snapshot.config.save_audio);
+    }];
+}
+
+- (void)onToggleLiveCorrection:(id)sender {
+    (void)sender;
+    [self performSessionAction:^(ascolto_live_app_t* app) {
+        ascolto_live_snapshot_t snapshot;
+        ascolto_live_app_read_snapshot(app, &snapshot);
+        /* The saved value applies from the next session; the running one keeps
+           the refinement choice it started with. */
+        ascolto_live_app_set_live_correction(app, !snapshot.config.live_correction);
     }];
 }
 

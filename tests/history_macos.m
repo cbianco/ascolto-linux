@@ -4605,6 +4605,31 @@ int main(int argc, const char **argv) {
     assert(!ascolto_storage_get(upgraded_db, "save_audio", value, sizeof(value)) && !strcmp(value, "0"));
     ascolto_db_close(upgraded_db);
     ascolto_live_app_free(&upgraded);
+    /* Live correction is on by default and persists like the other live
+     * preference: a saved off value reads back off. */
+    {
+      char correction_dir[] = "/tmp/ascolto-live-correction-XXXXXX";
+      assert(mkdtemp(correction_dir));
+      char correction_config[512];
+      snprintf(correction_config, sizeof(correction_config), "%s/config.json", correction_dir);
+      ascolto_config_t correction;
+      ascolto_config_init_defaults(&correction);
+      assert(correction.live_correction);
+      assert(!ascolto_config_save(&correction, correction_config));
+      ascolto_config_init_defaults(&correction);
+      assert(!ascolto_config_load(&correction, correction_config));
+      assert(correction.live_correction);
+      correction.live_correction = false;
+      assert(!ascolto_config_save(&correction, correction_config));
+      ascolto_config_init_defaults(&correction);
+      assert(!ascolto_config_load(&correction, correction_config));
+      assert(!correction.live_correction);
+      ascolto_db_t *correction_db = NULL;
+      assert(!ascolto_storage_open(correction_config, &correction_db));
+      assert(!ascolto_storage_get(correction_db, "live_correction", value, sizeof(value)) &&
+             !strcmp(value, "0"));
+      ascolto_db_close(correction_db);
+    }
     int64_t version_session = 0;
     int64_t week_session = 0;
     for (int launch = 0; launch < 2; launch++) {
@@ -4619,6 +4644,7 @@ int main(int argc, const char **argv) {
       assert(!app.config.cloud_recap && !app.config.recap_tts);
       assert(!snapshot.config.cloud_recap && !snapshot.config.recap_tts);
       assert(!app.config.auto_trigger_mic && !app.config.save_audio);
+      assert(app.config.live_correction);
       assert(!strcmp(app.config.language, "it"));
       assert(fabsf(app.config.diarizer_threshold - 0.72f) < 0.001f);
       assert(!strcmp(app.config.output_dir, launch ? future_output : directory));

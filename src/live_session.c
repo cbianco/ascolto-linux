@@ -314,8 +314,10 @@ static bool live_refiner_ready(ascolto_live_app_t* app) {
 
 static void start_live_runtime_unlocked(ascolto_live_app_t* app) {
     if (!app || app->live_runtime) return;
-    ascolto_live_refiner_context_t *refiner = live_refiner_ready(app)
-        ? ascolto_live_refiner_create(app->local_models) : NULL;
+    /* The choice is read here, at runtime start: a running session keeps it. */
+    ascolto_live_refiner_context_t *refiner =
+        app->config.live_correction && live_refiner_ready(app)
+            ? ascolto_live_refiner_create(app->local_models) : NULL;
     const ascolto_live_refiner_t *interface = ascolto_live_refiner_interface(refiner);
     app->live_runtime = interface
         ? ascolto_live_runtime_start_with_refiner(app, interface)
@@ -593,6 +595,16 @@ void ascolto_live_app_set_live_translation(ascolto_live_app_t* app, bool enabled
     }
     /* The transcript runtime stays attached while the call is open: turning
        translation off only stops the translation, never the captions. */
+    pthread_mutex_unlock(&app->lock);
+}
+
+void ascolto_live_app_set_live_correction(ascolto_live_app_t* app, bool enabled) {
+    if (!app) return;
+    pthread_mutex_lock(&app->lock);
+    ascolto_config_t previous = app->config;
+    app->config.live_correction = enabled;
+    /* No live runtime change here: the next session reads the saved value. */
+    save_preferences_unlocked(app, &previous);
     pthread_mutex_unlock(&app->lock);
 }
 

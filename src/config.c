@@ -25,6 +25,7 @@ void ascolto_config_init_defaults(ascolto_config_t *cfg) {
   cfg->paused = false;
   cfg->save_audio = true;
   cfg->live_translation = false;
+  cfg->live_correction = true;
   snprintf(cfg->recap_python, sizeof(cfg->recap_python), "python3");
   snprintf(cfg->language, sizeof(cfg->language), "auto");
   cfg->mic_device_id = 0;
@@ -70,6 +71,9 @@ int ascolto_config_load(ascolto_config_t *cfg, const char *override) {
   }
   if (!ascolto_storage_get(db, "live_translation", value, sizeof(value))) {
     cfg->live_translation = atoi(value) != 0;
+  }
+  if (!ascolto_storage_get(db, "live_correction", value, sizeof(value))) {
+    cfg->live_correction = atoi(value) != 0;
   }
   /* UI v2 removed the legacy cloud switches. Loading a configuration written
    * by an earlier build retires both preferences, so no upload can continue
@@ -121,6 +125,7 @@ int ascolto_config_save(const ascolto_config_t *cfg, const char *override) {
       {"paused", cfg->paused ? "1" : "0"},
       {"save_audio", cfg->save_audio ? "1" : "0"},
       {"live_translation", cfg->live_translation ? "1" : "0"},
+      {"live_correction", cfg->live_correction ? "1" : "0"},
       {"cloud_recap", cfg->cloud_recap ? "1" : "0"},
       {"recap_tts", cfg->recap_tts ? "1" : "0"},
       {"transcription_language", cfg->language},

@@ -8,6 +8,7 @@
 #include "ascolto.h"
 #include "ascolto/ai_settings.h"
 #include "ascolto/local_stt.h"
+#include "live_refiner.h"
 
 static NSString* display_path(NSString* path);
 
@@ -96,6 +97,10 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
 /* Reached from refreshNativeValues so the switch follows the session, not only
    the moment its page was built. */
 @property NSSwitch* liveTranslationSwitch;
+/* The live-correction row follows the model downloads and the saved value. */
+@property NSSwitch* liveCorrectionSwitch;
+@property NSTextField* liveCorrectionNote;
+@property NSButton* liveCorrectionDownload;
 @property NSButton* saveAudio;
 @property NSButton* connect;
 @property NSButton* useProvider;
@@ -168,6 +173,8 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
 - (NSDictionary*)localQueueSnapshot;
 - (NSString*)localQueueSignature:(NSDictionary*)queue;
 - (void)buildLocalQueuePanel:(NSDictionary*)queue;
+- (CGFloat)liveCorrectionRowIn:(NSView*)card y:(CGFloat*)y snapshot:(const ascolto_local_models_snapshot_t*)snapshot;
+- (void)refreshLiveCorrectionRowWithSnapshot:(const ascolto_local_models_snapshot_t*)snapshot;
 @end
 
 /* Sidebar row from the redesign: quiet by default, card pill when selected. */
@@ -456,6 +463,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
     _localQueueNote = nil; _localQueueResume = nil; _localQueueCancel = nil;
     _transcriptionModel = nil; _audioConsent = nil; _autoTranscription = nil; _keywords = nil;
     _notice = nil; _archiveLocation = nil; _monitoring = nil; _saveAudio = nil;
+    _liveCorrectionSwitch = nil; _liveCorrectionNote = nil; _liveCorrectionDownload = nil;
     _microphonePermissionButton = nil; _audioPermissionButton = nil;
     _accessibilityPermissionButton = nil; _calendarPermissionButton = nil;
     _permissionRows = [NSMutableArray array];
@@ -588,6 +596,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
         @"callTitle": values[@"callTitle"] ?: @"",
         @"elapsed": values[@"elapsed"] ?: @0,
         @"liveEnabled": values[@"liveEnabled"] ?: @NO,
+        @"liveCorrection": values[@"liveCorrection"] ?: @YES,
         @"liveStatus": values[@"liveStatus"] ?: @"",
         @"livePhrase": values[@"livePhrase"] ?: @"",
         @"liveTranslation": values[@"liveTranslation"] ?: @"",
@@ -1464,6 +1473,12 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
     if (_localRows) {
         ascolto_local_models_snapshot_t snapshot; ascolto_local_models_snapshot([self localModels], &snapshot);
         if (snapshot.revision != _localRevision || _lastLocalBusy != [values[@"busy"] boolValue]) [self renderLocalModels];
+    }
+    if (_liveCorrectionSwitch) {
+        ascolto_local_models_snapshot_t snapshot; ascolto_local_models_snapshot([self localModels], &snapshot);
+        NSData* fixture = values[@"localModelsFixture"];
+        if (fixture.length == sizeof(snapshot)) memcpy(&snapshot, fixture.bytes, sizeof(snapshot));
+        [self refreshLiveCorrectionRowWithSnapshot:&snapshot];
     }
     _archiveLocation.stringValue = display_path(values[@"output"]);
     [self.sidebar setNeedsDisplay:YES];

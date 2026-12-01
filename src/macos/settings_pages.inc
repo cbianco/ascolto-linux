@@ -621,6 +621,93 @@ static const CGFloat MainWidth = 468, SideWidth = 256, CardPad = 20;
     }
 }
 
+/* The live-correction note follows the Whisper turbo package the refinement
+ * worker needs. The switch is usable only once that package is READY. */
+static NSString* live_correction_note(const ascolto_local_models_snapshot_t* snapshot,
+                                      const ascolto_model_snapshot_t** turbo) {
+    *turbo = NULL;
+    for (int i = 0; i < ASCOLTO_LOCAL_MODEL_COUNT; i++) {
+        if (!strcmp(snapshot->models[i].id, ASCOLTO_LIVE_REFINER_MODEL)) { *turbo = &snapshot->models[i]; break; }
+    }
+    if (*turbo && (*turbo)->state == ASCOLTO_MODEL_READY)
+        return ASTR(@"Corrects live captions a few seconds later with Whisper turbo.");
+    if (*turbo && ((*turbo)->state == ASCOLTO_MODEL_DOWNLOADING || (*turbo)->state == ASCOLTO_MODEL_VERIFYING)) {
+        uint64_t transferred = (*turbo)->transferred;
+        uint64_t total = (*turbo)->bytes ? (*turbo)->bytes : 1;
+        return [NSString stringWithFormat:ASTR(@"%d of %d MB"),
+            (int)round(transferred / 1e6), (int)round(total / 1e6)];
+    }
+    return ASTR(@"Requires Whisper turbo (574 MB)");
+}
+
+- (CGFloat)liveCorrectionRowIn:(NSView*)card y:(CGFloat*)y snapshot:(const ascolto_local_models_snapshot_t*)snapshot {
+    const CGFloat actionWidth = 98, gap = 10;
+    const ascolto_model_snapshot_t* turbo = NULL;
+    NSString* note = live_correction_note(snapshot, &turbo);
+
+    NSSwitch* toggle = [[NSSwitch alloc] initWithFrame:NSZeroRect];
+    toggle.target = _actionTarget;
+    toggle.action = @selector(onToggleLiveCorrection:);
+    toggle.identifier = @"liveCorrectionToggle";
+    toggle.accessibilityLabel = ASTR(@"Correct live text");
+    [toggle sizeToFit];
+
+    NSView* controls = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, actionWidth + gap + NSWidth(toggle.frame), 32)];
+    AscoltoButton* download = [AscoltoButton title:ASTR(@"Download") style:AscoltoButtonStylePlain target:self action:@selector(liveCorrectionAction:)];
+    download.frame = NSMakeRect(0, 0, actionWidth, 32);
+    download.identifier = @"liveCorrectionDownload";
+    download.accessibilityLabel = ASTR(@"Download");
+    [controls addSubview:download];
+    toggle.frame = NSMakeRect(actionWidth + gap, (32 - NSHeight(toggle.frame)) / 2, NSWidth(toggle.frame), NSHeight(toggle.frame));
+    [controls addSubview:toggle];
+
+    _liveCorrectionSwitch = toggle;
+    _liveCorrectionDownload = download;
+    NSTextField* noteLabel = nil;
+    *y = [self transcriptionRow:ASTR(@"Correct live text") note:note detail:&noteLabel
+                         control:controls in:card y:*y];
+    _liveCorrectionNote = noteLabel;
+    [self refreshLiveCorrectionRowWithSnapshot:snapshot];
+    return *y;
+}
+
+- (void)refreshLiveCorrectionRowWithSnapshot:(const ascolto_local_models_snapshot_t*)snapshot {
+    if (!_liveCorrectionSwitch) return;
+    const ascolto_model_snapshot_t* turbo = NULL;
+    NSString* note = live_correction_note(snapshot, &turbo);
+    if (![(_liveCorrectionNote.stringValue ?: @"") isEqual:note]) _liveCorrectionNote.stringValue = note;
+
+    ascolto_model_state_t state = turbo ? turbo->state : ASCOLTO_MODEL_MISSING;
+    BOOL ready = state == ASCOLTO_MODEL_READY;
+    BOOL busy = state == ASCOLTO_MODEL_DOWNLOADING || state == ASCOLTO_MODEL_VERIFYING;
+    _liveCorrectionSwitch.enabled = ready;
+    _liveCorrectionSwitch.state = ready && [_options()[@"liveCorrection"] boolValue]
+        ? NSControlStateValueOn : NSControlStateValueOff;
+
+    NSString* actionTitle = state == ASCOLTO_MODEL_ERROR ? ASTR(@"Retry download") : ASTR(@"Download");
+    if (![_liveCorrectionDownload.title isEqual:actionTitle]) _liveCorrectionDownload.title = actionTitle;
+    _liveCorrectionDownload.accessibilityLabel = [NSString stringWithFormat:@"%@: %@", actionTitle, @"Whisper turbo"];
+    _liveCorrectionDownload.hidden = ready || busy;
+    _liveCorrectionDownload.enabled = !busy && state != ASCOLTO_MODEL_UNSUPPORTED && state != ASCOLTO_MODEL_CHECKING;
+}
+
+/* Downloads the refinement package through the model row's own action without
+ * selecting it: downloads never change the post-call engine. */
+- (void)liveCorrectionAction:(id)sender {
+    (void)sender;
+    void (^perform)(NSString*, NSString*) = _options()[@"localModelAction"];
+    if (perform) {
+        perform(@"download", @(ASCOLTO_LIVE_REFINER_MODEL));
+    } else {
+        ascolto_local_models_t* manager = [self localModels];
+        if (manager) ascolto_local_models_download(manager, ASCOLTO_LIVE_REFINER_MODEL);
+    }
+    ascolto_local_models_snapshot_t snapshot; ascolto_local_models_snapshot([self localModels], &snapshot);
+    NSData* fixture = _options()[@"localModelsFixture"];
+    if (fixture.length == sizeof(snapshot)) memcpy(&snapshot, fixture.bytes, sizeof(snapshot));
+    [self refreshLiveCorrectionRowWithSnapshot:&snapshot];
+}
+
 - (void)buildTranscription {
     NSDictionary* values = _options();
     NSView* root = [self beginPage:@"Transcription"];
@@ -656,6 +743,8 @@ static const CGFloat MainWidth = 468, SideWidth = 256, CardPad = 20;
     NSTextField* modelSub = nil;
     y = [self transcriptionRow:ASTR(@"Model in use") note:modelSubtitle detail:&modelSub control:changeBtn in:card1 y:y];
     _currentModelSub = modelSub;
+    [self rowRuleIn:card1 y:y];
+    y = [self liveCorrectionRowIn:card1 y:&y snapshot:&snapshot];
     [self rowRuleIn:card1 y:y];
 
     NSPopUpButton* langPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 196, 28) pullsDown:NO];

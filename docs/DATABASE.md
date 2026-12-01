@@ -22,7 +22,9 @@ A `bootstrap_state` marker distinguishes adoption from defaults created by an AI
 worker. Later native saves update SQLite, leaving imported JSON/INI/keyword files
 unchanged. macOS configuration load retires the legacy `cloud_recap` and
 `recap_tts` preferences stored by earlier builds, persisting both as off so no
-upload can continue; every other setting keeps its value. The
+upload can continue; every other setting keeps its value. macOS stores
+`live_correction` (default on) in the same native settings and reads it when a
+live session starts, so a running session keeps the value it started with. The
 `native_settings.local_transcription_model` key stores the next-session local
 engine ID (default `whistle` when absent). It is independent of cloud transcription
 preferences; missing/invalid artifacts never rewrite the selection. Model files

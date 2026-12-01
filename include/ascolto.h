@@ -35,6 +35,7 @@ typedef struct {
     char recap_python[512];        /* Interpreter with scripts/requirements-recap.txt installed */
     bool save_audio;                /* Save compressed stereo .m4a (L=MIC, R=SYS) for reprocessing */
     bool live_translation;          /* Translate completed SYS turns into Italian during the call */
+    bool live_correction;           /* Refine live captions a few seconds later with Whisper turbo */
     char language[16];              /* "auto", "it", "en", "de", "fr", "es", "nl", "pl" */
     uint32_t mic_device_id;         /* 0 = system default input device */
     uint32_t sys_device_id;         /* 0 = auto loopback/virtual device */
@@ -398,6 +399,8 @@ void ascolto_live_app_set_paused(ascolto_live_app_t* app, bool paused);
 void ascolto_live_app_set_auto_trigger(ascolto_live_app_t* app, bool enabled);
 void ascolto_live_app_set_save_audio(ascolto_live_app_t* app, bool enabled);
 void ascolto_live_app_set_live_translation(ascolto_live_app_t* app, bool enabled);
+/* Saves the preference only: a running session keeps the choice it started with. */
+void ascolto_live_app_set_live_correction(ascolto_live_app_t* app, bool enabled);
 void ascolto_live_app_copy_live_state(ascolto_live_app_t* app, ascolto_live_turns_t* turns, char* status, size_t status_cap, bool* active, bool* language_missing);
 void ascolto_live_app_set_cloud_recap(ascolto_live_app_t* app, bool enabled);
 void ascolto_live_app_set_recap_tts(ascolto_live_app_t* app, bool enabled);
