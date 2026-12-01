@@ -1,6 +1,7 @@
 #include "ascolto.h"
 #include "ascolto/filesystem.h"
 #include "ascolto/offline.h"
+#include "live_refiner.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -184,6 +185,12 @@ static void refine_session_close(refine_session_t *session, ascolto_live_turns_t
     pthread_mutex_destroy(&session->app.live_lock);
 }
 
+static bool turns_all_settled(const ascolto_live_turns_t *turns) {
+    for (int index = 0; turns && index < turns->count; index++)
+        if (!turns->turns[index].settled) return false;
+    return true;
+}
+
 static bool next_line(const char *text, size_t *offset, char *line, size_t cap) {
     size_t length = strlen(text);
     if (*offset >= length) return false;
@@ -332,6 +339,7 @@ static void test_refinement_with_fake(ascolto_whistle_t *whistle,
     check(refined_sys > 0, "the system channel's turns become refined");
     check(replaced_text, "a refined turn shows the replacement, not the draft");
     check(mic_drafts, "a silent microphone keeps its drafts");
+    check(turns_all_settled(&refined_turns), "every turn is settled after stop");
     check(md != NULL && strstr(md, "# Live translation"), "Markdown is still written");
     free(jsonl);
     free(md);
@@ -362,6 +370,7 @@ static void test_refinement_with_fake(ascolto_whistle_t *whistle,
     }
     check(sys_turns > 0 && all_draft, "a failed refinement leaves every draft visible");
     check(text_kept, "a failed refinement never removes text");
+    check(turns_all_settled(&failed_turns), "settled turns outlive a failed refinement");
     check(strstr(jsonl, "\"status\":\"failed\"") != NULL, "a failed refinement is recorded");
     check(strstr(jsonl, "\"turns\":[]") != NULL, "a failed refinement replaces no turn");
     check(jsonl_lines_well_formed(jsonl), "failed refinements keep the JSONL well formed");
@@ -402,8 +411,87 @@ static void test_refinement_with_fake(ascolto_whistle_t *whistle,
     free(jsonl);
     free(md);
     check(baseline_drafts > 0, "the baseline still captions");
+    check(turns_all_settled(&baseline_turns), "without a refiner every turn is settled");
     check(delayed_drafts == baseline_drafts,
           "a slow refinement never costs a caption");
+}
+
+/* Opt-in smoke check against the installed turbo model and the real config
+ * directory. It never downloads, selects or removes a model. */
+static void test_real_turbo(ascolto_whistle_t *whistle, const ascolto_audio_buffer_t *audio) {
+    const char *enabled = getenv("ASCOLTO_TEST_REAL_TURBO");
+    if (!enabled || strcmp(enabled, "1")) {
+        printf("[SKIP] real turbo refiner (set ASCOLTO_TEST_REAL_TURBO=1)\n");
+        return;
+    }
+    const char *home = getenv("HOME");
+    char config[1024], database[1024], model_directory[1024];
+    snprintf(config, sizeof(config), "%s/.config/ascolto/config.json", home ? home : "");
+    snprintf(database, sizeof(database), "%s/.config/ascolto/ascolto.sqlite3", home ? home : "");
+    snprintf(model_directory, sizeof(model_directory),
+             "%s/.config/ascolto/local-models/%s", home ? home : "", ASCOLTO_LIVE_REFINER_MODEL);
+    if (!home || access(database, R_OK) || access(model_directory, F_OK)) {
+        printf("[SKIP] real turbo refiner: %s is not installed\n", ASCOLTO_LIVE_REFINER_MODEL);
+        return;
+    }
+    ascolto_local_models_t *models = ascolto_local_models_create(config);
+    if (!models) {
+        check(0, "the real model manager opens");
+        return;
+    }
+    ascolto_local_models_snapshot_t snapshot = {0};
+    for (int attempt = 0; attempt < 6000; attempt++) {
+        ascolto_local_models_snapshot(models, &snapshot);
+        bool scanning = false;
+        for (int index = 1; index < ASCOLTO_LOCAL_MODEL_COUNT; index++)
+            if (snapshot.models[index].state == ASCOLTO_MODEL_CHECKING ||
+                snapshot.models[index].state == ASCOLTO_MODEL_VERIFYING)
+                scanning = true;
+        if (!scanning) break;
+        struct timespec wait = {0, 10000000};
+        nanosleep(&wait, NULL);
+    }
+    bool ready = false;
+    for (int index = 0; index < ASCOLTO_LOCAL_MODEL_COUNT; index++)
+        if (!strcmp(snapshot.models[index].id, ASCOLTO_LIVE_REFINER_MODEL) &&
+            snapshot.models[index].state == ASCOLTO_MODEL_READY)
+            ready = true;
+    if (!ready) {
+        printf("[SKIP] real turbo refiner: model is not ready and verified\n");
+        ascolto_local_models_destroy(models);
+        return;
+    }
+
+    ascolto_live_refiner_context_t *context = ascolto_live_refiner_create(models);
+    const ascolto_live_refiner_t *interface = ascolto_live_refiner_interface(context);
+    refine_session_t session;
+    ascolto_live_turns_t turns = {0};
+    char *jsonl = NULL, *md = NULL;
+    if (!context || !interface || !refine_session_open(&session, whistle, interface)) {
+        check(0, "the real turbo runtime starts");
+        ascolto_live_refiner_destroy(context);
+        ascolto_local_models_destroy(models);
+        return;
+    }
+    printf("[INFO] real turbo refiner on english_sample.wav\n");
+    refine_session_feed(&session, audio, 4, false);
+    refine_session_close(&session, &turns, &jsonl, &md);
+
+    int refined = 0;
+    char line[8192];
+    size_t offset = 0;
+    while (jsonl && next_line(jsonl, &offset, line, sizeof(line))) {
+        if (!strstr(line, "\"event\":\"refined\"")) continue;
+        printf("%s\n", line);
+        refined++;
+    }
+    check(jsonl != NULL, "the real turbo smoke run writes its JSONL");
+    check(refined > 0, "the real turbo refiner records a corrected window");
+    check(turns_all_settled(&turns), "the real turbo run settles every turn at stop");
+    free(jsonl);
+    free(md);
+    ascolto_live_refiner_destroy(context);
+    ascolto_local_models_destroy(models);
 }
 
 int main(void) {
@@ -463,6 +551,7 @@ int main(void) {
 
     /* The same runtime with a fake refinement model in front of it. */
     test_refinement_with_fake(&whistle, &audio);
+    test_real_turbo(&whistle, &audio);
     ascolto_audio_free(&audio);
 
     /* The UI snapshot is a list of turns with stable IDs, not a flat buffer. */

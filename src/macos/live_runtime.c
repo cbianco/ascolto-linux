@@ -105,6 +105,13 @@ static uint32_t append_live_turn(ascolto_live_runtime_t *runtime, bool mic, doub
     uint32_t ordinal = ascolto_live_turns_append(&runtime->app->live_turns,
                                                  mic ? ASCOLTO_CHANNEL_MIC : ASCOLTO_CHANNEL_SYS,
                                                  start_s, end_s, language, source, translation);
+    /* Without a refiner the draft is final as soon as it is shown: today's
+       captions keep the normal colour. */
+    if (ordinal && !runtime->has_refiner) {
+        ascolto_live_turn_t *turn = ascolto_live_turns_find(
+            &runtime->app->live_turns, mic ? ASCOLTO_CHANNEL_MIC : ASCOLTO_CHANNEL_SYS, ordinal);
+        if (turn) turn->settled = true;
+    }
     pthread_mutex_unlock(&runtime->app->live_lock);
     return ordinal;
 }
@@ -331,6 +338,13 @@ static void schedule_refinement(ascolto_live_runtime_t *runtime, ascolto_channel
                                              runtime->final_before_s[index], &window);
     if (planned && window.start_s > runtime->final_before_s[index])
         runtime->final_before_s[index] = window.start_s;
+    /* A turn starting before the watermark is outside every later window: its
+       text is settled, even if the last refinement already replaced it. */
+    for (int position = 0; position < runtime->app->live_turns.count; position++) {
+        ascolto_live_turn_t *turn = &runtime->app->live_turns.turns[position];
+        if ((int)turn->channel == index && turn->start_s < runtime->final_before_s[index])
+            turn->settled = true;
+    }
     pthread_mutex_unlock(&runtime->app->live_lock);
     if (!planned) return;
 
@@ -613,6 +627,9 @@ void ascolto_live_runtime_stop(ascolto_live_runtime_t *runtime) {
     if (runtime->jsonl) fclose(runtime->jsonl);
     if (runtime->md) fclose(runtime->md);
     pthread_mutex_lock(&runtime->app->live_lock);
+    /* The call is over: no window can reach any turn again. */
+    for (int position = 0; position < runtime->app->live_turns.count; position++)
+        runtime->app->live_turns.turns[position].settled = true;
     runtime->app->live_active = false;
     runtime->app->live_language_missing = false;
     snprintf(runtime->app->live_status, sizeof(runtime->app->live_status), "Traduzione live terminata");

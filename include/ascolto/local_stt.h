@@ -58,7 +58,10 @@ typedef struct {
 } ascolto_local_models_snapshot_t;
 typedef struct ascolto_local_models ascolto_local_models_t;
 typedef struct { void *library, *context; const ascolto_stt_api_t *api; char id[40];
-    const ascolto_stt_words_api_t *words; } ascolto_local_stt_t;
+    const ascolto_stt_words_api_t *words;
+    /* A private session never claims the manager's active slot and reports
+       failures only to its caller (live refinement runs beside a job). */
+    bool private_session; } ascolto_local_stt_t;
 ascolto_local_models_t *ascolto_local_models_create(const char *config_path);
 void ascolto_local_models_destroy(ascolto_local_models_t *);
 void ascolto_local_models_snapshot(ascolto_local_models_t *, ascolto_local_models_snapshot_t *);
@@ -74,6 +77,12 @@ int ascolto_local_stt_begin(ascolto_local_models_t *, ascolto_local_stt_t *);
  * The caller owns one session until end; consecutive same-model jobs may reuse
  * it. Missing/checking packages fail explicitly without a model fallback. */
 int ascolto_local_stt_begin_id(ascolto_local_models_t *, ascolto_local_stt_t *, const char *id);
+/* Opens a session beside any normal one, without touching the snapshot: used
+ * by live refinement so the post-call queue is not blocked. The model stays
+ * non-removable until close_private. Failures are written only to error. */
+int ascolto_local_stt_open_private(ascolto_local_models_t *, ascolto_local_stt_t *, const char *id,
+    char *error, size_t error_cap);
+void ascolto_local_stt_close_private(ascolto_local_models_t *, ascolto_local_stt_t *);
 #ifdef ASCOLTO_LOCAL_STT_TEST_MANIFEST
 uint64_t ascolto_local_models_test_hash_count(ascolto_local_models_t *, const char *id);
 int ascolto_local_models_test_first_hash(ascolto_local_models_t *);

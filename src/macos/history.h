@@ -42,6 +42,9 @@
 /* Italian text of the live translation segments whose time overlaps this turn
  * most; empty when the turn has none. */
 @property (nonatomic, copy) NSString* translation;
+/* A live turn whose source text is still a changeable draft: rendered in the
+ * accent colour until it settles or is refined. */
+@property (nonatomic, assign) BOOL draft;
 @end
 
 /* Runs the query on a private serial queue and calls back on the main queue. */

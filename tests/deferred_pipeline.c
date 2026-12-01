@@ -52,6 +52,17 @@ void ascolto_local_models_snapshot(ascolto_local_models_t *models,ascolto_local_
 }
 int ascolto_local_stt_begin(ascolto_local_models_t *models,ascolto_local_stt_t *session) { (void)models;(void)session;begin_calls++;return -1; }
 void ascolto_local_stt_end(ascolto_local_models_t *models,ascolto_local_stt_t *session) { (void)models;(void)session; }
+/* Live refinement is not exercised here: its private model session fails
+ * exactly like the post-call begin stub. */
+int ascolto_local_stt_open_private(ascolto_local_models_t *models,ascolto_local_stt_t *session,const char *id,char *error,size_t error_cap) {
+    (void)models;(void)session;(void)id;if(error&&error_cap)error[0]=0;return -1;
+}
+void ascolto_local_stt_close_private(ascolto_local_models_t *models,ascolto_local_stt_t *session) { (void)models;(void)session; }
+bool ascolto_local_stt_has_words(const ascolto_local_stt_t *session) { (void)session;return false; }
+int ascolto_local_stt_transcribe_words(ascolto_local_models_t *models,ascolto_local_stt_t *session,const float *pcm,int count,const char *language,const char *keywords,ascolto_stt_text_t *out,ascolto_stt_word_t *words,int words_cap,int *word_count) {
+    (void)models;(void)session;(void)pcm;(void)count;(void)language;(void)keywords;(void)out;(void)words;(void)words_cap;
+    if(word_count)*word_count=0;return -1;
+}
 int ascolto_local_stt_transcribe(ascolto_local_models_t *models,ascolto_local_stt_t *session,const float *pcm,int count,const char *language,const char *keywords,ascolto_stt_text_t *out) {
     (void)models;(void)session;(void)language;(void)keywords;
     asr_calls++; if(asr_calls==fail_call)return -1;

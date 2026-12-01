@@ -140,6 +140,9 @@ typedef struct {
     double start_s;
     double end_s;
     ascolto_live_turn_state_t state;
+    /* The text can no longer change: the window has passed its start, the
+       session ended, or no refiner is configured. */
+    bool settled;
     char language[ASCOLTO_LIVE_TURN_LANGUAGE_MAX];
     char text[ASCOLTO_LIVE_TURN_TEXT_MAX];
     char translation[ASCOLTO_LIVE_TURN_TEXT_MAX];

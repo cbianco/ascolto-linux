@@ -19,7 +19,7 @@ LDFLAGS  := vendor/needle/libneedle.a build/echo/libspeexdsp.a -lc++ -lsqlite3 -
 # Keep offline simulation and acoustic fixtures out of the shipped app.
 SESSION_SRCS := src/deferred_store.c src/macos/deferred.c src/local_stt.c src/database.c src/storage.c src/ai_settings.c src/filesystem.c src/diagnostics.c src/config.c src/mic_monitor.c \
                 src/macos/whistle_engine.c src/macos/diarizer.c src/macos/recap.c \
-                src/live_session.c src/live_translation.c src/macos/live_runtime.c src/macos/translation.c src/macos/transcript.c src/capture_buffer.c src/audio_processing.c src/echo.c
+                src/live_session.c src/live_translation.c src/macos/live_runtime.c src/macos/live_refiner.c src/macos/translation.c src/macos/transcript.c src/capture_buffer.c src/audio_processing.c src/echo.c
 CAPTURE_SRCS := src/capture_macos.c
 OFFLINE_SRCS := src/wav_audio.c tests/capture_buffer_verify.c src/simulated_monitor.c src/vad.c src/session.c src/room_bench.c
 APP_SRCS := src/macos/retranscribe.c $(SESSION_SRCS) $(CAPTURE_SRCS) src/macos/control.m src/macos/settings.m src/macos/activity.m src/macos/theme.m src/macos/strings.m src/macos/history.m src/macos/calls.m src/macos/player.m src/macos/live_panel.m src/macos/live_text.m src/macos/onboarding.m src/menubar_macos.m src/app_main.c
@@ -291,9 +291,9 @@ $(BIN_DIR)/ascolto-deferred-worker-test: $(DEFERRED_STORE_TEST_SRCS) src/macos/d
 	@mkdir -p $(BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -O2 -Iinclude $(DEFERRED_STORE_TEST_SRCS) src/macos/deferred.c tests/deferred_worker.c -lsqlite3 -lpthread -o $@
 
-$(BIN_DIR)/ascolto-deferred-pipeline-test: $(DEFERRED_STORE_TEST_SRCS) src/config.c src/audio_processing.c src/echo.c src/macos/diarizer.c src/live_session.c src/live_translation.c src/macos/live_runtime.c src/macos/translation.c src/macos/transcript.c tests/deferred_pipeline.c include/ascolto.h include/ascolto/echo.h include/ascolto/deferred_store.h src/database_schema.inc build/echo/libspeexdsp.a
+$(BIN_DIR)/ascolto-deferred-pipeline-test: $(DEFERRED_STORE_TEST_SRCS) src/config.c src/audio_processing.c src/echo.c src/macos/diarizer.c src/live_session.c src/live_translation.c src/macos/live_runtime.c src/macos/live_refiner.c src/macos/translation.c src/macos/transcript.c tests/deferred_pipeline.c include/ascolto.h include/ascolto/echo.h include/ascolto/deferred_store.h src/database_schema.inc build/echo/libspeexdsp.a
 	@mkdir -p $(BIN_DIR)
-	$(CC) -std=c11 -Wall -Wextra -O2 -Iinclude -Ibuild/echo/speexdsp/include -Ibuild/echo/native $(DEFERRED_STORE_TEST_SRCS) src/config.c src/audio_processing.c src/echo.c src/macos/diarizer.c src/live_session.c src/live_translation.c src/macos/live_runtime.c src/macos/translation.c src/macos/transcript.c tests/deferred_pipeline.c build/echo/libspeexdsp.a -lsqlite3 -lpthread -lm -o $@
+	$(CC) -std=c11 -Wall -Wextra -O2 -Iinclude -Ibuild/echo/speexdsp/include -Ibuild/echo/native $(DEFERRED_STORE_TEST_SRCS) src/config.c src/audio_processing.c src/echo.c src/macos/diarizer.c src/live_session.c src/live_translation.c src/macos/live_runtime.c src/macos/live_refiner.c src/macos/translation.c src/macos/transcript.c tests/deferred_pipeline.c build/echo/libspeexdsp.a -lsqlite3 -lpthread -lm -o $@
 
 .PHONY: test-startup-guard
 test: test-deferred test-startup-guard test-echo

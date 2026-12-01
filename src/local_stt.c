@@ -62,6 +62,8 @@ struct ascolto_local_models {
     int downloading;
     char config[512], directory[768], runtime[1024];
     ascolto_local_models_snapshot_t snapshot;
+    /* Private sessions (live refinement) in use per model, outside active. */
+    int private_users[ASCOLTO_LOCAL_MODEL_COUNT];
     verification_t verified[ASCOLTO_LOCAL_MODEL_COUNT];
 #ifdef ASCOLTO_LOCAL_STT_TEST_MANIFEST
     uint64_t hashes[ASCOLTO_LOCAL_MODEL_COUNT];
@@ -489,7 +491,8 @@ int ascolto_local_models_select(ascolto_local_models_t *m, const char *id) {
 int ascolto_local_models_remove(ascolto_local_models_t *m, const char *id) {
     int i = model_index(id); if (!m || i <= 0) return -1;
     pthread_mutex_lock(&m->operations); pthread_mutex_lock(&m->mutex);
-    bool busy = m->snapshot.models[i].selected || m->snapshot.models[i].active || m->running;
+    bool busy = m->snapshot.models[i].selected || m->snapshot.models[i].active || m->running ||
+                m->private_users[i] > 0;
     pthread_mutex_unlock(&m->mutex);
     if (!busy) invalidate_verification(m, i);
     int rc = busy ? -1 : remove_directory(m, i, false);
@@ -497,37 +500,35 @@ int ascolto_local_models_remove(ascolto_local_models_t *m, const char *id) {
     else report(m, busy ? "Choose another installed model, finish its session and wait for model checks or downloads before removing it." : "Could not remove model files. Check folder permissions.");
     pthread_mutex_unlock(&m->operations); return rc;
 }
-static int begin_model(ascolto_local_models_t *m, ascolto_local_stt_t *session, const char *id, bool selected) {
-    if (!m || !session) return -1;
-    pthread_mutex_lock(&m->operations);
-    pthread_mutex_lock(&m->mutex); int i = model_index(selected ? m->snapshot.selected : id);
-    bool ready = i == 0 || (i > 0 && m->snapshot.models[i].state == ASCOLTO_MODEL_READY);
-    bool checking = i > 0 && (m->snapshot.models[i].state == ASCOLTO_MODEL_CHECKING || m->snapshot.models[i].state == ASCOLTO_MODEL_VERIFYING);
-    bool busy = m->snapshot.active[0] != 0;
-    pthread_mutex_unlock(&m->mutex);
-    if (!ready || busy) {
-        report(m, busy ? "A transcription session is already active." : checking ?
-            (selected ? checking_message : "Requested model is still being checked. Wait for verification to finish.") :
-            (selected ? "Selected model is unavailable. Retry download or choose Whistle explicitly." :
-                "Requested model is unavailable. Restore this model before retrying the job."));
-        pthread_mutex_unlock(&m->operations); return -1;
-    }
+/* Verification and loading shared by normal and private sessions. `announce`
+   keeps begin_model's snapshot updates byte for byte; a private open writes its
+   failure only to the caller's error buffer and never touches the snapshot. */
+static int load_model(ascolto_local_models_t *m, ascolto_local_stt_t *session, int i, bool selected,
+                      bool announce, char *failure, size_t failure_cap) {
+    if (failure && failure_cap) failure[0] = 0;
     memset(session, 0, sizeof(*session));
     char error[256] = {0};
     if (i) {
-        pthread_mutex_lock(&m->mutex); snprintf(m->snapshot.loading, sizeof(m->snapshot.loading), "%s", ids[i]);
-        snprintf(m->snapshot.models[i].message, sizeof(m->snapshot.models[i].message), "Checking model before starting…");
-        ++m->snapshot.revision; pthread_mutex_unlock(&m->mutex);
+        if (announce) {
+            pthread_mutex_lock(&m->mutex); snprintf(m->snapshot.loading, sizeof(m->snapshot.loading), "%s", ids[i]);
+            snprintf(m->snapshot.models[i].message, sizeof(m->snapshot.models[i].message), "Checking model before starting…");
+            ++m->snapshot.revision; pthread_mutex_unlock(&m->mutex);
+        }
         verified_package_t verified = {.directory = -1};
         if (verify_installed(m, i, &verified)) {
-            state(m, i, ASCOLTO_MODEL_ERROR, "Model files are missing or corrupt. Retry download or choose Whistle.");
-            report(m, selected ? "Selected model failed verification. Session was not started." :
-                "Requested model failed verification. Job was not started.");
-            pthread_mutex_lock(&m->mutex); m->snapshot.loading[0] = 0; ++m->snapshot.revision; pthread_mutex_unlock(&m->mutex);
-            pthread_mutex_unlock(&m->operations); return -1;
+            const char *message = selected ? "Selected model failed verification. Session was not started." :
+                "Requested model failed verification. Job was not started.";
+            if (announce) {
+                state(m, i, ASCOLTO_MODEL_ERROR, "Model files are missing or corrupt. Retry download or choose Whistle.");
+                report(m, message);
+                pthread_mutex_lock(&m->mutex); m->snapshot.loading[0] = 0; ++m->snapshot.revision; pthread_mutex_unlock(&m->mutex);
+            } else if (failure && failure_cap) snprintf(failure, failure_cap, "%s", message);
+            return -1;
         }
-        pthread_mutex_lock(&m->mutex); snprintf(m->snapshot.models[i].message, sizeof(m->snapshot.models[i].message), "Loading model…");
-        ++m->snapshot.revision; pthread_mutex_unlock(&m->mutex);
+        if (announce) {
+            pthread_mutex_lock(&m->mutex); snprintf(m->snapshot.models[i].message, sizeof(m->snapshot.models[i].message), "Loading model…");
+            ++m->snapshot.revision; pthread_mutex_unlock(&m->mutex);
+        }
         char path[1280], directory[1024]; runtime_path(m, i, path, sizeof(path));
         /* RTLD_LOCAL plus hidden, statically linked runtime symbols prevent ggml interposition. */
         session->library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
@@ -544,22 +545,46 @@ static int begin_model(ascolto_local_models_t *m, ascolto_local_stt_t *session, 
         if (!unchanged_package(m, i, &verified)) {
             invalidate_verification(m, i);
             if (session->context) { session->api->destroy(session->context); session->context = NULL; }
-            state(m, i, ASCOLTO_MODEL_ERROR, "Model files changed while loading. Retry download or choose Whistle.");
+            if (announce) state(m, i, ASCOLTO_MODEL_ERROR, "Model files changed while loading. Retry download or choose Whistle.");
             snprintf(error, sizeof(error), "%s model changed while loading. %s was not started.",
                 selected ? "Selected" : "Requested", selected ? "Session" : "Job");
         }
         close_verified(&verified);
         if (!session->context) {
             if (session->library) dlclose(session->library); memset(session, 0, sizeof(*session));
-            report(m, error[0] ? error : (selected ?
+            const char *message = error[0] ? error : (selected ?
                 "Selected native runtime is incompatible or unavailable. Reinstall this build or choose Whistle." :
-                "Requested native runtime is incompatible or unavailable. Reinstall this build before retrying the job."));
-            pthread_mutex_lock(&m->mutex); m->snapshot.loading[0] = 0; ++m->snapshot.revision; pthread_mutex_unlock(&m->mutex);
-            pthread_mutex_unlock(&m->operations); return -1;
+                "Requested native runtime is incompatible or unavailable. Reinstall this build before retrying the job.");
+            if (announce) {
+                report(m, message);
+                pthread_mutex_lock(&m->mutex); m->snapshot.loading[0] = 0; ++m->snapshot.revision; pthread_mutex_unlock(&m->mutex);
+            } else if (failure && failure_cap) snprintf(failure, failure_cap, "%s", message);
+            return -1;
         }
-        state(m, i, ASCOLTO_MODEL_READY, "Downloaded · verified");
+        if (announce) state(m, i, ASCOLTO_MODEL_READY, "Downloaded · verified");
     }
     snprintf(session->id, sizeof(session->id), "%s", ids[i]);
+    return 0;
+}
+static int begin_model(ascolto_local_models_t *m, ascolto_local_stt_t *session, const char *id, bool selected) {
+    if (!m || !session) return -1;
+    pthread_mutex_lock(&m->operations);
+    pthread_mutex_lock(&m->mutex); int i = model_index(selected ? m->snapshot.selected : id);
+    bool ready = i == 0 || (i > 0 && m->snapshot.models[i].state == ASCOLTO_MODEL_READY);
+    bool checking = i > 0 && (m->snapshot.models[i].state == ASCOLTO_MODEL_CHECKING || m->snapshot.models[i].state == ASCOLTO_MODEL_VERIFYING);
+    bool busy = m->snapshot.active[0] != 0;
+    pthread_mutex_unlock(&m->mutex);
+    if (!ready || busy) {
+        report(m, busy ? "A transcription session is already active." : checking ?
+            (selected ? checking_message : "Requested model is still being checked. Wait for verification to finish.") :
+            (selected ? "Selected model is unavailable. Retry download or choose Whistle explicitly." :
+                "Requested model is unavailable. Restore this model before retrying the job."));
+        pthread_mutex_unlock(&m->operations); return -1;
+    }
+    char failure[256];
+    if (load_model(m, session, i, selected, true, failure, sizeof(failure))) {
+        pthread_mutex_unlock(&m->operations); return -1;
+    }
     pthread_mutex_lock(&m->mutex); snprintf(m->snapshot.active, sizeof(m->snapshot.active), "%s", ids[i]);
     m->snapshot.loading[0] = 0;
     m->snapshot.models[i].active = true; m->snapshot.error[0] = 0; ++m->snapshot.revision; pthread_mutex_unlock(&m->mutex);
@@ -570,6 +595,46 @@ int ascolto_local_stt_begin(ascolto_local_models_t *m, ascolto_local_stt_t *sess
 }
 int ascolto_local_stt_begin_id(ascolto_local_models_t *m, ascolto_local_stt_t *session, const char *id) {
     return begin_model(m, session, id, false);
+}
+int ascolto_local_stt_open_private(ascolto_local_models_t *m, ascolto_local_stt_t *session,
+                                  const char *id, char *error, size_t error_cap) {
+    if (error && error_cap) error[0] = 0;
+    if (!m || !session) {
+        if (error && error_cap) snprintf(error, error_cap, "A private transcription session could not start.");
+        return -1;
+    }
+    pthread_mutex_lock(&m->operations);
+    pthread_mutex_lock(&m->mutex);
+    int i = model_index(id);
+    bool ready = i == 0 || (i > 0 && m->snapshot.models[i].state == ASCOLTO_MODEL_READY);
+    bool checking = i > 0 && (m->snapshot.models[i].state == ASCOLTO_MODEL_CHECKING || m->snapshot.models[i].state == ASCOLTO_MODEL_VERIFYING);
+    pthread_mutex_unlock(&m->mutex);
+    if (!ready) {
+        if (error && error_cap) snprintf(error, error_cap, "%s", checking ?
+            "Requested model is still being checked. Wait for verification to finish." :
+            "Requested model is unavailable. Restore this model before retrying the job.");
+        pthread_mutex_unlock(&m->operations); return -1;
+    }
+    if (load_model(m, session, i, false, false, error, error_cap)) {
+        pthread_mutex_unlock(&m->operations); return -1;
+    }
+    session->private_session = true;
+    pthread_mutex_lock(&m->mutex); ++m->private_users[i]; pthread_mutex_unlock(&m->mutex);
+    pthread_mutex_unlock(&m->operations); return 0;
+}
+void ascolto_local_stt_close_private(ascolto_local_models_t *m, ascolto_local_stt_t *session) {
+    if (!m || !session || !session->private_session || !session->id[0]) return;
+    pthread_mutex_lock(&m->operations);
+    int i = model_index(session->id);
+    if (session->context) session->api->destroy(session->context);
+    if (session->library) dlclose(session->library);
+    memset(session, 0, sizeof(*session));
+    if (i >= 0) {
+        pthread_mutex_lock(&m->mutex);
+        if (m->private_users[i] > 0) --m->private_users[i];
+        pthread_mutex_unlock(&m->mutex);
+    }
+    pthread_mutex_unlock(&m->operations);
 }
 #ifdef ASCOLTO_LOCAL_STT_TEST_MANIFEST
 uint64_t ascolto_local_models_test_hash_count(ascolto_local_models_t *m, const char *id) {
@@ -593,7 +658,7 @@ int ascolto_local_stt_transcribe(ascolto_local_models_t *m, ascolto_local_stt_t 
     if (!s || !s->context || !out || !pcm || n <= 0) return -1;
     char error[256] = {0}; memset(out, 0, sizeof(*out));
     int rc = s->api->transcribe(s->context, pcm, n, lang, keywords, out, error, sizeof(error));
-    if (rc) report(m, error[0] ? error : "Local transcription failed. Finish this session, then retry or choose Whistle.");
+    if (rc && !s->private_session) report(m, error[0] ? error : "Local transcription failed. Finish this session, then retry or choose Whistle.");
     return rc;
 }
 bool ascolto_local_stt_has_words(const ascolto_local_stt_t *s) {
@@ -604,13 +669,14 @@ int ascolto_local_stt_transcribe_words(ascolto_local_models_t *m, ascolto_local_
     if (word_count) *word_count = 0;
     if (!s || !s->context || !out || !pcm || n <= 0) return -1;
     if (!s->words || !s->words->transcribe_words) {
-        report(m, "The loaded local model cannot provide word timings. Choose a model that supports them.");
+        if (!s->private_session)
+            report(m, "The loaded local model cannot provide word timings. Choose a model that supports them.");
         return -1;
     }
     char error[256] = {0}; memset(out, 0, sizeof(*out));
     int count = 0;
     int rc = s->words->transcribe_words(s->context, pcm, n, lang, keywords, out, words, words_cap, &count, error, sizeof(error));
-    if (rc) report(m, error[0] ? error : "Local transcription failed. Finish this session, then retry or choose Whistle.");
+    if (rc) { if (!s->private_session) report(m, error[0] ? error : "Local transcription failed. Finish this session, then retry or choose Whistle."); }
     else if (word_count) *word_count = count;
     return rc;
 }

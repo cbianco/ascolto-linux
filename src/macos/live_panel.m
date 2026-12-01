@@ -1108,6 +1108,13 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
 
     NSString* unavailable = ASTR(@"Translation unavailable");
     BOOL translated = live_turn_translated(turn, _languageMissing);
+    /* The source text of a draft that can still change is the accent; a
+       settled or refined turn keeps the normal label colour. Translation text
+       is never coloured by this rule. */
+    BOOL draft = !turn.refined && !turn.settled;
+    NSColor* sourceColor = draft ? NSColor.controlAccentColor : AscoltoTheme.ink;
+    NSColor* originalColor = draft ? NSColor.controlAccentColor : AscoltoTheme.muted;
+    NSColor* primaryColor = translated ? AscoltoTheme.ink : sourceColor;
     NSString* primary = translated ? turn.translation : turn.original;
     /* Original only is quieter than a translation, as in the design. */
     /* The type follows the turn, not the current pack: a translated turn keeps
@@ -1138,19 +1145,19 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
         }
     }
 
-    NSTextField* main = live_wrapping_label(primary, mainFont, AscoltoTheme.ink);
+    NSTextField* main = live_wrapping_label(primary, mainFont, primaryColor);
     main.identifier = @"livePrimary";
     if (primaryRanges.count)
-        main.attributedStringValue = live_search_attributed(primary, mainFont, AscoltoTheme.ink,
+        main.attributedStringValue = live_search_attributed(primary, mainFont, primaryColor,
                                                             primaryRanges, primaryCurrent);
 
     NSMutableArray<NSView*>* lines = [NSMutableArray arrayWithObjects:head, main, nil];
     if (translated && turn.original.length) {
-        NSTextField* original = live_wrapping_label(turn.original, secondaryFont, AscoltoTheme.muted);
+        NSTextField* original = live_wrapping_label(turn.original, secondaryFont, originalColor);
         original.identifier = @"liveSecondary";
         if (secondaryRanges.count)
             original.attributedStringValue = live_search_attributed(turn.original, secondaryFont,
-                                                                   AscoltoTheme.muted, secondaryRanges,
+                                                                   originalColor, secondaryRanges,
                                                                    secondaryCurrent);
         [lines addObject:original];
     } else if (!translated && !_languageMissing && _translationEnabled) {

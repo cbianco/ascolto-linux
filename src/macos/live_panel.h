@@ -24,8 +24,9 @@ static inline NSInteger AscoltoLivePanelTextSizeIndex(void) {
 }
 
 /* One live turn as the panel and the call detail render it. The stable ID is
- * (channel, ordinal); time is derived from startSeconds, and refined tells a
- * corrected turn from a draft. */
+ * (channel, ordinal); time is derived from startSeconds, refined tells a
+ * corrected turn from a draft, and settled says the draft can no longer
+ * change. */
 @interface AscoltoLiveTurn : NSObject
 @property (nonatomic, assign) NSInteger channel;
 @property (nonatomic, assign) BOOL mic;
@@ -33,6 +34,7 @@ static inline NSInteger AscoltoLivePanelTextSizeIndex(void) {
 @property (nonatomic, assign) double startSeconds;
 @property (nonatomic, assign) double endSeconds;
 @property (nonatomic, assign) BOOL refined;
+@property (nonatomic, assign) BOOL settled;
 @property (nonatomic, copy) NSString* time;
 @property (nonatomic, copy) NSString* speaker;
 @property (nonatomic, copy) NSString* language;

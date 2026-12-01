@@ -325,6 +325,8 @@ typedef struct ascolto_live_app_s {
     pthread_mutex_t live_lock;
     ascolto_live_snapshot_t snapshot;
     struct ascolto_live_runtime *live_runtime;
+    /* Owned alongside live_runtime: the runtime keeps only its interface. */
+    struct ascolto_live_refiner_context *live_refiner;
     bool live_active;
     bool live_language_missing; /* macOS translation pack absent or pair unsupported */
     char live_status[128];

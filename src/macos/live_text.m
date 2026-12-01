@@ -37,6 +37,7 @@ NSArray<AscoltoLiveTurn*>* ascolto_live_turns_to_models(const ascolto_live_turns
         turn.startSeconds = stored->start_s;
         turn.endSeconds = stored->end_s;
         turn.refined = stored->state == ASCOLTO_LIVE_TURN_REFINED;
+        turn.settled = stored->settled;
         turn.time = live_turn_time(stored->start_s);
         turn.speaker = turn.mic ? @"Io" : @"Altri";
         NSString* language = live_text_trimmed(live_stored_text(stored->language));

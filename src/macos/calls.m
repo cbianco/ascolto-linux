@@ -2011,8 +2011,8 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 - (NSString*)liveTranscriptSignatureFor:(NSArray<AscoltoLiveTurn*>*)liveTurns {
     NSMutableString* signature = [NSMutableString string];
     for (AscoltoLiveTurn* turn in liveTurns)
-        [signature appendFormat:@"%ld:%lu|%@|%@\n", (long)turn.channel,
-                                   (unsigned long)turn.ordinal,
+        [signature appendFormat:@"%ld:%lu|%d:%d|%@|%@\n", (long)turn.channel,
+                                   (unsigned long)turn.ordinal, turn.refined, turn.settled,
                                    turn.original ?: @"", turn.translation ?: @""];
     return signature;
 }
@@ -2029,6 +2029,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         turn.endMS = turn.startMS;
         turn.text = live.original;
         turn.translation = live.translation;
+        turn.draft = !live.refined && !live.settled;
         [turns addObject:turn];
     }
     return turns;
@@ -2355,7 +2356,11 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     NSString* bodyText = turn.text;
     if (self.translationMode == 2 && translation.length) bodyText = translation;
     BOOL twoLanguages = self.translationMode == 1 && translation.length;
-    NSTextField* body = [AscoltoTheme label:bodyText font:[AscoltoTheme bodyFont] color:AscoltoTheme.ink];
+    /* The live source text of a draft is the accent; a translation shown in its
+       place keeps the label colour. */
+    BOOL sourceBody = !(self.translationMode == 2 && translation.length);
+    NSColor* bodyColor = live && turn.draft && sourceBody ? NSColor.controlAccentColor : AscoltoTheme.ink;
+    NSTextField* body = [AscoltoTheme label:bodyText font:[AscoltoTheme bodyFont] color:bodyColor];
     body.maximumNumberOfLines = 0;
     body.selectable = YES;
     body.translatesAutoresizingMaskIntoConstraints = NO;

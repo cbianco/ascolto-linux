@@ -458,14 +458,28 @@ static void write_panel_preview(AscoltoLivePanel *live, NSString *directory,
                               properties:@{}] writeToFile:path atomically:YES]);
 }
 
-static void append_live_turn(ascolto_live_app_t *app, int index) {
+static void append_live_turn_state(ascolto_live_app_t *app, int index, bool settled) {
   char original[128], translation[128];
   snprintf(original, sizeof(original), "English sentence %d about the rollback.", index);
   snprintf(translation, sizeof(translation), "Frase italiana %d sul rollback.", index);
   pthread_mutex_lock(&app->live_lock);
-  ascolto_live_turns_append(&app->live_turns, ASCOLTO_CHANNEL_SYS, (double)index,
-                            (double)index + 2.0, "en", original, translation);
+  uint32_t ordinal = ascolto_live_turns_append(&app->live_turns, ASCOLTO_CHANNEL_SYS,
+                                               (double)index, (double)index + 2.0, "en",
+                                               original, translation);
+  ascolto_live_turn_t *turn = ascolto_live_turns_find(&app->live_turns, ASCOLTO_CHANNEL_SYS,
+                                                       ordinal);
+  if (turn) turn->settled = settled;
   pthread_mutex_unlock(&app->live_lock);
+}
+
+/* Fixture turns are final captions; the previews add one draft so both colours
+ * are visible. */
+static void append_live_turn(ascolto_live_app_t *app, int index) {
+  append_live_turn_state(app, index, true);
+}
+
+static void append_draft_live_turn(ascolto_live_app_t *app, int index) {
+  append_live_turn_state(app, index, false);
 }
 
 /* A committed turn in an explicit language: the call detail header names the
@@ -722,7 +736,7 @@ static void verify_recording_card(AscoltoSettingsWindow *mainWindow,
   assert(view_has_text(recordingDetail, @"English sentence 0 about the rollback."));
   assert(view_has_text(recordingDetail, @"Frase italiana 0 sul rollback."));
   assert(view_has_text(recordingDetail, @"English sentence 1 about the rollback."));
-  append_live_turn(app, 2);
+  append_draft_live_turn(app, 2);
   ascolto_live_app_publish_snapshot(app);
   pump_run_loop(1.2);
   assert(view_has_text(recordingDetail, @"English sentence 2 about the rollback."));
@@ -3296,8 +3310,12 @@ static void verify_live_panel(AscoltoMenuController *controller,
   panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
   write_panel_preview(live, previews, @"waiting.png");
 
-  /* Active: a few turns with the last one highlighted, as in the design. */
-  for (int index = 0; index < 3; index++) append_live_turn(app, index);
+  /* Active: a few turns with the last one highlighted and still a draft, as in
+   * the design, so the preview shows both colours. */
+  for (int index = 0; index < 3; index++) {
+    if (index == 2) append_draft_live_turn(app, index);
+    else append_live_turn(app, index);
+  }
   app->session_start_epoch_s = (double)now.tv_sec + (double)now.tv_nsec / 1e9 - 754.0;
   ascolto_live_app_publish_snapshot(app);
   [live refresh];

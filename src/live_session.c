@@ -1,5 +1,6 @@
 #include "ascolto.h"
 #include "macos/transcript.h"
+#include "macos/live_refiner.h"
 #include "ascolto/storage.h"
 #include "ascolto/filesystem.h"
 #include "ascolto/deferred_store.h"
@@ -298,6 +299,43 @@ int ascolto_live_app_init(ascolto_live_app_t* app, ascolto_whistle_t* whistle, c
 
 static void set_paused_unlocked(ascolto_live_app_t* app, bool paused);
 
+/* Live correction is on when its model is installed and verified. Starting is
+ * lazy: the runtime loads it on the refinement thread, not on session start. */
+static bool live_refiner_ready(ascolto_live_app_t* app) {
+    if (!app || !app->local_models) return false;
+    ascolto_local_models_snapshot_t models = {0};
+    ascolto_local_models_snapshot(app->local_models, &models);
+    for (int index = 0; index < ASCOLTO_LOCAL_MODEL_COUNT; ++index)
+        if (!strcmp(models.models[index].id, ASCOLTO_LIVE_REFINER_MODEL) &&
+            models.models[index].state == ASCOLTO_MODEL_READY)
+            return true;
+    return false;
+}
+
+static void start_live_runtime_unlocked(ascolto_live_app_t* app) {
+    if (!app || app->live_runtime) return;
+    ascolto_live_refiner_context_t *refiner = live_refiner_ready(app)
+        ? ascolto_live_refiner_create(app->local_models) : NULL;
+    const ascolto_live_refiner_t *interface = ascolto_live_refiner_interface(refiner);
+    app->live_runtime = interface
+        ? ascolto_live_runtime_start_with_refiner(app, interface)
+        : ascolto_live_runtime_start(app);
+    if (app->live_runtime && interface) app->live_refiner = refiner;
+    else ascolto_live_refiner_destroy(refiner);
+}
+
+/* The runtime stop joins its refinement thread, so the private model session
+ * is closed only after it returns. */
+static void stop_live_runtime_unlocked(ascolto_live_app_t* app) {
+    if (!app) return;
+    if (app->live_runtime) {
+        ascolto_live_runtime_stop(app->live_runtime);
+        app->live_runtime = NULL;
+    }
+    ascolto_live_refiner_destroy(app->live_refiner);
+    app->live_refiner = NULL;
+}
+
 static int start_session_unlocked(ascolto_live_app_t* app, bool is_manual) {
     /* A manual start while the open session is paused resumes that call. */
     if (app->state == ASCOLTO_STATE_RECORDING) {
@@ -331,7 +369,7 @@ static int start_session_unlocked(ascolto_live_app_t* app, bool is_manual) {
     pthread_mutex_unlock(&app->live_lock);
     /* The live transcript starts with the call; translation stays off until the
        user asks for it, so the panel shows text without sending it anywhere. */
-    if (!app->live_runtime) app->live_runtime = ascolto_live_runtime_start(app);
+    start_live_runtime_unlocked(app);
     ascolto_diarizer_init(&app->diarizer, app->config.diarizer_threshold);
     ascolto_audio_chunker_reset(&app->mic_chunks);
     ascolto_audio_chunker_reset(&app->sys_chunks);
@@ -368,10 +406,7 @@ static int stop_session_unlocked(ascolto_live_app_t* app) {
         ascolto_audio_chunker_flush(&app->mic_chunks, on_audio_chunk, app);
     }
 
-    if (app->live_runtime) {
-        ascolto_live_runtime_stop(app->live_runtime);
-        app->live_runtime = NULL;
-    }
+    stop_live_runtime_unlocked(app);
     double elapsed = (double)(app->mic_chunks.total_samples_processed > app->sys_chunks.total_samples_processed ? app->mic_chunks.total_samples_processed : app->sys_chunks.total_samples_processed) / ASCOLTO_SAMPLE_RATE;
 
     ascolto_transcript_close(app, elapsed);
@@ -543,7 +578,6 @@ void ascolto_live_app_set_diarizer_threshold(ascolto_live_app_t* app, float thre
 
 void ascolto_live_app_set_live_translation(ascolto_live_app_t* app, bool enabled) {
     if (!app) return;
-    ascolto_live_runtime_t* stopped = NULL;
     pthread_mutex_lock(&app->lock);
     ascolto_config_t previous = app->config;
     app->config.live_translation = enabled;
@@ -555,12 +589,11 @@ void ascolto_live_app_set_live_translation(ascolto_live_app_t* app, bool enabled
         /* The runtime already owns the captions: only translation changes. */
         ascolto_live_runtime_set_translation(app->live_runtime, enabled);
     } else if (enabled && app->state == ASCOLTO_STATE_RECORDING) {
-        app->live_runtime = ascolto_live_runtime_start(app);
+        start_live_runtime_unlocked(app);
     }
     /* The transcript runtime stays attached while the call is open: turning
        translation off only stops the translation, never the captions. */
     pthread_mutex_unlock(&app->lock);
-    if (stopped) ascolto_live_runtime_stop(stopped);
 }
 
 void ascolto_live_app_copy_live_state(ascolto_live_app_t* app, ascolto_live_turns_t* turns,
@@ -715,10 +748,7 @@ void ascolto_live_app_free(ascolto_live_app_t* app) {
     ascolto_audio_chunker_free(&app->mic_chunks);
     ascolto_audio_chunker_free(&app->sys_chunks);
     pthread_mutex_unlock(&app->lock);
-    if (app->live_runtime) {
-        ascolto_live_runtime_stop(app->live_runtime);
-        app->live_runtime = NULL;
-    }
+    stop_live_runtime_unlocked(app);
     pthread_mutex_destroy(&app->asr_lock);
     pthread_mutex_destroy(&app->live_lock);
     pthread_mutex_destroy(&app->lock);
