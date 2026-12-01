@@ -28,7 +28,27 @@ static char *read_file(const char *path) {
     return data;
 }
 
+static void verify_keyword_merge(void) {
+    char buffer[64];
+    snprintf(buffer, sizeof(buffer), "PipeWire");
+    ascolto_keywords_append_attendees(buffer, sizeof(buffer), "");
+    check(!strcmp(buffer, "PipeWire"), "empty attendees keep the keywords");
+    ascolto_keywords_append_attendees(buffer, sizeof(buffer), NULL);
+    check(!strcmp(buffer, "PipeWire"), "missing attendees keep the keywords");
+    buffer[0] = 0;
+    ascolto_keywords_append_attendees(buffer, sizeof(buffer), "Giulia Bianchi,Acme Robotics");
+    check(!strcmp(buffer, "Giulia Bianchi\nAcme Robotics"), "attendees alone start a line list");
+    snprintf(buffer, sizeof(buffer), "PipeWire");
+    ascolto_keywords_append_attendees(buffer, sizeof(buffer), "Giulia Bianchi,Acme Robotics");
+    check(!strcmp(buffer, "PipeWire\nGiulia Bianchi\nAcme Robotics"), "attendees follow the keywords");
+    char tiny[12];
+    snprintf(tiny, sizeof(tiny), "PipeWire");
+    ascolto_keywords_append_attendees(tiny, sizeof(tiny), "Giulia Bianchi,Acme Robotics");
+    check(!strcmp(tiny, "PipeWire\nGi"), "a tiny buffer truncates without overflowing");
+}
+
 int main(void) {
+    verify_keyword_merge();
     char directory[] = "/tmp/ascolto-live-runtime-XXXXXX";
     if (!mkdtemp(directory)) { perror("mkdtemp"); return 1; }
     ascolto_mkdir_p(directory);
@@ -42,7 +62,14 @@ int main(void) {
     snprintf(config.config_path, sizeof(config.config_path), "%s/config.json", directory);
     snprintf(config.output_dir, sizeof(config.output_dir), "%s", directory);
     snprintf(config.language, sizeof(config.language), "en");
+    config.live_translation = true;
     check(ascolto_config_save(&config, NULL) == 0, "temporary config saves");
+    ascolto_db_t *database = NULL;
+    check(ascolto_storage_open(config.config_path, &database) == 0, "temporary database opens");
+    if (database) {
+        check(ascolto_storage_set_keywords(database, "PipeWire") == 0, "saved keyword stores");
+        ascolto_db_close(database);
+    }
 
     ascolto_live_app_t app = {0};
     pthread_mutex_init(&app.asr_lock, NULL);
@@ -50,10 +77,18 @@ int main(void) {
     app.whistle = &whistle;
     app.config = config;
     snprintf(app.files.md_path, sizeof(app.files.md_path), "%s/transcript.md", directory);
+    snprintf(app.call_meta.calendar_attendees, sizeof(app.call_meta.calendar_attendees), "%s",
+             "Giulia Bianchi,Acme Robotics");
 
     ascolto_live_runtime_t *runtime = ascolto_live_runtime_start(&app);
     check(runtime != NULL, "live runtime starts");
     if (!runtime) return 1;
+    const char *live_keywords = ascolto_live_runtime_keywords(runtime);
+    check(strstr(live_keywords, "PipeWire") != NULL, "live Whistle receives the saved keyword");
+    check(strstr(live_keywords, "\nGiulia Bianchi\n") != NULL &&
+          strstr(live_keywords, "\nAcme Robotics") != NULL,
+          "live Whistle receives the attendees on separate lines");
+    check(!ascolto_live_runtime_keywords(NULL)[0], "keywords are empty without a runtime");
 
     ascolto_audio_buffer_t audio = {0};
     check(ascolto_wav_load("tests/fixtures/english_sample.wav", &audio) == 0,
@@ -62,7 +97,7 @@ int main(void) {
     for (int position = 0; position < audio.num_samples; position += 320) {
         int count = audio.num_samples - position;
         if (count > 320) count = 320;
-        ascolto_live_runtime_feed(runtime, audio.samples + position, count);
+        ascolto_live_runtime_feed(runtime, ASCOLTO_CHANNEL_SYS, audio.samples + position, count);
     }
     ascolto_live_runtime_stop(runtime);
     ascolto_audio_free(&audio);

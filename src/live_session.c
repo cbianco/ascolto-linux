@@ -199,15 +199,7 @@ static void on_audio_chunk(ascolto_channel_t channel, const float *pcm,
     char kw_buf[4096];
     if (!r) {
         ascolto_config_load_keywords(&app->config, kw_buf, sizeof(kw_buf));
-        if (app->call_meta.calendar_attendees[0]) {
-            size_t len = strlen(kw_buf);
-            if (len + 2 < sizeof(kw_buf)) {
-                if (len > 0) kw_buf[len++] = '\n';
-                for (const char *p = app->call_meta.calendar_attendees; *p && len + 1 < sizeof(kw_buf); p++)
-                    kw_buf[len++] = *p == ',' ? '\n' : *p;
-                kw_buf[len] = 0;
-            }
-        }
+        ascolto_keywords_append_attendees(kw_buf, sizeof(kw_buf), app->call_meta.calendar_attendees);
     }
     const char *keywords = r ? r->job->keywords : kw_buf;
     deferred_checkpoint_t checkpoint = {0};

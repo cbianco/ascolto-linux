@@ -243,6 +243,8 @@ ascolto_live_runtime_t *ascolto_live_runtime_start(ascolto_live_app_t *app) {
     snprintf(runtime->language, sizeof(runtime->language), "%s",
              app->config.language[0] ? app->config.language : "auto");
     ascolto_config_load_keywords(&app->config, runtime->keywords, sizeof(runtime->keywords));
+    ascolto_keywords_append_attendees(runtime->keywords, sizeof(runtime->keywords),
+                                      app->call_meta.calendar_attendees);
     char parent[512];
     snprintf(parent, sizeof(parent), "%s", app->files.md_path);
     char *slash = strrchr(parent, '/');
@@ -320,6 +322,10 @@ void ascolto_live_runtime_set_translation(ascolto_live_runtime_t *runtime, bool 
     set_status(runtime, enabled && runtime->translator ? "Traduzione live attiva"
                                                        : enabled ? "Motore di traduzione non disponibile"
                                                                  : "Trascrizione live attiva");
+}
+
+const char *ascolto_live_runtime_keywords(const ascolto_live_runtime_t *runtime) {
+    return runtime ? runtime->keywords : "";
 }
 
 void ascolto_live_runtime_feed(ascolto_live_runtime_t *runtime, ascolto_channel_t channel,

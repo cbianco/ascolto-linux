@@ -150,3 +150,22 @@ int ascolto_config_load_keywords(const ascolto_config_t *cfg, char *out,
   ascolto_db_close(db);
   return rc ? -1 : (int)strlen(out);
 }
+
+void ascolto_keywords_append_attendees(char *keywords, size_t cap,
+                                       const char *attendees) {
+  if (!keywords || !cap)
+    return;
+  size_t used = 0;
+  while (used + 1 < cap && keywords[used])
+    used++;
+  keywords[used] = 0;
+  if (!attendees || !attendees[0])
+    return;
+  if (used + 2 >= cap)
+    return;
+  if (used)
+    keywords[used++] = '\n';
+  for (const char *p = attendees; *p && used + 1 < cap; p++)
+    keywords[used++] = *p == ',' ? '\n' : *p;
+  keywords[used] = 0;
+}

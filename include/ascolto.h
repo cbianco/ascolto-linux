@@ -49,6 +49,9 @@ int ascolto_config_load(ascolto_config_t* cfg, const char* path_override);
 int ascolto_config_save(const ascolto_config_t* cfg, const char* path_override);
 /* Reads keywords file into a newline-separated buffer suitable for Whistle */
 int ascolto_config_load_keywords(const ascolto_config_t* cfg, char* out_buf, size_t out_cap);
+/* Appends comma-separated attendees as newline-separated keywords; leaves the
+   keywords untouched when there are none */
+void ascolto_keywords_append_attendees(char* keywords, size_t cap, const char* attendees);
 
 /* --------------------------------------------------------------------------
  * Microphone Activity Monitor (CoreAudio + Simulated Backend)
@@ -424,6 +427,8 @@ void ascolto_live_runtime_stop(ascolto_live_runtime_t* runtime);
 void ascolto_live_runtime_set_translation(struct ascolto_live_runtime* runtime, bool enabled);
 void ascolto_live_runtime_feed(ascolto_live_runtime_t* runtime, ascolto_channel_t channel,
                                const float* samples, int count);
+/* The keyword prompt this runtime passes to Whistle; empty when there is none. */
+const char* ascolto_live_runtime_keywords(const ascolto_live_runtime_t* runtime);
 
 /* --------------------------------------------------------------------------
  * Real-Time macOS Audio Capture Engine (AudioQueue / CoreAudio)

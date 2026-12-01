@@ -127,12 +127,8 @@ int ascolto_transcript_open(ascolto_live_app_t *app, bool manual) {
   }
   if (app->deferred_worker) {
     /* Freeze interpretation and output preferences before the first captured frame. */
-    size_t used = strlen(keywords);
-    for (const char *p = app->call_meta.calendar_attendees; *p && used + 2 < sizeof(keywords); p++) {
-      if (p == app->call_meta.calendar_attendees && used) keywords[used++] = '\n';
-      keywords[used++] = *p == ',' ? '\n' : *p;
-    }
-    keywords[used] = 0;
+    ascolto_keywords_append_attendees(keywords, sizeof(keywords),
+                                      app->call_meta.calendar_attendees);
     metadata = session_metadata(app, manual, -1);
     ascolto_deferred_store_t *store = NULL;
     rc = metadata ? ascolto_deferred_store_open(app->config.config_path, &store) : SQLITE_NOMEM;
