@@ -30,6 +30,17 @@ typedef struct {
     const char *backend;
 } ascolto_stt_api_t;
 typedef const ascolto_stt_api_t *(*ascolto_stt_entry_t)(void);
+/* Optional word-level timings, relative to the start of the PCM passed in. text is
+ * UTF-8 with its leading space as the decoder emits it, truncated at a boundary. */
+typedef struct { float start_s, end_s; char text[48]; } ascolto_stt_word_t;
+#define ASCOLTO_STT_WORDS_ABI 1
+/* Optional versioned entry point: adapters that cannot time words omit it. */
+typedef struct {
+    unsigned abi;
+    int (*transcribe_words)(void *ctx, const float *pcm, int n, const char *language, const char *prompt,
+        ascolto_stt_text_t *out, ascolto_stt_word_t *words, int words_cap, int *word_count, char *error, size_t cap);
+} ascolto_stt_words_api_t;
+typedef const ascolto_stt_words_api_t *(*ascolto_stt_words_entry_t)(void);
 typedef enum { ASCOLTO_MODEL_INCLUDED, ASCOLTO_MODEL_MISSING, ASCOLTO_MODEL_CHECKING,
     ASCOLTO_MODEL_DOWNLOADING, ASCOLTO_MODEL_VERIFYING, ASCOLTO_MODEL_READY,
     ASCOLTO_MODEL_ERROR, ASCOLTO_MODEL_UNSUPPORTED } ascolto_model_state_t;
@@ -46,7 +57,8 @@ typedef struct {
     char selected[40], active[40], loading[40], error[256];
 } ascolto_local_models_snapshot_t;
 typedef struct ascolto_local_models ascolto_local_models_t;
-typedef struct { void *library, *context; const ascolto_stt_api_t *api; char id[40]; } ascolto_local_stt_t;
+typedef struct { void *library, *context; const ascolto_stt_api_t *api; char id[40];
+    const ascolto_stt_words_api_t *words; } ascolto_local_stt_t;
 ascolto_local_models_t *ascolto_local_models_create(const char *config_path);
 void ascolto_local_models_destroy(ascolto_local_models_t *);
 void ascolto_local_models_snapshot(ascolto_local_models_t *, ascolto_local_models_snapshot_t *);
@@ -69,6 +81,11 @@ int ascolto_local_models_test_first_hash(ascolto_local_models_t *);
 void ascolto_local_stt_end(ascolto_local_models_t *, ascolto_local_stt_t *);
 int ascolto_local_stt_transcribe(ascolto_local_models_t *, ascolto_local_stt_t *, const float *, int,
     const char *language, const char *keywords, ascolto_stt_text_t *);
+/* False when the loaded adapter has no words API; transcribe_words then fails. */
+bool ascolto_local_stt_has_words(const ascolto_local_stt_t *);
+int ascolto_local_stt_transcribe_words(ascolto_local_models_t *, ascolto_local_stt_t *, const float *, int,
+    const char *language, const char *keywords, ascolto_stt_text_t *,
+    ascolto_stt_word_t *words, int words_cap, int *word_count);
 #ifdef __cplusplus
 }
 #endif

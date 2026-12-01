@@ -533,6 +533,9 @@ static int begin_model(ascolto_local_models_t *m, ascolto_local_stt_t *session, 
         session->library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
         ascolto_stt_entry_t entry = session->library ? (ascolto_stt_entry_t)dlsym(session->library, "ascolto_stt_get_api") : NULL;
         session->api = entry ? entry() : NULL;
+        ascolto_stt_words_entry_t words_entry = session->library ? (ascolto_stt_words_entry_t)dlsym(session->library, "ascolto_stt_get_words_api") : NULL;
+        session->words = words_entry ? words_entry() : NULL;
+        if (session->words && (session->words->abi != ASCOLTO_STT_WORDS_ABI || !session->words->transcribe_words)) session->words = NULL;
         if (session->api && session->api->abi == ASCOLTO_STT_ABI && session->api->load && session->api->transcribe && session->api->destroy) {
             model_directory(m, i, false, directory, sizeof(directory));
             if (i < 3) snprintf(path, sizeof(path), "%s/%s", directory, packages[i].files[0].name); else snprintf(path, sizeof(path), "%s", directory);
@@ -591,5 +594,23 @@ int ascolto_local_stt_transcribe(ascolto_local_models_t *m, ascolto_local_stt_t 
     char error[256] = {0}; memset(out, 0, sizeof(*out));
     int rc = s->api->transcribe(s->context, pcm, n, lang, keywords, out, error, sizeof(error));
     if (rc) report(m, error[0] ? error : "Local transcription failed. Finish this session, then retry or choose Whistle.");
+    return rc;
+}
+bool ascolto_local_stt_has_words(const ascolto_local_stt_t *s) {
+    return s && s->context && s->words && s->words->transcribe_words;
+}
+int ascolto_local_stt_transcribe_words(ascolto_local_models_t *m, ascolto_local_stt_t *s, const float *pcm, int n, const char *lang, const char *keywords,
+    ascolto_stt_text_t *out, ascolto_stt_word_t *words, int words_cap, int *word_count) {
+    if (word_count) *word_count = 0;
+    if (!s || !s->context || !out || !pcm || n <= 0) return -1;
+    if (!s->words || !s->words->transcribe_words) {
+        report(m, "The loaded local model cannot provide word timings. Choose a model that supports them.");
+        return -1;
+    }
+    char error[256] = {0}; memset(out, 0, sizeof(*out));
+    int count = 0;
+    int rc = s->words->transcribe_words(s->context, pcm, n, lang, keywords, out, words, words_cap, &count, error, sizeof(error));
+    if (rc) report(m, error[0] ? error : "Local transcription failed. Finish this session, then retry or choose Whistle.");
+    else if (word_count) *word_count = count;
     return rc;
 }
