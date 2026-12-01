@@ -47,6 +47,365 @@ static void verify_keyword_merge(void) {
     check(!strcmp(tiny, "PipeWire\nGi"), "a tiny buffer truncates without overflowing");
 }
 
+/* --------------------------------------------------------------------------
+ * Sliding-window refinement, driven through the live runtime with a fake model.
+ * -------------------------------------------------------------------------- */
+
+typedef struct {
+    int calls;
+    int delay_us;
+    bool fail;
+    double last_start_s;
+    int last_count;
+} fake_refiner_t;
+
+/* One word every 0.5 s of the window, timed on the runtime timeline, so a
+ * refined turn's text says which window produced it. */
+static int fake_refine(void *context, const float *pcm, int count, double window_start_s,
+                       const char *language, const char *prompt,
+                       ascolto_stt_text_t *out, ascolto_stt_word_t *words, int words_cap,
+                       int *word_count) {
+    fake_refiner_t *fake = context;
+    (void)pcm;
+    (void)language;
+    (void)prompt;
+    fake->calls++;
+    fake->last_start_s = window_start_s;
+    fake->last_count = count;
+    if (fake->delay_us > 0) usleep((useconds_t)fake->delay_us);
+    if (fake->fail) return -1;
+    int written = 0;
+    size_t used = 0;
+    double length = (double)count / ASCOLTO_SAMPLE_RATE;
+    for (double at = 0.1; at < length && written < words_cap; at += 0.5) {
+        ascolto_stt_word_t *word = &words[written];
+        memset(word, 0, sizeof(*word));
+        word->start_s = (float)at;
+        word->end_s = (float)(at + 0.3);
+        unsigned long ms = (unsigned long)((window_start_s + at) * 1000.0 + 0.5);
+        snprintf(word->text, sizeof(word->text), " R%lu", ms);
+        size_t add = strlen(word->text);
+        if (used + add < sizeof(out->text)) {
+            memcpy(out->text + used, word->text, add + 1);
+            used += add;
+        }
+        written++;
+    }
+    snprintf(out->language, sizeof(out->language), "en");
+    *word_count = written;
+    return 0;
+}
+
+typedef struct {
+    char directory[64];
+    char jsonl_path[1024];
+    char md_path[1024];
+    ascolto_config_t config;
+    ascolto_live_app_t app;
+    ascolto_live_runtime_t *runtime;
+} refine_session_t;
+
+static bool refine_session_open(refine_session_t *session, ascolto_whistle_t *whistle,
+                                const ascolto_live_refiner_t *refiner) {
+    char directory[] = "/tmp/ascolto-live-refine-XXXXXX";
+    if (!mkdtemp(directory)) return false;
+    snprintf(session->directory, sizeof(session->directory), "%s", directory);
+    ascolto_mkdir_p(session->directory);
+    ascolto_config_init_defaults(&session->config);
+    snprintf(session->config.config_path, sizeof(session->config.config_path), "%s/config.json",
+             session->directory);
+    snprintf(session->config.output_dir, sizeof(session->config.output_dir), "%s",
+             session->directory);
+    snprintf(session->config.language, sizeof(session->config.language), "en");
+    /* Translation is a separate tier: it must not colour these checks. */
+    session->config.live_translation = false;
+    if (ascolto_config_save(&session->config, NULL) != 0) return false;
+    ascolto_db_t *database = NULL;
+    if (ascolto_storage_open(session->config.config_path, &database) != 0) return false;
+    if (database) {
+        ascolto_storage_set_keywords(database, "PipeWire");
+        ascolto_db_close(database);
+    }
+    memset(&session->app, 0, sizeof(session->app));
+    pthread_mutex_init(&session->app.asr_lock, NULL);
+    pthread_mutex_init(&session->app.live_lock, NULL);
+    session->app.whistle = whistle;
+    session->app.config = session->config;
+    snprintf(session->app.call_meta.calendar_attendees,
+             sizeof(session->app.call_meta.calendar_attendees), "%s",
+             "Giulia Bianchi,Acme Robotics");
+    snprintf(session->app.files.md_path, sizeof(session->app.files.md_path), "%s/transcript.md",
+             session->directory);
+    session->runtime = ascolto_live_runtime_start_with_refiner(&session->app, refiner);
+    snprintf(session->jsonl_path, sizeof(session->jsonl_path),
+             "%s/Live-translation/live-translation.jsonl", session->directory);
+    snprintf(session->md_path, sizeof(session->md_path),
+             "%s/Live-translation/live-translation.md", session->directory);
+    return session->runtime != NULL;
+}
+
+/* Speech on SYS; the microphone gets either the same speech or silence, so a
+ * silent channel can be shown to cost no refinement work. Paced so the live
+ * workers keep up: the fixture is replayed faster than real time but never fast
+ * enough to make the live queue drop audio, which would make the counts depend
+ * on machine load. */
+static void refine_session_feed(refine_session_t *session, const ascolto_audio_buffer_t *audio,
+                                int repeats, bool mic_speech) {
+    static float silence[ASCOLTO_SAMPLE_RATE];
+    memset(silence, 0, sizeof(silence));
+    for (int repeat = 0; repeat < repeats; repeat++) {
+        for (int position = 0; position < audio->num_samples; position += 320) {
+            int count = audio->num_samples - position;
+            if (count > 320) count = 320;
+            const float *mic = mic_speech ? audio->samples + position : silence;
+            ascolto_live_runtime_feed(session->runtime, ASCOLTO_CHANNEL_SYS, audio->samples + position,
+                                      count);
+            ascolto_live_runtime_feed(session->runtime, ASCOLTO_CHANNEL_MIC, mic, count);
+            usleep(3300);
+        }
+        for (int position = 0; position < ASCOLTO_SAMPLE_RATE; position += 320) {
+            int count = ASCOLTO_SAMPLE_RATE - position;
+            if (count > 320) count = 320;
+            ascolto_live_runtime_feed(session->runtime, ASCOLTO_CHANNEL_SYS, silence + position, count);
+            ascolto_live_runtime_feed(session->runtime, ASCOLTO_CHANNEL_MIC, silence + position, count);
+            usleep(3300);
+        }
+    }
+}
+
+static void refine_session_close(refine_session_t *session, ascolto_live_turns_t *turns,
+                                 char **jsonl, char **md) {
+    ascolto_live_runtime_stop(session->runtime);
+    session->runtime = NULL;
+    ascolto_live_app_copy_live_state(&session->app, turns, NULL, 0, NULL, NULL);
+    if (jsonl) *jsonl = read_file(session->jsonl_path);
+    if (md) *md = read_file(session->md_path);
+    pthread_mutex_destroy(&session->app.asr_lock);
+    pthread_mutex_destroy(&session->app.live_lock);
+}
+
+static bool next_line(const char *text, size_t *offset, char *line, size_t cap) {
+    size_t length = strlen(text);
+    if (*offset >= length) return false;
+    size_t start = *offset;
+    size_t end = start;
+    while (end < length && text[end] != '\n') end++;
+    size_t count = end - start;
+    if (count > cap - 1) count = cap - 1;
+    memcpy(line, text + start, count);
+    line[count] = '\0';
+    *offset = end + 1;
+    return true;
+}
+
+static int count_lines_with(const char *text, const char *needle) {
+    char line[8192];
+    size_t offset = 0;
+    int count = 0;
+    while (text && next_line(text, &offset, line, sizeof(line)))
+        if (strstr(line, needle)) count++;
+    return count;
+}
+
+/* Every line is one complete JSON object: append-only, never interleaved. */
+static bool jsonl_lines_well_formed(const char *text) {
+    char line[8192];
+    size_t offset = 0;
+    bool ok = true;
+    while (text && next_line(text, &offset, line, sizeof(line))) {
+        size_t length = strlen(line);
+        if (length == 0) continue;
+        ok = ok && line[0] == '{' && line[length - 1] == '}';
+    }
+    return ok;
+}
+
+/* Drafts precede corrections (by turn id), corrections never name a turn the
+ * watermark had already retired, and a JSON-channel with no speech has none. */
+static void check_refined_events(const char *jsonl, const ascolto_live_turns_t *turns) {
+    enum { ORDINALS = 64 };
+    long draft_line[ORDINALS][2];
+    for (int turn = 0; turn < ORDINALS; turn++) {
+        draft_line[turn][0] = -1;
+        draft_line[turn][1] = -1;
+    }
+    char line[8192];
+    size_t offset = 0;
+    long index = 0;
+    while (jsonl && next_line(jsonl, &offset, line, sizeof(line))) {
+        if (strstr(line, "\"event\":\"live_translation\"")) {
+            int channel = strstr(line, "\"channel\":\"MIC\"") ? 0 : 1;
+            const char *turn = strstr(line, "\"turn\":");
+            if (turn) {
+                long value = strtol(turn + 7, NULL, 10);
+                if (value > 0 && value < ORDINALS) draft_line[value][channel] = index;
+            }
+        }
+        index++;
+    }
+
+    bool drafts_first = true, final_stable = true, listed_something = false;
+    int refined_ok = 0;
+    offset = 0;
+    index = 0;
+    while (jsonl && next_line(jsonl, &offset, line, sizeof(line))) {
+        if (!strstr(line, "\"event\":\"refined\"")) { index++; continue; }
+        int channel = strstr(line, "\"channel\":\"MIC\"") ? 0 : 1;
+        double window_start_s = 0;
+        const char *start = strstr(line, "\"window_start_s\":");
+        if (start) window_start_s = strtod(start + 17, NULL);
+        if (strstr(line, "\"status\":\"ok\"")) refined_ok++;
+        const char *cursor = strstr(line, "\"turns\":[");
+        if (!cursor) { index++; continue; }
+        cursor += 9;
+        while ((cursor = strstr(cursor, "{\"turn\":")) != NULL) {
+            long ordinal = strtol(cursor + 8, NULL, 10);
+            cursor += 8;
+            listed_something = true;
+            bool drafted = ordinal > 0 && ordinal < ORDINALS &&
+                           draft_line[ordinal][channel] >= 0 && draft_line[ordinal][channel] < index;
+            drafts_first = drafts_first && drafted;
+            for (int position = 0; turns && position < turns->count; position++) {
+                const ascolto_live_turn_t *turn = &turns->turns[position];
+                int turn_channel = turn->channel == ASCOLTO_CHANNEL_MIC ? 0 : 1;
+                if (turn_channel != channel || turn->ordinal != (uint32_t)ordinal) continue;
+                if (window_start_s > turn->start_s) final_stable = false;
+            }
+        }
+        index++;
+    }
+    check(refined_ok > 0, "at least one refinement is applied to turns");
+    check(listed_something, "a refined event lists the turns it replaced");
+    check(drafts_first, "every corrected turn has an earlier draft event");
+    check(final_stable, "a final turn is never named by a later window");
+}
+
+static void test_refinement_with_fake(ascolto_whistle_t *whistle,
+                                      const ascolto_audio_buffer_t *audio) {
+    /* Enough repeats with a quiet second between them to pass 30 s, so turns
+       leave the window and become final. */
+    const int repeats = 10;
+
+    fake_refiner_t fast = {0};
+    ascolto_live_refiner_t refiner = { fake_refine, &fast, "fake-refiner" };
+    refine_session_t session;
+    ascolto_live_turns_t refined_turns = {0};
+    char *jsonl = NULL, *md = NULL;
+    if (!refine_session_open(&session, whistle, &refiner)) {
+        check(0, "refinement runtime starts");
+        return;
+    }
+    check(strstr(ascolto_live_runtime_keywords(session.runtime), "PipeWire") != NULL &&
+              strstr(ascolto_live_runtime_keywords(session.runtime), "Acme Robotics") != NULL,
+          "the refiner prompt carries keywords and attendees");
+    refine_session_feed(&session, audio, repeats, false);
+    refine_session_close(&session, &refined_turns, &jsonl, &md);
+
+    check(jsonl != NULL && md != NULL, "refinement artifacts exist");
+    if (!jsonl) return;
+    check(fast.calls >= 1, "the refiner is called for a speaking channel");
+    check(fast.last_count > 0 && fast.last_count <= ASCOLTO_SAMPLE_RATE * 31,
+          "the refined window is a bounded span of audio");
+    check(strstr(jsonl, "\"provisional\":true") != NULL, "draft events keep their schema");
+    check(strstr(jsonl, "\"turn\":") != NULL, "draft events carry their turn id");
+    check(strstr(jsonl, "\"event\":\"live_translation\"") != NULL, "JSONL contains drafts");
+    check(strstr(jsonl, "\"event\":\"refined\"") != NULL, "JSONL contains refinements");
+    check(strstr(jsonl, "\"event\":\"refined\",\"channel\":\"MIC\"") == NULL,
+          "a silent channel produces no refinement call");
+    check(strstr(jsonl, "\"model\":\"fake-refiner\"") != NULL, "a refined event names its model");
+    check(jsonl_lines_well_formed(jsonl), "every JSONL line is one complete object");
+    check_refined_events(jsonl, &refined_turns);
+
+    int refined_sys = 0;
+    bool replaced_text = true, mic_drafts = true;
+    for (int position = 0; position < refined_turns.count; position++) {
+        const ascolto_live_turn_t *turn = &refined_turns.turns[position];
+        if (turn->channel != ASCOLTO_CHANNEL_SYS) {
+            mic_drafts = mic_drafts && turn->state == ASCOLTO_LIVE_TURN_DRAFT;
+            continue;
+        }
+        if (turn->state != ASCOLTO_LIVE_TURN_REFINED) continue;
+        refined_sys++;
+        bool shaped = turn->text[0] == 'R' && turn->text[1] >= '0' && turn->text[1] <= '9';
+        replaced_text = replaced_text && shaped;
+    }
+    check(refined_sys > 0, "the system channel's turns become refined");
+    check(replaced_text, "a refined turn shows the replacement, not the draft");
+    check(mic_drafts, "a silent microphone keeps its drafts");
+    check(md != NULL && strstr(md, "# Live translation"), "Markdown is still written");
+    free(jsonl);
+    free(md);
+    jsonl = md = NULL;
+
+    /* A failing model never removes text: the drafts stay exactly as captioned. */
+    fake_refiner_t failing = {0};
+    failing.fail = true;
+    ascolto_live_refiner_t failing_refiner = { fake_refine, &failing, "fake-refiner" };
+    ascolto_live_turns_t failed_turns = {0};
+    if (!refine_session_open(&session, whistle, &failing_refiner)) {
+        check(0, "failing-runtime starts");
+        return;
+    }
+    refine_session_feed(&session, audio, repeats, false);
+    refine_session_close(&session, &failed_turns, &jsonl, &md);
+
+    check(failing.calls >= 1, "the failing refiner is still called");
+    if (!jsonl) return;
+    int sys_turns = 0;
+    bool all_draft = true, text_kept = true;
+    for (int position = 0; position < failed_turns.count; position++) {
+        const ascolto_live_turn_t *turn = &failed_turns.turns[position];
+        if (turn->channel != ASCOLTO_CHANNEL_SYS) continue;
+        sys_turns++;
+        all_draft = all_draft && turn->state == ASCOLTO_LIVE_TURN_DRAFT;
+        text_kept = text_kept && turn->text[0] != '\0';
+    }
+    check(sys_turns > 0 && all_draft, "a failed refinement leaves every draft visible");
+    check(text_kept, "a failed refinement never removes text");
+    check(strstr(jsonl, "\"status\":\"failed\"") != NULL, "a failed refinement is recorded");
+    check(strstr(jsonl, "\"turns\":[]") != NULL, "a failed refinement replaces no turn");
+    check(jsonl_lines_well_formed(jsonl), "failed refinements keep the JSONL well formed");
+    free(jsonl);
+    free(md);
+    jsonl = md = NULL;
+
+    /* A slow model must not cost a single caption: feed never waits on it. The
+       comparison does not need to cross the window, only to keep the same audio
+       in both runs. */
+    const int compare_repeats = 6;
+    fake_refiner_t delayed = {0};
+    delayed.delay_us = 300 * 1000;
+    ascolto_live_refiner_t delayed_refiner = { fake_refine, &delayed, "fake-refiner" };
+    ascolto_live_turns_t delayed_turns = {0};
+    if (!refine_session_open(&session, whistle, &delayed_refiner)) {
+        check(0, "delayed-runtime starts");
+        return;
+    }
+    refine_session_feed(&session, audio, compare_repeats, false);
+    refine_session_close(&session, &delayed_turns, &jsonl, &md);
+    check(delayed.calls >= 1, "the slow refiner still runs");
+    int delayed_drafts = count_lines_with(jsonl, "\"event\":\"live_translation\"");
+    free(jsonl);
+    free(md);
+    jsonl = md = NULL;
+
+    ascolto_live_turns_t baseline_turns = {0};
+    if (!refine_session_open(&session, whistle, NULL)) {
+        check(0, "baseline runtime starts");
+        return;
+    }
+    refine_session_feed(&session, audio, compare_repeats, false);
+    refine_session_close(&session, &baseline_turns, &jsonl, &md);
+    int baseline_drafts = count_lines_with(jsonl, "\"event\":\"live_translation\"");
+    check(strstr(jsonl, "\"event\":\"refined\"") == NULL,
+          "without a refiner the JSONL has no correction");
+    free(jsonl);
+    free(md);
+    check(baseline_drafts > 0, "the baseline still captions");
+    check(delayed_drafts == baseline_drafts,
+          "a slow refinement never costs a caption");
+}
+
 int main(void) {
     verify_keyword_merge();
     char directory[] = "/tmp/ascolto-live-runtime-XXXXXX";
@@ -101,6 +460,9 @@ int main(void) {
         ascolto_live_runtime_feed(runtime, ASCOLTO_CHANNEL_MIC, audio.samples + position, count);
     }
     ascolto_live_runtime_stop(runtime);
+
+    /* The same runtime with a fake refinement model in front of it. */
+    test_refinement_with_fake(&whistle, &audio);
     ascolto_audio_free(&audio);
 
     /* The UI snapshot is a list of turns with stable IDs, not a flat buffer. */

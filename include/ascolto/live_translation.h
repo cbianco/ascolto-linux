@@ -209,6 +209,51 @@ int ascolto_live_assign_words(const ascolto_live_turns_t *turns, ascolto_channel
                               const ascolto_stt_word_t *words, int word_count,
                               ascolto_live_turn_text_t *out, int cap);
 
+/* --------------------------------------------------------------------------
+ * Refinement tier. A stronger model re-decodes the recent audio of one channel
+ * and its words replace the drafts of the turns the window covers. The model is
+ * injected, so the runtime never owns or loads it and tests can fake it.
+ * -------------------------------------------------------------------------- */
+
+/* The window never reaches further back than this on one channel. */
+#define ASCOLTO_LIVE_REFINE_WINDOW_S 30.0
+#define ASCOLTO_LIVE_REFINE_WORDS_MAX 256
+
+/* Per-channel audio history for refinement, indexed by the samples OFFERED to
+ * the channel. Its time therefore always matches the captions' timeline: input
+ * the live queue dropped is kept as silence. Not thread-safe: the caller
+ * serializes append and copy itself. */
+#define ASCOLTO_LIVE_RING_SECONDS 60.0
+
+typedef struct ascolto_live_ring ascolto_live_ring_t;
+
+ascolto_live_ring_t *ascolto_live_ring_create(int64_t capacity);
+void ascolto_live_ring_destroy(ascolto_live_ring_t *ring);
+void ascolto_live_ring_reset(ascolto_live_ring_t *ring);
+/* `accepted` of the `count` offered samples are kept; the rest is stored as
+   silence, because dropped input still occupies its time. */
+void ascolto_live_ring_append(ascolto_live_ring_t *ring, const float *samples, int count,
+                              int accepted);
+/* Overwrites the most recent `count` samples with silence. */
+void ascolto_live_ring_silence(ascolto_live_ring_t *ring, int count);
+/* Copies [start_s, end_s) into out; audio older than the ring or not yet fed is
+   silence. Returns how many samples were actually available. */
+int ascolto_live_ring_copy(const ascolto_live_ring_t *ring, double start_s, double end_s,
+                           float *out, int cap);
+typedef struct {
+    /* Decodes `count` samples starting at window_start_s (runtime timeline).
+       Fills text/language and words with times relative to the window start.
+       Returns 0 on success, <0 on failure. Called on the refinement thread only. */
+    int (*refine)(void *ctx, const float *pcm, int count, double window_start_s,
+                  const char *language, const char *prompt,
+                  ascolto_stt_text_t *out, ascolto_stt_word_t *words, int words_cap,
+                  int *word_count);
+    void *ctx;
+    /* Recorded in JSONL, e.g. "whisper-turbo-q5". The runtime keeps the pointer,
+       so it must outlive the session. */
+    const char *model;
+} ascolto_live_refiner_t;
+
 /* Counts the caption events in a call's live JSONL: `ok` reached the provider,
  * `unavailable` did not. The header alone is zero turns, not a translation. */
 void ascolto_live_translation_summary(const char *path, int *ok, int *unavailable);

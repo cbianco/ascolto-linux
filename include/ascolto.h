@@ -424,6 +424,11 @@ void ascolto_live_app_read_snapshot(ascolto_live_app_t* app, ascolto_live_snapsh
 /* Opaque live translation runtime; start/stop are serialized with the session. */
 typedef struct ascolto_live_runtime ascolto_live_runtime_t;
 ascolto_live_runtime_t* ascolto_live_runtime_start(ascolto_live_app_t* app);
+/* Starts the runtime with an injected refinement model: after each pause the
+   channel's recent audio is re-decoded and its turns replaced in place. A NULL
+   refiner (what ascolto_live_runtime_start passes) produces today's captions. */
+ascolto_live_runtime_t* ascolto_live_runtime_start_with_refiner(
+    ascolto_live_app_t* app, const ascolto_live_refiner_t* refiner);
 void ascolto_live_runtime_stop(ascolto_live_runtime_t* runtime);
 /* Both channels are captioned: the microphone as "Io" and system audio as
    "Altri", each with its own pipeline. */

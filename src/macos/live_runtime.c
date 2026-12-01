@@ -16,6 +16,13 @@ struct live_channel {
     bool mic;
 };
 
+/* One slot per channel: a newer request replaces an older unprocessed one. */
+struct live_refine_request {
+    bool pending;
+    double start_s;
+    double end_s;
+};
+
 struct ascolto_live_runtime {
     ascolto_live_app_t *app;
     /* One pipeline per channel: the caller's microphone and the others' system
@@ -39,7 +46,35 @@ struct ascolto_live_runtime {
     /* Recording time the runtime started at. Its own segment times count from
        the first sample it saw, so a reader needs this to place them. */
     double timeline_offset_s;
+
+    /* Refinement tier. The model is injected and never loaded here; without one
+       there is no thread, no audio history and the output is exactly as before. */
+    ascolto_live_refiner_t refiner;
+    bool has_refiner;
+    ascolto_live_ring_t *ring[2];
+    pthread_mutex_t ring_lock;
+    /* Line-level guard around every JSONL/Markdown write: three threads write. */
+    pthread_mutex_t artifact_lock;
+    pthread_mutex_t refine_lock;
+    pthread_cond_t refine_condition;
+    pthread_t refine_thread;
+    bool refine_started;
+    bool refine_stopping;
+    int next_channel;
+    struct live_refine_request request[2];
+    /* Start of the first turn that may still be refined, per channel: a turn
+       before this watermark is final and never changes again. */
+    double final_before_s[2];
 };
+
+static int channel_index(ascolto_channel_t channel) {
+    return channel == ASCOLTO_CHANNEL_MIC ? ASCOLTO_CHANNEL_MIC : ASCOLTO_CHANNEL_SYS;
+}
+
+static void schedule_refinement(ascolto_live_runtime_t *runtime, ascolto_channel_t channel,
+                                uint32_t ordinal);
+static void *refine_main(void *argument);
+static void runtime_free(ascolto_live_runtime_t *runtime);
 
 /* The runtime can start at session start or mid-call. At session start the
  * chunkers are reset after this runs, so the offset is zero; mid-call it is the
@@ -58,19 +93,20 @@ static void set_status(ascolto_live_runtime_t *runtime, const char *status) {
     pthread_mutex_unlock(&runtime->app->live_lock);
 }
 
-static void append_live_turn(ascolto_live_runtime_t *runtime, bool mic, double start_s,
-                             double end_s, const char *language, const char *source,
-                             const char *translated, bool translated_ok) {
-    if (!runtime || !source || !source[0]) return;
+static uint32_t append_live_turn(ascolto_live_runtime_t *runtime, bool mic, double start_s,
+                                 double end_s, const char *language, const char *source,
+                                 const char *translated, bool translated_ok) {
+    if (!runtime || !source || !source[0]) return 0;
     /* The panel shows the detected language on the header and a failed
        translation is a status, never text: a localized UI must not show an
        Italian sentence where a translation goes. */
     const char *translation = translated_ok && translated && translated[0] ? translated : NULL;
     pthread_mutex_lock(&runtime->app->live_lock);
-    ascolto_live_turns_append(&runtime->app->live_turns,
-                              mic ? ASCOLTO_CHANNEL_MIC : ASCOLTO_CHANNEL_SYS,
-                              start_s, end_s, language, source, translation);
+    uint32_t ordinal = ascolto_live_turns_append(&runtime->app->live_turns,
+                                                 mic ? ASCOLTO_CHANNEL_MIC : ASCOLTO_CHANNEL_SYS,
+                                                 start_s, end_s, language, source, translation);
     pthread_mutex_unlock(&runtime->app->live_lock);
+    return ordinal;
 }
 
 static void timestamp(double seconds, char *out, size_t cap) {
@@ -109,28 +145,41 @@ static void write_failure(ascolto_live_runtime_t *runtime) {
 }
 
 static void write_start(ascolto_live_runtime_t *runtime) {
-    if (ensure_artifact(runtime)) { write_failure(runtime); return; }
+    pthread_mutex_lock(&runtime->artifact_lock);
+    if (ensure_artifact(runtime)) {
+        write_failure(runtime);
+        pthread_mutex_unlock(&runtime->artifact_lock);
+        return;
+    }
     if (fprintf(runtime->jsonl, "{\"event\":\"live_translation_start\",\"provisional\":true,"
                 "\"source_language\":\"auto\",\"target_language\":\"it\","
                 "\"start_offset_s\":%.3f,\"model\":\"%s\"}\n",
                 runtime->timeline_offset_s, runtime->translator ? "apple" : "unavailable") < 0 ||
         fflush(runtime->jsonl) != 0) write_failure(runtime);
+    pthread_mutex_unlock(&runtime->artifact_lock);
 }
 
-/* Returns whether the caption reached both artifacts; the display is written
- * either way, because losing the panel does not help a broken disk. */
-static bool write_caption(ascolto_live_runtime_t *runtime, bool mic, double start_s, double end_s,
-                          const char *source, const char *translated,
-                          const char *language, bool translated_ok) {
+/* Returns the ordinal of the turn the caption became, or 0 when it did not
+ * reach the display. The display is written either way, because losing the
+ * panel does not help a broken disk. */
+static uint32_t write_caption(ascolto_live_runtime_t *runtime, bool mic, double start_s, double end_s,
+                              const char *source, const char *translated,
+                              const char *language, bool translated_ok) {
+    pthread_mutex_lock(&runtime->artifact_lock);
     if (ensure_artifact(runtime)) {
         write_failure(runtime);
-        return false;
+        pthread_mutex_unlock(&runtime->artifact_lock);
+        return 0;
     }
+    /* The turn exists before its event, so a correction can name it. */
+    uint32_t ordinal = append_live_turn(runtime, mic, start_s, end_s, language, source,
+                                        translated, translated_ok);
     char time[16];
     timestamp(start_s, time, sizeof(time));
     fprintf(runtime->jsonl, "{\"event\":\"live_translation\",\"provisional\":true,"
-            "\"channel\":\"%s\",\"speaker\":\"%s\",\"start_s\":%.3f,\"end_s\":%.3f,"
-            "\"text\":", mic ? "MIC" : "SYS", mic ? "Io" : "Altri", start_s, end_s);
+            "\"channel\":\"%s\",\"speaker\":\"%s\",\"turn\":%u,"
+            "\"start_s\":%.3f,\"end_s\":%.3f,\"text\":",
+            mic ? "MIC" : "SYS", mic ? "Io" : "Altri", ordinal, start_s, end_s);
     ascolto_write_json_string(runtime->jsonl, source);
     fprintf(runtime->jsonl, ",\"language\":");
     ascolto_write_json_string(runtime->jsonl, language && language[0] ? language : "unknown");
@@ -150,17 +199,52 @@ static bool write_caption(ascolto_live_runtime_t *runtime, bool mic, double star
         ok = false;
     }
     if (fflush(runtime->md) != 0) ok = false;
-    if (!ok) write_failure(runtime);
-
-    /* The same range the JSONL event above records, on the recording timeline. */
-    append_live_turn(runtime, mic, start_s, end_s, language, source, translated, translated_ok);
-    if (!ok) return false;
+    if (!ok) {
+        write_failure(runtime);
+        pthread_mutex_unlock(&runtime->artifact_lock);
+        return ordinal;
+    }
     runtime->turns++;
     char status[128];
     snprintf(status, sizeof(status), runtime->translate ? "Traduzione live · %d turni"
                                                         : "Trascrizione live · %d turni", runtime->turns);
     set_status(runtime, status);
-    return true;
+    pthread_mutex_unlock(&runtime->artifact_lock);
+    return ordinal;
+}
+
+/* One event per completed refinement, whatever its outcome: a failed correction
+ * is a fact worth measuring and never removes text. `turns` lists only the
+ * turns whose text actually changed. */
+static void write_refined(ascolto_live_runtime_t *runtime, ascolto_channel_t channel,
+                          double start_s, double end_s, const char *text, const char *language,
+                          const char *status, const ascolto_live_turn_text_t *turns,
+                          int turn_count) {
+    if (!runtime) return;
+    pthread_mutex_lock(&runtime->artifact_lock);
+    if (ensure_artifact(runtime)) {
+        write_failure(runtime);
+        pthread_mutex_unlock(&runtime->artifact_lock);
+        return;
+    }
+    FILE *jsonl = runtime->jsonl;
+    fprintf(jsonl, "{\"event\":\"refined\",\"channel\":\"%s\","
+            "\"window_start_s\":%.3f,\"window_end_s\":%.3f,\"turns\":[",
+            channel == ASCOLTO_CHANNEL_MIC ? "MIC" : "SYS", start_s, end_s);
+    for (int index = 0; index < turn_count; index++) {
+        fprintf(jsonl, "%s{\"turn\":%u,\"text\":", index ? "," : "", turns[index].ordinal);
+        ascolto_write_json_string(jsonl, turns[index].text);
+        fprintf(jsonl, "}");
+    }
+    fprintf(jsonl, "],\"text\":");
+    ascolto_write_json_string(jsonl, text ? text : "");
+    fprintf(jsonl, ",\"model\":");
+    ascolto_write_json_string(jsonl, runtime->refiner.model ? runtime->refiner.model : "unknown");
+    fprintf(jsonl, ",\"language\":");
+    ascolto_write_json_string(jsonl, language && language[0] ? language : "unknown");
+    fprintf(jsonl, ",\"status\":\"%s\"}\n", status);
+    if (fflush(jsonl) != 0) write_failure(runtime);
+    pthread_mutex_unlock(&runtime->artifact_lock);
 }
 
 static int transcribe_cb(void *context, const float *pcm, int count,
@@ -226,14 +310,165 @@ static void caption_cb(void *context, double start_s, double end_s,
     struct live_channel *channel = context;
     ascolto_live_runtime_t *runtime = channel ? channel->runtime : NULL;
     if (!runtime || !source || !source[0]) return;
-    write_caption(runtime, channel->mic, start_s, end_s, source, translated, language, translated_ok);
+    uint32_t ordinal = write_caption(runtime, channel->mic, start_s, end_s, source, translated,
+                                     language, translated_ok);
+    if (ordinal) {
+        ascolto_channel_t index = channel->mic ? ASCOLTO_CHANNEL_MIC : ASCOLTO_CHANNEL_SYS;
+        schedule_refinement(runtime, index, ordinal);
+    }
+}
+
+/* Schedules the re-decode of this channel's recent audio. Turns that start
+ * before the window become final here: no later window can reach them. */
+static void schedule_refinement(ascolto_live_runtime_t *runtime, ascolto_channel_t channel,
+                                uint32_t ordinal) {
+    if (!runtime->has_refiner || ordinal == 0 || !runtime->refine_started) return;
+    int index = channel_index(channel);
+    ascolto_live_window_t window = {0, 0};
+    pthread_mutex_lock(&runtime->app->live_lock);
+    bool planned = ascolto_live_plan_window(&runtime->app->live_turns, channel, ordinal,
+                                             ASCOLTO_LIVE_REFINE_WINDOW_S,
+                                             runtime->final_before_s[index], &window);
+    if (planned && window.start_s > runtime->final_before_s[index])
+        runtime->final_before_s[index] = window.start_s;
+    pthread_mutex_unlock(&runtime->app->live_lock);
+    if (!planned) return;
+
+    pthread_mutex_lock(&runtime->refine_lock);
+    runtime->request[index].start_s = window.start_s;
+    runtime->request[index].end_s = window.end_s;
+    runtime->request[index].pending = true; /* the newest request wins */
+    pthread_cond_signal(&runtime->refine_condition);
+    pthread_mutex_unlock(&runtime->refine_lock);
+}
+
+/* Decodes one window and hands its words back to the turns they belong to. The
+ * model runs with no lock held, so live captions never wait on it. */
+static void refine_window(ascolto_live_runtime_t *runtime, ascolto_channel_t channel,
+                          double start_s, double end_s) {
+    int count = (int)((end_s - start_s) * ASCOLTO_SAMPLE_RATE + 0.5);
+    if (count <= 0) return;
+    float *pcm = calloc((size_t)count, sizeof(float));
+    if (!pcm) return;
+    pthread_mutex_lock(&runtime->ring_lock);
+    int available = ascolto_live_ring_copy(runtime->ring[channel], start_s, end_s, pcm, count);
+    pthread_mutex_unlock(&runtime->ring_lock);
+    if (available <= 0) {
+        free(pcm);
+        return;
+    }
+
+    const char *language = runtime->language[0] ? runtime->language : NULL;
+    ascolto_stt_text_t text = {0};
+    ascolto_stt_word_t words[ASCOLTO_LIVE_REFINE_WORDS_MAX];
+    int word_count = 0;
+    int rc = runtime->refiner.refine(runtime->refiner.ctx, pcm, count, start_s, language,
+                                     runtime->keywords[0] ? runtime->keywords : NULL,
+                                     &text, words, ASCOLTO_LIVE_REFINE_WORDS_MAX, &word_count);
+    free(pcm);
+    if (rc < 0) {
+        /* A failure is recorded, never shown: the draft stays readable. */
+        write_refined(runtime, channel, start_s, end_s, "", NULL, "failed", NULL, 0);
+        return;
+    }
+    if (!text.text[0]) {
+        write_refined(runtime, channel, start_s, end_s, text.text, text.language, "empty", NULL, 0);
+        return;
+    }
+    if (word_count < 0) word_count = 0;
+    if (word_count > ASCOLTO_LIVE_REFINE_WORDS_MAX) word_count = ASCOLTO_LIVE_REFINE_WORDS_MAX;
+
+    ascolto_live_window_t window = {start_s, end_s};
+    ascolto_live_turn_text_t assigned[ASCOLTO_LIVE_TURNS_MAX];
+    ascolto_live_turn_text_t replaced[ASCOLTO_LIVE_TURNS_MAX];
+    int replaced_count = 0;
+    pthread_mutex_lock(&runtime->app->live_lock);
+    int assigned_count = ascolto_live_assign_words(&runtime->app->live_turns, channel, &window,
+                                                    words, word_count, assigned,
+                                                    ASCOLTO_LIVE_TURNS_MAX);
+    for (int index = 0; index < assigned_count; index++) {
+        ascolto_live_turn_t *turn = ascolto_live_turns_find(&runtime->app->live_turns, channel,
+                                                            assigned[index].ordinal);
+        /* Final while the window decoded: its text is settled, leave it alone.
+           A turn without words keeps its draft instead of losing text. */
+        if (!turn || turn->start_s < runtime->final_before_s[channel_index(channel)]) continue;
+        if (!ascolto_live_turns_replace(&runtime->app->live_turns, channel,
+                                        assigned[index].ordinal, assigned[index].text))
+            continue;
+        replaced[replaced_count++] = assigned[index];
+    }
+    pthread_mutex_unlock(&runtime->app->live_lock);
+    write_refined(runtime, channel, start_s, end_s, text.text,
+                  text.language[0] ? text.language : language, "ok", replaced, replaced_count);
+}
+
+/* One refinement thread per runtime, alternating channels so neither starves. */
+static void *refine_main(void *argument) {
+    ascolto_live_runtime_t *runtime = argument;
+    for (;;) {
+        pthread_mutex_lock(&runtime->refine_lock);
+        while (!runtime->refine_stopping && !runtime->request[0].pending &&
+               !runtime->request[1].pending)
+            pthread_cond_wait(&runtime->refine_condition, &runtime->refine_lock);
+        /* Stopping finishes the request in flight and drops what is pending. */
+        if (runtime->refine_stopping) {
+            pthread_mutex_unlock(&runtime->refine_lock);
+            break;
+        }
+        ascolto_channel_t preferred =
+            runtime->next_channel == ASCOLTO_CHANNEL_MIC ? ASCOLTO_CHANNEL_MIC : ASCOLTO_CHANNEL_SYS;
+        ascolto_channel_t other =
+            preferred == ASCOLTO_CHANNEL_MIC ? ASCOLTO_CHANNEL_SYS : ASCOLTO_CHANNEL_MIC;
+        ascolto_channel_t channel = runtime->request[preferred].pending ? preferred : other;
+        struct live_refine_request request = runtime->request[channel];
+        runtime->request[channel].pending = false;
+        runtime->next_channel = other;
+        pthread_mutex_unlock(&runtime->refine_lock);
+        refine_window(runtime, channel, request.start_s, request.end_s);
+    }
+    return NULL;
+}
+
+static void runtime_free(ascolto_live_runtime_t *runtime) {
+    ascolto_live_ring_destroy(runtime->ring[0]);
+    ascolto_live_ring_destroy(runtime->ring[1]);
+    pthread_cond_destroy(&runtime->refine_condition);
+    pthread_mutex_destroy(&runtime->refine_lock);
+    pthread_mutex_destroy(&runtime->artifact_lock);
+    pthread_mutex_destroy(&runtime->ring_lock);
+    free(runtime);
 }
 
 ascolto_live_runtime_t *ascolto_live_runtime_start(ascolto_live_app_t *app) {
+    return ascolto_live_runtime_start_with_refiner(app, NULL);
+}
+
+ascolto_live_runtime_t *ascolto_live_runtime_start_with_refiner(
+    ascolto_live_app_t *app, const ascolto_live_refiner_t *refiner) {
     if (!app || !app->files.md_path[0]) return NULL;
     ascolto_live_runtime_t *runtime = calloc(1, sizeof(*runtime));
     if (!runtime) return NULL;
     runtime->app = app;
+    pthread_mutex_init(&runtime->ring_lock, NULL);
+    pthread_mutex_init(&runtime->artifact_lock, NULL);
+    pthread_mutex_init(&runtime->refine_lock, NULL);
+    pthread_cond_init(&runtime->refine_condition, NULL);
+    /* Without a model there is no thread, no history and no extra memory: the
+       output is exactly the captions this runtime always produced. */
+    if (refiner && refiner->refine) {
+        runtime->refiner = *refiner;
+        runtime->ring[ASCOLTO_CHANNEL_SYS] = ascolto_live_ring_create(
+            (int64_t)(ASCOLTO_LIVE_RING_SECONDS * ASCOLTO_SAMPLE_RATE));
+        runtime->ring[ASCOLTO_CHANNEL_MIC] = ascolto_live_ring_create(
+            (int64_t)(ASCOLTO_LIVE_RING_SECONDS * ASCOLTO_SAMPLE_RATE));
+        runtime->has_refiner = runtime->ring[ASCOLTO_CHANNEL_SYS] &&
+                               runtime->ring[ASCOLTO_CHANNEL_MIC];
+        if (!runtime->has_refiner) {
+            ascolto_live_ring_destroy(runtime->ring[ASCOLTO_CHANNEL_SYS]);
+            ascolto_live_ring_destroy(runtime->ring[ASCOLTO_CHANNEL_MIC]);
+            runtime->ring[ASCOLTO_CHANNEL_SYS] = runtime->ring[ASCOLTO_CHANNEL_MIC] = NULL;
+        }
+    }
     runtime->timeline_offset_s = recording_offset_s(app);
     snprintf(runtime->language, sizeof(runtime->language), "%s",
              app->config.language[0] ? app->config.language : "auto");
@@ -245,7 +480,7 @@ ascolto_live_runtime_t *ascolto_live_runtime_start(ascolto_live_app_t *app) {
     char *slash = strrchr(parent, '/');
     if (!slash) {
         set_status(runtime, "Cartella della call non disponibile");
-        free(runtime);
+        runtime_free(runtime);
         return NULL;
     }
     *slash = '\0';
@@ -274,7 +509,7 @@ ascolto_live_runtime_t *ascolto_live_runtime_start(ascolto_live_app_t *app) {
         free(runtime->mic_channel);
         ascolto_translation_destroy(runtime->translator);
         set_status(runtime, "Impossibile avviare la traduzione live");
-        free(runtime);
+        runtime_free(runtime);
         return NULL;
     }
     pthread_mutex_lock(&app->live_lock);
@@ -299,8 +534,14 @@ ascolto_live_runtime_t *ascolto_live_runtime_start(ascolto_live_app_t *app) {
         app->live_active = false;
         snprintf(app->live_status, sizeof(app->live_status), "Impossibile avviare la traduzione live");
         pthread_mutex_unlock(&app->live_lock);
-        free(runtime);
+        runtime_free(runtime);
         return NULL;
+    }
+    if (runtime->has_refiner) {
+        runtime->refine_started =
+            pthread_create(&runtime->refine_thread, NULL, refine_main, runtime) == 0;
+        /* A thread that cannot start turns refinement off: captions still flow. */
+        runtime->has_refiner = runtime->refine_started;
     }
     return runtime;
 }
@@ -326,10 +567,25 @@ const char *ascolto_live_runtime_keywords(const ascolto_live_runtime_t *runtime)
 void ascolto_live_runtime_feed(ascolto_live_runtime_t *runtime, ascolto_channel_t channel,
                                const float *samples, int count) {
     ascolto_live_worker_t *worker = NULL;
-    if (!runtime) return;
+    if (!runtime || !samples || count <= 0) return;
     worker = channel == ASCOLTO_CHANNEL_MIC ? runtime->mic_worker : runtime->worker;
     if (!worker) return;
+    int index = channel_index(channel);
+    /* The history records the chunk before the worker sees it, so a caption
+       this chunk produces always finds its audio already stored. */
+    if (runtime->has_refiner) {
+        pthread_mutex_lock(&runtime->ring_lock);
+        ascolto_live_ring_append(runtime->ring[index], samples, count, count);
+        pthread_mutex_unlock(&runtime->ring_lock);
+    }
     int accepted = ascolto_live_worker_feed(worker, samples, count);
+    if (runtime->has_refiner && accepted < count) {
+        /* Dropped input occupies its time as silence, like the live worker's
+           gap, so ring time stays equal to caption time. */
+        pthread_mutex_lock(&runtime->ring_lock);
+        ascolto_live_ring_silence(runtime->ring[index], count - accepted);
+        pthread_mutex_unlock(&runtime->ring_lock);
+    }
     if (accepted < count) set_status(runtime, "Traduzione live · audio in ritardo");
 }
 
@@ -341,6 +597,16 @@ void ascolto_live_runtime_stop(ascolto_live_runtime_t *runtime) {
         ascolto_live_worker_stop(runtime->mic_worker);
         ascolto_live_worker_destroy(runtime->mic_worker);
     }
+    /* The refinement thread finishes the request in flight and drops what is
+       pending; only then are its artifacts and history freed. */
+    if (runtime->refine_started) {
+        pthread_mutex_lock(&runtime->refine_lock);
+        runtime->refine_stopping = true;
+        pthread_cond_signal(&runtime->refine_condition);
+        pthread_mutex_unlock(&runtime->refine_lock);
+        pthread_join(runtime->refine_thread, NULL);
+        runtime->refine_started = false;
+    }
     free(runtime->sys_channel);
     free(runtime->mic_channel);
     ascolto_translation_destroy(runtime->translator);
@@ -351,5 +617,5 @@ void ascolto_live_runtime_stop(ascolto_live_runtime_t *runtime) {
     runtime->app->live_language_missing = false;
     snprintf(runtime->app->live_status, sizeof(runtime->app->live_status), "Traduzione live terminata");
     pthread_mutex_unlock(&runtime->app->live_lock);
-    free(runtime);
+    runtime_free(runtime);
 }

@@ -728,6 +728,43 @@ static void test_assign_words(void) {
     CHECK(!out[0].text[0] && !strcmp(out[1].text, "Later"));
 }
 
+/* The audio history keeps the channel's own timeline, gaps included. */
+static void test_audio_ring(void) {
+    ascolto_live_ring_t *ring = ascolto_live_ring_create(8);
+    CHECK(ring != NULL);
+    CHECK(ascolto_live_ring_create(0) == NULL);
+    float chunk[4] = {1, 2, 3, 4};
+    float out[8];
+    /* Two accepted samples, two dropped: the dropped time is silence, not a
+       shift of everything that follows. */
+    ascolto_live_ring_append(ring, chunk, 4, 2);
+    CHECK(ascolto_live_ring_copy(ring, 0.0, 4.0 / ASCOLTO_SAMPLE_RATE, out, 4) == 4);
+    CHECK(out[0] == 1 && out[1] == 2 && out[2] == 0 && out[3] == 0);
+    ascolto_live_ring_append(ring, chunk, 4, 4);
+    CHECK(ascolto_live_ring_copy(ring, 4.0 / ASCOLTO_SAMPLE_RATE, 8.0 / ASCOLTO_SAMPLE_RATE,
+                                 out, 4) == 4);
+    CHECK(out[0] == 1 && out[3] == 4);
+    /* A read past the end is silence, and so is one older than the ring. */
+    CHECK(ascolto_live_ring_copy(ring, 8.0 / ASCOLTO_SAMPLE_RATE, 10.0 / ASCOLTO_SAMPLE_RATE,
+                                 out, 2) == 0);
+    CHECK(out[0] == 0 && out[1] == 0);
+    ascolto_live_ring_silence(ring, 2);
+    CHECK(ascolto_live_ring_copy(ring, 6.0 / ASCOLTO_SAMPLE_RATE, 8.0 / ASCOLTO_SAMPLE_RATE,
+                                 out, 2) == 2);
+    CHECK(out[0] == 0 && out[1] == 0);
+    ascolto_live_ring_append(ring, chunk, 4, 4);
+    ascolto_live_ring_append(ring, chunk, 4, 4);
+    CHECK(ascolto_live_ring_copy(ring, 0.0, 1.0 / ASCOLTO_SAMPLE_RATE, out, 1) == 0);
+    /* A single append longer than the ring keeps its last samples. */
+    float wide[12] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    ascolto_live_ring_reset(ring);
+    ascolto_live_ring_append(ring, wide, 12, 12);
+    CHECK(ascolto_live_ring_copy(ring, 4.0 / ASCOLTO_SAMPLE_RATE, 12.0 / ASCOLTO_SAMPLE_RATE,
+                                 out, 8) == 8);
+    CHECK(out[0] == 4 && out[7] == 11);
+    ascolto_live_ring_destroy(ring);
+}
+
 int main(void) {
     test_vad_one_turn();
     test_vad_max_turn();
@@ -751,6 +788,7 @@ int main(void) {
     test_turn_store_replace();
     test_plan_window();
     test_assign_words();
+    test_audio_ring();
     printf("Live translation checks: %d\n", checks);
     return 0;
 }

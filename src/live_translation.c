@@ -717,6 +717,89 @@ int ascolto_live_assign_words(const ascolto_live_turns_t *turns, ascolto_channel
     return written;
 }
 
+/* --------------------------------------------------------------------------
+ * Audio history. Positions are sample counts on the channel's own timeline, so a
+ * window can be read back long after the live worker consumed it.
+ * -------------------------------------------------------------------------- */
+
+struct ascolto_live_ring {
+    float *samples;
+    int64_t capacity;
+    int64_t written; /* Total samples offered, i.e. the end of the timeline. */
+};
+
+ascolto_live_ring_t *ascolto_live_ring_create(int64_t capacity) {
+    if (capacity <= 0) return NULL;
+    ascolto_live_ring_t *ring = calloc(1, sizeof(*ring));
+    if (!ring) return NULL;
+    ring->samples = calloc((size_t)capacity, sizeof(float));
+    if (!ring->samples) {
+        free(ring);
+        return NULL;
+    }
+    ring->capacity = capacity;
+    return ring;
+}
+
+void ascolto_live_ring_destroy(ascolto_live_ring_t *ring) {
+    if (!ring) return;
+    free(ring->samples);
+    free(ring);
+}
+
+void ascolto_live_ring_reset(ascolto_live_ring_t *ring) {
+    if (!ring) return;
+    memset(ring->samples, 0, (size_t)ring->capacity * sizeof(float));
+    ring->written = 0;
+}
+
+void ascolto_live_ring_append(ascolto_live_ring_t *ring, const float *samples, int count,
+                              int accepted) {
+    if (!ring || !samples || count <= 0) return;
+    if (accepted < 0) accepted = 0;
+    if (accepted > count) accepted = count;
+    /* Only the last `capacity` samples can still be read back: past that the
+       older positions are about to be overwritten anyway. */
+    int first = 0;
+    if (count > ring->capacity) first = (int)(count - ring->capacity);
+    for (int index = first; index < count; index++) {
+        int64_t position = ring->written + index;
+        ring->samples[(size_t)(position % ring->capacity)] =
+            index < accepted ? samples[index] : 0.0f;
+    }
+    ring->written += count;
+}
+
+void ascolto_live_ring_silence(ascolto_live_ring_t *ring, int count) {
+    if (!ring || count <= 0) return;
+    if (count > ring->written) count = (int)ring->written;
+    for (int index = 0; index < count; index++) {
+        int64_t position = ring->written - 1 - index;
+        ring->samples[(size_t)(position % ring->capacity)] = 0.0f;
+    }
+}
+
+int ascolto_live_ring_copy(const ascolto_live_ring_t *ring, double start_s, double end_s,
+                           float *out, int cap) {
+    if (!ring || !out || cap <= 0) return 0;
+    int64_t first = start_s > 0 ? (int64_t)(start_s * ASCOLTO_SAMPLE_RATE + 0.5) : 0;
+    int64_t last = end_s > 0 ? (int64_t)(end_s * ASCOLTO_SAMPLE_RATE + 0.5) : 0;
+    if (last > ring->written) last = ring->written;
+    int64_t oldest = ring->written - ring->capacity;
+    if (oldest < 0) oldest = 0;
+    int available = 0;
+    for (int index = 0; index < cap; index++) {
+        int64_t position = first + index;
+        if (position >= last || position < oldest) {
+            out[index] = 0.0f;
+            continue;
+        }
+        out[index] = ring->samples[(size_t)(position % ring->capacity)];
+        available++;
+    }
+    return available;
+}
+
 struct ascolto_live_worker {
     pthread_t thread;
     pthread_mutex_t mutex;
