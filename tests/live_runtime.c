@@ -253,6 +253,62 @@ static bool jsonl_lines_well_formed(const char *text) {
     return ok;
 }
 
+/* The Markdown keeps one block per final turn, in the same timeline order as
+ * the copied store: exactly the derived view the ticket describes. */
+static int markdown_sources(const char *md, char out[][ASCOLTO_LIVE_TURN_TEXT_MAX], int cap) {
+    char line[8192];
+    size_t offset = 0;
+    int count = 0;
+    bool expect_source = false;
+    while (md && next_line(md, &offset, line, sizeof(line))) {
+        if (!line[0]) continue;
+        if (!strncmp(line, "## [", 4)) {
+            expect_source = true;
+            continue;
+        }
+        if (!expect_source) continue;
+        if (count < cap)
+            snprintf(out[count], ASCOLTO_LIVE_TURN_TEXT_MAX, "%s", line);
+        count++;
+        expect_source = false;
+    }
+    return count;
+}
+
+static void sorted_turn_order(const ascolto_live_turns_t *turns, int *order) {
+    for (int index = 0; turns && index < turns->count; index++) {
+        order[index] = index;
+        int position = index;
+        while (position > 0 &&
+               turns->turns[order[position - 1]].start_s >
+                   turns->turns[order[position]].start_s) {
+            int swap = order[position - 1];
+            order[position - 1] = order[position];
+            order[position] = swap;
+            position--;
+        }
+    }
+}
+
+static void check_markdown_turns(const char *md, const ascolto_live_turns_t *turns,
+                                 const char *label) {
+    char sources[ASCOLTO_LIVE_TURNS_MAX][ASCOLTO_LIVE_TURN_TEXT_MAX];
+    int count = markdown_sources(md, sources, ASCOLTO_LIVE_TURNS_MAX);
+    char message[160];
+    snprintf(message, sizeof(message), "%s Markdown has one block per final turn", label);
+    int expected = turns ? turns->count : 0;
+    check(count == expected, message);
+    if (count != expected) return;
+    int order[ASCOLTO_LIVE_TURNS_MAX];
+    sorted_turn_order(turns, order);
+    bool matches = true;
+    for (int index = 0; index < count; index++)
+        if (strcmp(sources[index], turns->turns[order[index]].text) != 0) matches = false;
+    snprintf(message, sizeof(message),
+             "%s Markdown uses final text once, in timeline order", label);
+    check(matches, message);
+}
+
 /* Drafts precede corrections (by turn id), corrections never name a turn the
  * watermark had already retired, and a JSON-channel with no speech has none. */
 static void check_refined_events(const char *jsonl, const ascolto_live_turns_t *turns) {
@@ -446,10 +502,19 @@ static void test_refinement_with_fake(ascolto_whistle_t *whistle,
     check(strstr(ascolto_live_runtime_keywords(session.runtime), "PipeWire") != NULL &&
               strstr(ascolto_live_runtime_keywords(session.runtime), "Acme Robotics") != NULL,
           "the refiner prompt carries keywords and attendees");
-    refine_session_feed(&session, audio, repeats, false);
+    refine_session_feed(&session, audio, repeats - 2, false);
+    usleep(1000 * 1000);
+    char *mid_markdown = read_file(session.md_path);
+    refine_session_feed(&session, audio, 2, false);
     refine_session_close(&session, &refined_turns, &jsonl, &md);
 
     check(jsonl != NULL && md != NULL, "refinement artifacts exist");
+    check(mid_markdown != NULL && strstr(mid_markdown, "## [") != NULL,
+          "the Markdown snapshot mid-run contains final turns");
+    check(mid_markdown && md && !strncmp(md, mid_markdown, strlen(mid_markdown)),
+          "the Markdown is append-only during capture");
+    check_markdown_turns(md, &refined_turns, "refined");
+    free(mid_markdown);
     if (!jsonl) return;
     check(fast.calls >= 1, "the refiner is called for a speaking channel");
     check(fast.last_count > 0 && fast.last_count <= ASCOLTO_SAMPLE_RATE * 31,
@@ -814,6 +879,7 @@ int main(void) {
         check(strstr(jsonl, "\"status\":\"ok\"") != NULL, "translation succeeded");
     }
     if (md) check(strstr(md, "# Live translation") != NULL, "Markdown header");
+    check_markdown_turns(md, &turns, "baseline");
     free(jsonl);
     free(md);
 

@@ -166,6 +166,86 @@ static void write_start(ascolto_live_runtime_t *runtime) {
     pthread_mutex_unlock(&runtime->artifact_lock);
 }
 
+/* The Markdown is a derived view: final text only, appended once per turn in
+ * global start order. Drafts stay in the JSONL and the panel until final. */
+static bool write_markdown_turn_locked(ascolto_live_runtime_t *runtime,
+                                       const ascolto_live_turn_t *turn) {
+    char time[16];
+    timestamp(turn->start_s, time, sizeof(time));
+    bool mic = turn->channel == ASCOLTO_CHANNEL_MIC;
+    if (fprintf(runtime->md, "## [%s] %s%s%s\n\n%s\n\n", time, mic ? "Io" : "Altri",
+                turn->language[0] ? " · " : "", turn->language, turn->text) < 0)
+        return false;
+    if (turn->translated && turn->translation[0]) {
+        if (fprintf(runtime->md, "%s\n\n", turn->translation) < 0) return false;
+    } else if (fprintf(runtime->md, "_Traduzione non disponibile._\n\n") < 0) {
+        return false;
+    }
+    return true;
+}
+
+static void sort_turns_by_start(const ascolto_live_turns_t *turns, int *order, int count) {
+    for (int index = 0; index < count; index++) {
+        order[index] = index;
+        int position = index;
+        while (position > 0 &&
+               turns->turns[order[position - 1]].start_s >
+                   turns->turns[order[position]].start_s) {
+            int swap = order[position - 1];
+            order[position - 1] = order[position];
+            order[position] = swap;
+            position--;
+        }
+    }
+}
+
+/* artifact_lock is held by the caller; live_lock is taken here and released
+ * before write_failure, which takes it again through set_status. */
+static void flush_markdown_locked(ascolto_live_runtime_t *runtime, bool force_oldest) {
+    if (!runtime) return;
+    if (ensure_artifact(runtime)) {
+        write_failure(runtime);
+        return;
+    }
+    bool failed = false;
+    pthread_mutex_lock(&runtime->app->live_lock);
+    ascolto_live_turns_t *turns = &runtime->app->live_turns;
+    int count = turns->count;
+    if (force_oldest && count >= ASCOLTO_LIVE_TURNS_MAX && !turns->turns[0].exported)
+        turns->turns[0].settled = true;
+
+    int order[ASCOLTO_LIVE_TURNS_MAX];
+    sort_turns_by_start(turns, order, count);
+    for (int index = 0; index < count; index++) {
+        ascolto_live_turn_t *turn = &turns->turns[order[index]];
+        if (turn->exported) continue;
+        /* The file is a timeline prefix: never skip an unsettled turn. */
+        if (!turn->settled) break;
+        if (!write_markdown_turn_locked(runtime, turn)) {
+            failed = true;
+            break;
+        }
+        turn->exported = true;
+    }
+    /* Eviction cannot wait for prefix order: keep the oldest turn in the file
+       even if an earlier-start turn is still a draft. */
+    if (force_oldest && count >= ASCOLTO_LIVE_TURNS_MAX && !turns->turns[0].exported) {
+        ascolto_live_turn_t *oldest = &turns->turns[0];
+        if (write_markdown_turn_locked(runtime, oldest)) oldest->exported = true;
+        else failed = true;
+    }
+    if (fflush(runtime->md) != 0) failed = true;
+    pthread_mutex_unlock(&runtime->app->live_lock);
+    if (failed) write_failure(runtime);
+}
+
+static void flush_markdown(ascolto_live_runtime_t *runtime) {
+    if (!runtime) return;
+    pthread_mutex_lock(&runtime->artifact_lock);
+    flush_markdown_locked(runtime, false);
+    pthread_mutex_unlock(&runtime->artifact_lock);
+}
+
 /* Returns the ordinal of the turn the caption became, or 0 when it did not
  * reach the display. The display is written either way, because losing the
  * panel does not help a broken disk. */
@@ -178,11 +258,12 @@ static uint32_t write_caption(ascolto_live_runtime_t *runtime, bool mic, double 
         pthread_mutex_unlock(&runtime->artifact_lock);
         return 0;
     }
+    /* A full store evicts its oldest turn: put it in the Markdown first. */
+    if (runtime->app->live_turns.count >= ASCOLTO_LIVE_TURNS_MAX)
+        flush_markdown_locked(runtime, true);
     /* The turn exists before its event, so a correction can name it. */
     uint32_t ordinal = append_live_turn(runtime, mic, start_s, end_s, language, source,
                                         translated, translated_ok);
-    char time[16];
-    timestamp(start_s, time, sizeof(time));
     fprintf(runtime->jsonl, "{\"event\":\"live_translation\",\"provisional\":true,"
             "\"channel\":\"%s\",\"speaker\":\"%s\",\"turn\":%u,"
             "\"start_s\":%.3f,\"end_s\":%.3f,\"text\":",
@@ -195,22 +276,12 @@ static uint32_t write_caption(ascolto_live_runtime_t *runtime, bool mic, double 
     fprintf(runtime->jsonl, ",\"model\":\"%s\",\"status\":\"%s\"}}\n",
             runtime->translator ? "apple" : "unavailable",
             translated_ok ? "ok" : "unavailable");
-    bool ok = fflush(runtime->jsonl) == 0;
-
-    if (fprintf(runtime->md, "## [%s] %s%s%s\n\n%s\n\n", time, mic ? "Io" : "Altri",
-                language && language[0] ? " · " : "", language ? language : "", source) < 0)
-        ok = false;
-    if (translated_ok && translated && translated[0]) {
-        if (fprintf(runtime->md, "%s\n\n", translated) < 0) ok = false;
-    } else if (fprintf(runtime->md, "_Traduzione non disponibile._\n\n") < 0) {
-        ok = false;
-    }
-    if (fflush(runtime->md) != 0) ok = false;
-    if (!ok) {
+    if (fflush(runtime->jsonl) != 0) {
         write_failure(runtime);
         pthread_mutex_unlock(&runtime->artifact_lock);
         return ordinal;
     }
+    flush_markdown_locked(runtime, false);
     runtime->turns++;
     char status[128];
     snprintf(status, sizeof(status), runtime->translate ? "Traduzione live · %d turni"
@@ -357,6 +428,7 @@ static bool plan_next_window(ascolto_live_runtime_t *runtime, ascolto_channel_t 
         }
     }
     pthread_mutex_unlock(&runtime->app->live_lock);
+    if (planned) flush_markdown(runtime);
     return planned;
 }
 
@@ -694,11 +766,6 @@ void ascolto_live_runtime_stop(ascolto_live_runtime_t *runtime) {
         pthread_join(runtime->refine_thread, NULL);
         runtime->refine_started = false;
     }
-    free(runtime->sys_channel);
-    free(runtime->mic_channel);
-    ascolto_translation_destroy(runtime->translator);
-    if (runtime->jsonl) fclose(runtime->jsonl);
-    if (runtime->md) fclose(runtime->md);
     pthread_mutex_lock(&runtime->app->live_lock);
     /* The call is over: no window can reach any turn again. */
     for (int position = 0; position < runtime->app->live_turns.count; position++)
@@ -707,5 +774,12 @@ void ascolto_live_runtime_stop(ascolto_live_runtime_t *runtime) {
     runtime->app->live_language_missing = false;
     snprintf(runtime->app->live_status, sizeof(runtime->app->live_status), "Traduzione live terminata");
     pthread_mutex_unlock(&runtime->app->live_lock);
+    /* Every turn is final now: write the remaining timeline prefix. */
+    flush_markdown(runtime);
+    free(runtime->sys_channel);
+    free(runtime->mic_channel);
+    ascolto_translation_destroy(runtime->translator);
+    if (runtime->jsonl) fclose(runtime->jsonl);
+    if (runtime->md) fclose(runtime->md);
     runtime_free(runtime);
 }
