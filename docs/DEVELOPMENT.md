@@ -93,10 +93,16 @@ opened and cancelled, and a finished run is represented by the worker's real
 output files and artifact rows. The suite runs with
 `ASCOLTO_SILENT_AUDIO=1`: the player keeps its real timeline on the wall clock
 but never opens an audio device, so the tests make no sound.
-`make dmg` assembles the bundle and writes `dist/Ascolto-<version>.dmg`: the app
-with an `Applications` shortcut, compressed, ad-hoc signed like the bundle. The
-permission prompt still appears on the first launch of the copy, because the
-signature is local rather than a Developer ID.
+`make dmg` writes `dist/Ascolto-<version>.dmg` with the signed app and an
+`Applications` shortcut. The first release build downloads the Apple Silicon
+CPython distribution and dependency wheels pinned in `scripts/dmg-runtime.sha256`.
+It verifies each download and caches it in `build/dmg-runtime`. Set
+`ASCOLTO_DMG_CACHE` to reuse a populated cache offline. The DMG build installs
+the wheels in its staging copy, checks the interpreter, native dependencies
+and TLS certificates, and signs the app and image with `CODESIGN_IDENTITY`
+(ad hoc by default). `make bundle` continues to use the local development
+environment. When updating the worker requirements, update the pinned wheels
+and their upstream SHA-256 digests in the same change.
 
 See [LOCAL_STT.md](LOCAL_STT.md) for opt-in native runtime and production-pipeline
 verification with preinstalled weights and synthetic speech.

@@ -152,6 +152,7 @@ $(BUNDLE_STAMP): $(APP_BIN) models/whistle.cact $(RUNTIME_FILES) assets/chatgpt-
 		'  <key>CFBundleExecutable</key><string>Ascolto</string>' \
 		'  <key>CFBundleIdentifier</key><string>com.cristianbianco.ascolto</string>' \
 		'  <key>CFBundleName</key><string>Ascolto</string>' \
+		"  <key>LSMinimumSystemVersion</key><string>$$(vtool -show-build $(APP_BIN) | awk '/minos / {version=$$2} END {print (version+0 >= 26 ? version : "26.0")}')</string>" \
 		'  <key>CFBundleDisplayName</key><string>Ascolto</string>' \
 		'  <key>CFBundleIconFile</key><string>Ascolto</string>' \
 		'  <key>CFBundlePackageType</key><string>APPL</string>' \
@@ -240,8 +241,9 @@ probe: build
 	./$(HARNESS) probe-engine
 
 # Distribution image: `make dmg` assembles the bundle first, then packages it.
+.PHONY: dmg
 dmg: bundle
-	@sh scripts/make_dmg.sh $(APP_BUNDLE) dist
+	@sh scripts/make_dmg.sh $(APP_BUNDLE) dist "$(CODESIGN_IDENTITY)"
 
 run: bundle
 	open $(APP_BUNDLE)
