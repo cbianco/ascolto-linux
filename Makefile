@@ -38,6 +38,8 @@ deps:
 
 -include $(CORE_OBJS:.o=.d)
 
+$(CORE_OBJS): | deps
+
 build/%.o: src/%.c
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c $< -o $@

@@ -74,7 +74,10 @@ Native and Python publishers derive Markdown/JSONL from committed rows. JSONL
 includes both `start_s/end_s` and `start_sec/end_sec`, diagnostics and immutable
 `db:<session>:<utterance>` source IDs. An earlier late turn cannot renumber recap
 citations. New Markdown uses English prose; original imported transcripts are
-never rewritten or republished merely because bootstrap ran.
+never overwritten. A speaker edit on an imported call publishes both formats
+to a private folder under `Edited transcripts` beside the database. The archive
+and recap worker read these copies, and paths to the originals still resolve
+to the same call.
 
 Publication reserves a database write transaction while rendering and replacing
 both files. Each uses a sibling owner-only temporary file, flush/fsync, atomic
@@ -264,5 +267,4 @@ Activity groups child sessions under their source call, the Calls list shows one
 card per call (searching the versions' text), and all implicit
 latest-call/archive selectors exclude children. No additional schema migration
 is required. Explicit re-transcription never automatically launches recap or cloud
-work. Future session deletion or archive-moving operations must account for this
-metadata relationship and for native jobs' frozen PCM paths.
+work. macOS call deletion includes the related versions and each native job's recorded PCM paths. It takes the per-session writer reservations and records a macOS Trash plan under a unique `macos.trash.*` key in `native_settings` in the same transaction as the row deletion. The plan records the volume, inode and creation time before any file moves. Reopening Calls retries committed plans and protects replacement files and paths now registered to another session.

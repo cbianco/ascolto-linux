@@ -12,6 +12,7 @@
 @property (nonatomic, copy) NSString* language;
 @property (nonatomic, copy) NSString* original;
 @property (nonatomic, copy) NSString* translation;
+@property (nonatomic) BOOL unavailable;
 @end
 @implementation AscoltoLiveTurn
 @end
@@ -85,6 +86,7 @@ static NSArray<AscoltoLiveTurn*>* ascolto_parse_live_turns(NSString* text) {
             NSArray<NSString*>* parts = [who componentsSeparatedByString:@"·"];
             turn.speaker = live_trimmed(parts.firstObject);
             if (parts.count > 1) turn.language = live_trimmed(parts[1]);
+            turn.unavailable = parts.count > 2 && [live_trimmed(parts[2]) isEqual:@"unavailable"];
             if (arrow.location != NSNotFound)
                 turn.language = live_trimmed([rest substringFromIndex:arrow.location + 1]);
         }
@@ -117,22 +119,18 @@ void ascolto_live_last_pair(ascolto_live_app_t* app, NSString** original,
 /* A turn shows the translation it actually has. One missing pack must not hide
  * translations that succeeded earlier in the same call, so the current badge
  * state is never applied to a finished turn. */
-static BOOL live_turn_translated(AscoltoLiveTurn* turn, BOOL languageMissing) {
-    (void)languageMissing;
-    if (!turn.translation.length) return NO;
-    NSString* unavailable = ASTR(@"Translation unavailable");
-    return ![turn.translation isEqualToString:unavailable] &&
-           ![turn.translation isEqualToString:@"Traduzione non disponibile"];
+static BOOL live_turn_translated(AscoltoLiveTurn* turn) {
+    return turn.translation.length > 0 && !turn.unavailable;
 }
 
 static NSArray<AscoltoLiveSearchMatch*>* ascolto_live_search_matches(
-    NSArray<AscoltoLiveTurn*>* turns, NSString* query, BOOL languageMissing) {
+    NSArray<AscoltoLiveTurn*>* turns, NSString* query) {
     if (!query.length) return @[];
     NSMutableArray<AscoltoLiveSearchMatch*>* matches = [NSMutableArray array];
     NSStringCompareOptions options = NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch;
     for (NSUInteger turnIndex = 0; turnIndex < turns.count; turnIndex++) {
         AscoltoLiveTurn* turn = turns[turnIndex];
-        NSArray<NSString*>* fields = live_turn_translated(turn, languageMissing)
+        NSArray<NSString*>* fields = live_turn_translated(turn)
             ? @[@"translation", @"original"] : @[@"original"];
         for (NSString* field in fields) {
             NSString* text = [field isEqualToString:@"translation"] ? turn.translation : turn.original;
@@ -404,9 +402,16 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
 @property (nonatomic, assign) BOOL renderedLanguageMissing;
 @property (nonatomic, assign) BOOL renderedSearchActive;
 @property (nonatomic, assign) BOOL languageMissing;
-/* Translation is an add-on: when it is off, turns are plain transcript and
-   must not advertise a missing translation. */
-@property (nonatomic, assign) BOOL translationEnabled;
+@property (nonatomic, strong) NSOperationQueue* archiveQueue;
+@property (nonatomic, strong) NSBlockOperation* archiveRead;
+@property (nonatomic, copy) NSArray<NSString*>* archiveKey;
+@property (nonatomic) int64_t archivePosition;
+@property (nonatomic) double archiveTimeOffset;
+@property (nonatomic, strong) NSMutableArray<AscoltoLiveTurn*>* archiveTurns;
+@property (nonatomic, strong) NSMutableArray<AscoltoLiveSearchMatch*>* archiveMatches;
+@property (nonatomic) BOOL showingArchiveSearch;
+@property (nonatomic) BOOL captionWriteFailed;
+@property (nonatomic, copy) NSString* lastPanelText;
 @property (nonatomic, assign) BOOL searchActive;
 @property (nonatomic, assign) BOOL following;
 @property (nonatomic, assign) BOOL followingBeforeSearch;
@@ -442,6 +447,9 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     self = [super init];
     if (!self) return nil;
     _app = app;
+    _archiveQueue = [NSOperationQueue new];
+    _archiveQueue.maxConcurrentOperationCount = 1;
+    _archiveQueue.qualityOfService = NSQualityOfServiceUtility;
     _textSize = [self textSizeForIndex:[self storedTextSizeIndex]];
     _renderedTurns = -1;
     _following = YES;
@@ -989,8 +997,9 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
 - (void)scrollToCurrentMatch {
     if (!_searchActive || !_searchMatches.count) return;
     AscoltoLiveSearchMatch* match = _searchMatches[_searchIndex];
-    if (match.turnIndex >= _turnViews.count) return;
-    NSView* view = _turnViews[match.turnIndex];
+    NSUInteger index = _showingArchiveSearch ? 0 : match.turnIndex;
+    if (index >= _turnViews.count) return;
+    NSView* view = _turnViews[index];
     [view scrollRectToVisible:NSInsetRect(view.bounds, 0, -8)];
 }
 
@@ -1075,6 +1084,8 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
 - (void)updateFooter {
     if (_stopConfirming) {
         _footerStatus.stringValue = ASTR(@"Click to confirm");
+    } else if (_captionWriteFailed) {
+        _footerStatus.stringValue = ASTR(@"Live captions could not be saved.");
     } else if (AscoltoLivePanelHideOnShare()) {
         _footerStatus.stringValue = ASTR(@"Excluded from screen sharing when possible");
     } else {
@@ -1155,7 +1166,7 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     head.spacing = 8;
 
     NSString* unavailable = ASTR(@"Translation unavailable");
-    BOOL translated = live_turn_translated(turn, _languageMissing);
+    BOOL translated = live_turn_translated(turn);
     NSString* primary = translated ? turn.translation : turn.original;
     /* Original only is quieter than a translation, as in the design. */
     /* The type follows the turn, not the current pack: a translated turn keeps
@@ -1201,8 +1212,8 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
                                                                    AscoltoTheme.muted, secondaryRanges,
                                                                    secondaryCurrent);
         [lines addObject:original];
-    } else if (!translated && !_languageMissing && _translationEnabled) {
-        /* No note when translation is simply off: the turn is a transcript. */
+    } else if (turn.unavailable && !_languageMissing) {
+        /* Only the turn that requested a translation can report a failed one. */
         NSTextField* note = live_wrapping_label(unavailable, [AscoltoTheme captionFont], AscoltoTheme.muted);
         note.identifier = @"liveNote";
         [lines addObject:note];
@@ -1229,7 +1240,10 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
         [view removeFromSuperview];
     }
     NSMutableArray<NSView*>* views = [NSMutableArray array];
-    for (NSUInteger index = 0; index < turns.count; index++) {
+    NSRange visible = NSMakeRange(0, turns.count);
+    if (_showingArchiveSearch && _searchMatches.count)
+        visible = NSMakeRange(_searchMatches[_searchIndex].turnIndex, 1);
+    for (NSUInteger index = visible.location; index < NSMaxRange(visible); index++) {
         /* The missing-language view reads original only, without the latest
          * box; search keeps the amber highlights on their own. */
         BOOL highlighted = !_languageMissing && !_searchActive && index + 1 == turns.count;
@@ -1266,11 +1280,101 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     _backToLive.hidden = atBottom;
 }
 
+/* Once the panel has evicted a turn, search the committed JSONL off-main. A
+ * query keeps only matching turns and resumes at its last complete record when
+ * new captions arrive. Navigating a match creates views only for that turn. */
+- (void)searchArchive:(NSString*)path through:(int64_t)end {
+    NSArray* key = end > 0 && _searchActive && _searchQuery.length && path.length
+        ? @[path, _searchQuery] : nil;
+    if (![key isEqual:_archiveKey] && (key || _archiveKey)) {
+        [_archiveRead cancel];
+        _archiveRead = nil;
+        _archiveKey = key;
+        _archivePosition = 0;
+        _archiveTimeOffset = 0;
+        _archiveTurns = key ? [NSMutableArray array] : nil;
+        _archiveMatches = key ? [NSMutableArray array] : nil;
+        _renderedTurns = -1;
+    }
+    if (!key || _archiveRead || end <= _archivePosition) return;
+
+    NSString* query = _searchQuery;
+    int64_t begin = _archivePosition;
+    double initialOffset = _archiveTimeOffset;
+    NSUInteger firstTurn = _archiveTurns.count;
+    NSBlockOperation* read = [NSBlockOperation new];
+    __weak NSBlockOperation* weakRead = read;
+    __weak AscoltoLivePanel* weakSelf = self;
+    [read addExecutionBlock:^{
+        NSBlockOperation* operation = weakRead;
+        NSMutableArray* turns = [NSMutableArray array];
+        NSMutableArray* matches = [NSMutableArray array];
+        double offset = initialOffset;
+        int64_t position = begin;
+        FILE* file = fopen(path.fileSystemRepresentation, "rb");
+        if (file && !fseeko(file, begin, SEEK_SET)) {
+            char* bytes = NULL;
+            size_t capacity = 0;
+            while (position < end && !operation.cancelled) {
+                ssize_t length = getline(&bytes, &capacity, file);
+                if (length <= 0 || bytes[length - 1] != '\n' || length > end - position) break;
+                position += length;
+                @autoreleasepool {
+                    NSData* line = [NSData dataWithBytesNoCopy:bytes length:(NSUInteger)length freeWhenDone:NO];
+                    id entry = [NSJSONSerialization JSONObjectWithData:line options:0 error:NULL];
+                    if (![entry isKindOfClass:NSDictionary.class]) continue;
+                    if ([entry[@"event"] isEqual:@"live_translation_start"]) {
+                        id start = entry[@"start_offset_s"];
+                        offset = [start isKindOfClass:NSNumber.class] ? [start doubleValue] : 0;
+                        continue;
+                    }
+                    if (![entry[@"event"] isEqual:@"live_translation"] ||
+                        ![entry[@"text"] isKindOfClass:NSString.class] ||
+                        ![entry[@"start_s"] isKindOfClass:NSNumber.class]) continue;
+                    AscoltoLiveTurn* turn = [AscoltoLiveTurn new];
+                    turn.original = entry[@"text"];
+                    turn.speaker = [entry[@"channel"] isEqual:@"MIC"] ? @"Io" : @"Altri";
+                    if ([entry[@"language"] isKindOfClass:NSString.class]) turn.language = entry[@"language"];
+                    NSUInteger seconds = (NSUInteger)MAX(0, llround([entry[@"start_s"] doubleValue] + offset));
+                    turn.time = [NSString stringWithFormat:@"%02lu:%02lu", (unsigned long)(seconds/60), (unsigned long)(seconds%60)];
+                    NSDictionary* translation = entry[@"translation"];
+                    if ([translation isKindOfClass:NSDictionary.class]) {
+                        if ([translation[@"text"] isKindOfClass:NSString.class]) turn.translation = translation[@"text"];
+                        turn.unavailable = [translation[@"status"] isEqual:@"unavailable"];
+                    }
+                    NSArray* found = ascolto_live_search_matches(@[turn], query);
+                    if (!found.count) continue;
+                    for (AscoltoLiveSearchMatch* match in found) match.turnIndex = firstTurn + turns.count;
+                    [turns addObject:turn];
+                    [matches addObjectsFromArray:found];
+                }
+            }
+            free(bytes);
+        }
+        if (file) fclose(file);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            AscoltoLivePanel* panel = weakSelf;
+            if (!panel || operation.cancelled || panel.archiveRead != operation) return;
+            panel.archiveRead = nil;
+            if (position == begin) return;
+            [panel.archiveTurns addObjectsFromArray:turns];
+            [panel.archiveMatches addObjectsFromArray:matches];
+            panel.archivePosition = position;
+            panel.archiveTimeOffset = offset;
+            panel.renderedTurns = -1;
+            [panel refresh];
+        });
+    }];
+    _archiveRead = read;
+    [_archiveQueue addOperation:read];
+}
+
 - (void)refresh {
     if (!_app) return;
     char text[16384] = {0};
     bool languageMissing = false;
-    ascolto_live_app_copy_live_state(_app, text, sizeof(text), NULL, 0, NULL, &languageMissing);
+    ascolto_live_archive_snapshot_t archive = {0};
+    ascolto_live_app_copy_panel_state(_app, text, sizeof(text), NULL, 0, NULL, &languageMissing, &archive);
     ascolto_live_snapshot_t snapshot;
     ascolto_live_app_read_snapshot(_app, &snapshot);
 
@@ -1290,8 +1394,9 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     }
 
     _languageMissing = languageMissing;
-    _translationEnabled = snapshot.config.live_translation;
-    NSArray<AscoltoLiveTurn*>* turns = ascolto_parse_live_turns(text[0] ? [NSString stringWithUTF8String:text] : nil);
+    _captionWriteFailed = archive.write_failed;
+    NSString* panelText = [NSString stringWithUTF8String:text] ?: @"";
+    NSArray<AscoltoLiveTurn*>* turns = ascolto_parse_live_turns(panelText);
 
     _stateLabel.stringValue = [self stateTextForSnapshot:&snapshot];
     _statusDot.fillColor = snapshot.session_paused
@@ -1312,7 +1417,14 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
     [self refreshPauseButton:&snapshot];
     [self updateFooter];
 
-    _searchMatches = ascolto_live_search_matches(turns, _searchQuery, languageMissing);
+    [self searchArchive:[NSString stringWithUTF8String:archive.path] through:archive.end];
+    _showingArchiveSearch = _archivePosition > 0;
+    if (_showingArchiveSearch) {
+        turns = _archiveTurns;
+        _searchMatches = _archiveMatches;
+    } else {
+        _searchMatches = ascolto_live_search_matches(turns, _searchQuery);
+    }
     if ((NSInteger)_searchMatches.count <= _searchIndex)
         _searchIndex = MAX(0, (NSInteger)_searchMatches.count - 1);
     [self updateSearchControls];
@@ -1321,7 +1433,9 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
         (_searchActive && (![(_searchQuery ?: @"") isEqualToString:(_renderedSearchQuery ?: @"")] ||
                            _searchIndex != _renderedSearchIndex ||
                            (NSInteger)_searchMatches.count != _renderedSearchMatches));
-    BOOL rerender = (NSInteger)turns.count != _renderedTurns ||
+    BOOL textChanged = ![panelText isEqualToString:_lastPanelText];
+    _lastPanelText = panelText;
+    BOOL rerender = (textChanged && !_showingArchiveSearch) || (NSInteger)turns.count != _renderedTurns ||
                     languageMissing != _renderedLanguageMissing || searchChanged;
     if (rerender) {
         _renderedTurns = (NSInteger)turns.count;
@@ -1337,7 +1451,7 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
         if (_searchActive) [self scrollToCurrentMatch];
         _adjustingScroll = NO;
     }
-    _emptyState.hidden = turns.count > 0;
+    _emptyState.hidden = turns.count > 0 || _showingArchiveSearch;
     _backToLive.hidden = _following || [self isAtBottom] || _searchActive;
 }
 

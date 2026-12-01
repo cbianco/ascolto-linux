@@ -62,7 +62,9 @@ int main(void) {
     for (int position = 0; position < audio.num_samples; position += 320) {
         int count = audio.num_samples - position;
         if (count > 320) count = 320;
-        ascolto_live_runtime_feed(runtime, audio.samples + position, count);
+        ascolto_live_runtime_feed(runtime, ASCOLTO_CHANNEL_SYS, audio.samples + position, count);
+        ascolto_live_runtime_feed(runtime, ASCOLTO_CHANNEL_MIC, audio.samples + position, count);
+        usleep(count * 1000000LL / ASCOLTO_SAMPLE_RATE);
     }
     ascolto_live_runtime_stop(runtime);
     ascolto_audio_free(&audio);
@@ -80,7 +82,17 @@ int main(void) {
         check(strstr(jsonl, "microphone") != NULL, "Whistle recognized the English fixture");
         check(strstr(jsonl, "\"translation\":") != NULL, "JSONL contains a translation object");
         check(strstr(jsonl, "\"target_language\":\"it\"") != NULL, "translation target is Italian");
-        check(strstr(jsonl, "\"status\":\"ok\"") != NULL, "translation succeeded");
+        char *end = NULL;
+        bool mic = false, sys = false;
+        for (char *line = strtok_r(jsonl, "\n", &end); line; line = strtok_r(NULL, "\n", &end)) {
+            if (!strstr(line, "\"event\":\"live_translation\"")) continue;
+            check(strstr(line, "\"status\":\"not_requested\"") != NULL,
+                  "source-only caption records translation as disabled");
+            if (!strstr(line, "microphone")) continue;
+            mic |= strstr(line, "\"channel\":\"MIC\"") != NULL;
+            sys |= strstr(line, "\"channel\":\"SYS\"") != NULL;
+        }
+        check(mic && sys, "Whistle saved the recognized fixture for each channel");
     }
     if (md) check(strstr(md, "# Live translation") != NULL, "Markdown header");
     free(jsonl);

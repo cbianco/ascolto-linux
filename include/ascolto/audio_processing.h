@@ -6,6 +6,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+float ascolto_audio_peak(const float *samples, int count);
 float ascolto_audio_rms_db(const float *samples, int count);
 
 /* Transport bounds, not speech decisions. Every sample reaches the model. */

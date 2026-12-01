@@ -4,6 +4,8 @@
 The commands below describe macOS verification and tooling.
 
 - `make test`: builds everything, runs all 10 test suites (`./bin/ascolto-harness test`, 19 checks), including eight acoustic rooms and capture queue/original-audio verification, plus four concurrency/timeline regressions (`./bin/ascolto-regression`), portable queue/complete-audio checks, CLI/socket/archive regressions (`./bin/ascolto-control-test`), and the UI smoke test (`./bin/ascolto --smoke-test`). CoreAudio checks and fixture synthesis require access to macOS services outside a restricted sandbox.
+- `make test-live-runtime` feeds the same English clip to the microphone and system-audio workers, runs Whistle locally and checks both original captions. Make generates the clip with the macOS speech service on a fresh checkout.
+- `make test-translation` exercises the installed and missing language-pack responses with an offline helper. It also runs the Apple helper when the SDK supports it. The on-device translation check prints a skip when the English-to-Italian pack is unavailable.
 - `make room-bench`: exercises the production live pipeline with deterministic headphones, speaker bleed, quiet replies, local interruptions, irregular callback sizes, long turns, and three remote speakers. Writes input WAVs, transcripts, and `tests/room-results/metrics.jsonl`; fails on altered PCM, processing errors or incomplete audio timelines.
   Keyword recovery, extra MIC text and speaker counts are reported observations:
   the model receives speaker playback unchanged, and each audio request can
@@ -13,8 +15,10 @@ The commands below describe macOS verification and tooling.
 - `make test-permissions`: opt-in verification that the Microphone and call
   audio actions ask macOS for access instead of only opening System Settings.
   It drives the real menu actions and checks `tccd` logs; the app quits after a
-  few seconds, dismissing unanswered prompts. On a machine where the permission
-  is already allowed the check passes without exercising the prompt.
+  few seconds, dismissing unanswered prompts. An explicit grant passes directly.
+  An undetermined state requires a matching, non-preflight TCC request for
+  the app. A screen capture request cannot satisfy the call audio check.
+  `make test-permission-states` exercises these rules using offline logs.
 - `make run`: packages, signs with `CODESIGN_IDENTITY` (ad-hoc `-` by
   default), and launches `bin/Ascolto.app`.
   Use `make run CODESIGN_IDENTITY="Developer ID Application: Name (TEAMID)"`

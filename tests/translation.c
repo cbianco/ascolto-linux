@@ -32,7 +32,18 @@ int main(int argc, char **argv) {
     char status[64] = {0};
     int rc = ascolto_translation_status(translation, "en", "it", status, sizeof(status));
     printf("status en->it: rc=%d value=%s\n", rc, status);
-    if (rc == ASCOLTO_TRANSLATION_NOT_INSTALLED) {
+    if (rc == ASCOLTO_TRANSLATION_OK && strcmp(status, "supported") == 0) {
+        char text[64] = {0}, error[64] = {0};
+        rc = ascolto_translation_translate(translation, "Hello", "en", "it",
+                                           text, sizeof(text), error, sizeof(error));
+        check(rc == ASCOLTO_TRANSLATION_NOT_INSTALLED && !text[0],
+              "an uninstalled supported pair reports a missing pack");
+        puts("SKIP installed-pack translation: English to Italian is not installed");
+        ascolto_translation_destroy(translation);
+        return failures ? 1 : 77;
+    }
+    if (rc == ASCOLTO_TRANSLATION_OK && strcmp(status, "unsupported") == 0) {
+        puts("SKIP installed-pack translation: English to Italian is unsupported");
         ascolto_translation_destroy(translation);
         return 77;
     }
@@ -47,7 +58,8 @@ int main(int argc, char **argv) {
                                        error, sizeof(error));
     printf("translate: rc=%d text=%s error=%s\n", rc, output, error);
     check(rc == ASCOLTO_TRANSLATION_OK, "translation request");
-    check(output[0] != '\0', "translation is non-empty");
+    check(output[0] != '\0' && strcmp(output, "Can everyone hear me okay?") != 0,
+          "translation returns target-language text");
 
     memset(output, 0, sizeof(output));
     memset(error, 0, sizeof(error));

@@ -24,6 +24,16 @@ static NSString* menu_text(const char* text) {
 @property (nonatomic, strong) NSColor* dotColor;
 @end
 
+static const char* permission_state_name(ascolto_permission_state_t state) {
+    switch (state) {
+        case ASCOLTO_PERMISSION_GRANTED: return "granted";
+        case ASCOLTO_PERMISSION_DENIED: return "denied";
+        case ASCOLTO_PERMISSION_RESTRICTED: return "restricted";
+        case ASCOLTO_PERMISSION_NOT_DETERMINED: return "undetermined";
+    }
+    return "unknown";
+}
+
 @implementation AscoltoStatusDotView
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
@@ -953,17 +963,11 @@ static NSString* menu_text(const char* text) {
     ascolto_live_snapshot_t snapshot;
     ascolto_live_app_read_snapshot(_app, &snapshot);
     if (snapshot.audio_capture_permission == ASCOLTO_PERMISSION_GRANTED) return;
-    /* Audio-only consent is requested by attempting a process tap, which is the
-       same call the capture makes: macOS shows its own prompt instead of asking
-       for screen capture, which is a different service. */
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
-        ascolto_macos_request_audio_capture_permission(NULL, 0);
-        bool granted = ascolto_macos_audio_capture_permission_state() == ASCOLTO_PERMISSION_GRANTED;
-        ascolto_diagnostic("Call audio permission request granted=%d duration_ms=%.0f",
-                           granted, (CFAbsoluteTimeGetCurrent() - started) * 1000.0);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (!granted) [self openPrivacyPane:@"Privacy_ScreenCapture"];
+        bool started = ascolto_macos_request_audio_capture_permission();
+        ascolto_diagnostic("Call audio permission request started=%d", started);
+        if (!started) dispatch_async(dispatch_get_main_queue(), ^{
+            [self openPrivacyPane:@"Privacy_ScreenCapture"];
         });
     });
 }
@@ -1276,11 +1280,11 @@ int ascolto_run_menubar_app(ascolto_live_app_t* app, ascolto_macos_capture_t** c
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 ascolto_live_snapshot_t snapshot;
                 ascolto_live_app_read_snapshot(app, &snapshot);
-                printf("[permission-smoke] microphone-state=%d audio-state=%d snapshot-microphone=%d snapshot-audio=%d\n",
-                       (int)ascolto_macos_microphone_permission_state(),
-                       (int)ascolto_macos_audio_capture_permission_state(),
-                       (int)snapshot.microphone_permission,
-                       (int)snapshot.audio_capture_permission);
+                printf("[permission-smoke] microphone-state=%s audio-state=%s snapshot-microphone=%s snapshot-audio=%s\n",
+                       permission_state_name(ascolto_macos_microphone_permission_state()),
+                       permission_state_name(ascolto_macos_audio_capture_permission_state()),
+                       permission_state_name(snapshot.microphone_permission),
+                       permission_state_name(snapshot.audio_capture_permission));
                 fflush(NULL);
             });
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{

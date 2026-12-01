@@ -21,8 +21,9 @@
 @property (nonatomic, assign) NSInteger translationTurns;
 @property (nonatomic, assign) NSInteger translationUnavailable;
 @property (nonatomic, copy) NSString* snippet;
-/* Every committed turn of this call and of its local retranscription versions. */
-@property (nonatomic, copy) NSString* transcriptText;
+/* A search match in a particular transcript opens that version. A title
+ * or date match leaves the usual call overview selected. */
+@property (nonatomic, assign) int64_t matchedTranscriptID;
 @property (nonatomic, assign) BOOL failed;
 - (NSString*)durationText;
 - (NSString*)participantsText;
@@ -45,10 +46,13 @@
 @end
 
 /* Runs the query on a private serial queue and calls back on the main queue. */
-void AscoltoLoadRecentCalls(NSString* configPath, NSInteger limit, void (^completion)(NSArray<AscoltoCallRecord*>* calls));
+void AscoltoLoadCallPage(NSString* configPath, NSString* search, AscoltoCallRecord* after,
+                         NSInteger limit, void (^completion)(NSArray<AscoltoCallRecord*>* calls, BOOL hasMore));
 
 /* Facts that belong to one call and are read only when its detail opens. */
 @interface AscoltoCallDetail : NSObject
+@property (nonatomic, copy) NSArray<NSNumber*>* localVersionIDs;
+@property (nonatomic, assign) int64_t transcriptSessionID;
 @property (nonatomic, copy) NSArray<NSString*>* speakerLabels;
 /* Channel of each speaker label, in the same order as speakerLabels. */
 @property (nonatomic, copy) NSArray<NSString*>* speakerChannels;
@@ -96,17 +100,19 @@ void AscoltoLoadRecentCalls(NSString* configPath, NSInteger limit, void (^comple
 /* The artifacts whose file the history queue found readable, by kind. Reading
    the archive happens there, never on the main thread while rendering. */
 @property (nonatomic, copy) NSDictionary<NSString*, NSString*>* readableArtifacts;
+@property (nonatomic, copy) NSDictionary<NSString*, NSDate*>* modifiedDates;
 @property (nonatomic, copy) NSString* cloudResultModel;
 @end
 
 void AscoltoLoadCallDetail(NSString* configPath, int64_t sessionID, void (^completion)(AscoltoCallDetail* detail));
+void AscoltoLoadCallVersion(NSString* configPath, int64_t sessionID, int64_t versionID,
+                            void (^completion)(AscoltoCallDetail* detail));
 /* Bounded preview for the call detail tabs. */
 NSString* AscoltoReadPreview(NSString* path, NSUInteger maxCharacters);
 
-/* Archive writes, both off the UI thread. Rename keeps the artifact file names
- * and refuses an empty title. Delete moves the call folder and those of its
- * local retranscription versions to the Trash first, then removes the rows; a
- * Trash failure leaves the call intact. */
+/* Files queued by a committed deletion are retried when Calls opens. Pending
+ * paths can be shown even after the removed call has disappeared from the list. */
+void AscoltoRetryPendingTrash(NSString* config, void (^completion)(NSArray<NSString*>* paths));
 void AscoltoRenameCall(NSString* configPath, int64_t sessionID, NSString* title,
                        void (^completion)(BOOL saved));
 void AscoltoDeleteCall(NSString* configPath, int64_t sessionID,

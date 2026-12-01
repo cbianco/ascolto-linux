@@ -59,8 +59,8 @@ native GTK adapter, not a complete live GNOME Shell session.
 
 ## Settings and AI providers
 
-The menu bar stays short: state header, recording controls, `Traduzione live`
-(Command-L), the live panel (Option-Command-L), `Apri Ascolto`, Settings and
+The menu bar stays short: state header, recording controls, **Translate into Italian**
+(Command-L), **Live transcript** (Option-Command-L), `Apri Ascolto`, Settings and
 Quit; shortcuts work only while the menu is open, never globally. A missing
 required permission is the highlighted entry. Quitting while recording asks
 first, with Cancel as the default; the confirmed quit drains audio before closing
@@ -202,9 +202,9 @@ The **Live translation** settings page provides:
 - A Translation section with a toggle to translate into Italian during calls and
   an explicit note that processing stays on the Mac with no cloud egress.
 - A Live panel section with preferences that persist across sessions: segmented
-  text size selection (Small / Medium / Large), a toggle to hide the panel while
-  screen sharing, a toggle to keep the panel open when the call ends, and a hint
-  for the global shortcut (⌥⌘L).
+  text size selection (Small / Medium / Large), best-effort screen-sharing
+  exclusion, a toggle to keep the panel open when the call ends, and the status
+  menu shortcut for opening the panel (⌥⌘L).
 
 The **AI summaries** settings page provides:
 - Service selection and two distinct connection states:
@@ -248,11 +248,7 @@ Opening a call replaces the list with its header, the **Riassunto**,
 carries the title, date, start time, duration, participant count and the
 language of the committed turns; the folder action shows the call in Finder.
 The pencil edits the title in place: Return saves, Escape and an empty title
-restore the previous one, and the archive keeps its file names. The trash asks
-for confirmation, moves the call folder including its local retranscription
-versions to the Trash and then removes the call; the call being recorded has no
-trash action at all. Both writes run on the history queue through
-`ascolto_storage_session_title` and `ascolto_storage_session_delete`.
+restore the previous one, and the archive keeps its file names. Delete asks for confirmation and groups the source call with its local transcription versions. The history queue checks active writers, removes the database rows and records the owned files to move in one transaction. It then moves the files to the system Trash. Reopening Calls retries outstanding moves, and a retry button lists any remaining paths in its tooltip. A folder moves as a unit only when its contents belong to the deleted call.
 Dettagli lists participants, the transcription model and only the files that
 exist on disk, so a deleted artifact never appears. The transcript tab renders
 the committed turns in time order, each with a speaker avatar, name and start
@@ -261,9 +257,10 @@ Archives without committed rows still show their saved Markdown. A translated
 call offers **Originale**, **Entrambi** and **Italiano**; Entrambi puts the
 Italian in a quieter line under the original, the single-language views keep one
 line per turn. The selector reads the **Live translation** artifact, so a
-segment joins the canonical turn of the Others it overlaps most and a segment
-over no such turn is not shown; because segment times count from the live
-runtime's start, the artifact's start events record that runtime's offset on the
+segment joins the canonical turn on its channel with the greatest time overlap.
+Historical events without a channel use system audio. A segment with no matching
+turn stays in the artifact. Segment times count from the live runtime's start.
+The artifact's start events record that runtime's offset on the
 recording. Clicking a speaker name opens a small editor over the transcript,
 prefilled with the readable name and suggesting the call's calendar attendees;
 Return saves the name for every turn of that call and Escape cancels. Giving

@@ -336,6 +336,7 @@ static int start_session_unlocked(ascolto_live_app_t* app, bool is_manual) {
        that produced them, and only that one. */
     pthread_mutex_lock(&app->live_lock);
     app->live_text[0] = '\0';
+    app->live_archive = (ascolto_live_archive_snapshot_t){0};
     pthread_mutex_unlock(&app->live_lock);
     /* The live transcript starts with the call; translation stays off until the
        user asks for it, so the panel shows text without sending it anywhere. */
@@ -551,7 +552,6 @@ void ascolto_live_app_set_diarizer_threshold(ascolto_live_app_t* app, float thre
 
 void ascolto_live_app_set_live_translation(ascolto_live_app_t* app, bool enabled) {
     if (!app) return;
-    ascolto_live_runtime_t* stopped = NULL;
     pthread_mutex_lock(&app->lock);
     ascolto_config_t previous = app->config;
     app->config.live_translation = enabled;
@@ -568,19 +568,24 @@ void ascolto_live_app_set_live_translation(ascolto_live_app_t* app, bool enabled
     /* The transcript runtime stays attached while the call is open: turning
        translation off only stops the translation, never the captions. */
     pthread_mutex_unlock(&app->lock);
-    if (stopped) ascolto_live_runtime_stop(stopped);
 }
 
-void ascolto_live_app_copy_live_state(ascolto_live_app_t* app, char* text, size_t text_cap,
-                                      char* status, size_t status_cap, bool* active,
-                                      bool* language_missing) {
+void ascolto_live_app_copy_panel_state(ascolto_live_app_t* app, char* text, size_t text_cap,
+                                       char* status, size_t status_cap, bool* active,
+                                       bool* language_missing, ascolto_live_archive_snapshot_t* archive) {
     if (!app) return;
     pthread_mutex_lock(&app->live_lock);
     if (text && text_cap) snprintf(text, text_cap, "%s", app->live_text);
     if (status && status_cap) snprintf(status, status_cap, "%s", app->live_status);
     if (active) *active = app->live_active;
     if (language_missing) *language_missing = app->live_language_missing;
+    if (archive) *archive = app->live_archive;
     pthread_mutex_unlock(&app->live_lock);
+}
+
+void ascolto_live_app_copy_live_state(ascolto_live_app_t* app, char* text, size_t text_cap,
+                                      char* status, size_t status_cap, bool* active, bool* language_missing) {
+    ascolto_live_app_copy_panel_state(app, text, text_cap, status, status_cap, active, language_missing, NULL);
 }
 
 void ascolto_live_app_set_save_audio(ascolto_live_app_t* app, bool enabled) {

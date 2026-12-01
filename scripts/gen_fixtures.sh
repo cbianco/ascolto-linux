@@ -18,12 +18,19 @@ synth_clip() {
     say -v "${voice}" -o "${aiff}" "${text}"
     ffmpeg -y -loglevel error -i "${aiff}" -af "${filter}" -ar 16000 -ac 1 -c:a pcm_s16le "${out_wav}"
     # A sandboxed speech service can report success while producing digital silence.
-    if ! ffmpeg -hide_banner -i "${out_wav}" -af volumedetect -f null - 2>&1 | rg 'max_volume: -?[0-9]+\.' > /dev/null; then
+    if ! ffmpeg -hide_banner -i "${out_wav}" -af volumedetect -f null - 2>&1 | awk '/max_volume:/ && $(NF-1) + 0 > -90 && $(NF-1) != "-inf" { sound = 1 } END { exit !sound }'; then
         echo "[fixtures] ERROR: Silent synthesis for ${voice}; run with access to the macOS speech service." >&2
         return 1
     fi
     rm -f "${aiff}"
 }
+
+# English sample for multilingual check
+synth_clip "Daniel" \
+    "Hello everyone, the microphone is active and recording." \
+    "${TMP_DIR}/english_sample.wav"
+mv "${TMP_DIR}/english_sample.wav" "${FIX_DIR}/english_sample.wav"
+if [[ "${1:-}" == english ]]; then exit 0; fi
 
 echo "[fixtures] Generating individual speaker clips..."
 # ME (local microphone)
@@ -64,11 +71,6 @@ synth_clip "Reed (Italiano (Italia))" \
     "Lato database abbiamo completato la migrazione delle tabelle." \
     "${FIX_DIR}/spk3_turn1.wav" \
     "asetrate=22050*1.60,aresample=16000,atempo=0.625"
-
-# English sample for multilingual check
-synth_clip "Daniel" \
-    "Hello everyone, the microphone is active and recording." \
-    "${FIX_DIR}/english_sample.wav"
 
 echo "[fixtures] Building synchronized dual-channel call (call_mic.wav + call_sys.wav)..."
 # Timeline (22 seconds total):

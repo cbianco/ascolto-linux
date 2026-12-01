@@ -436,6 +436,20 @@ static void verifyTranscriptionSettings(AscoltoSettingsWindow *controller, NSStr
     NSCAssert(bundledUse && !bundledUse.hidden, @"The bundled engine offers Use when it is not selected");
     NSCAssert(!bundledRemove || bundledRemove.hidden, @"The bundled engine is not offered for removal");
 
+    snprintf(modelsPtr->selected, sizeof(modelsPtr->selected), "%s", modelsPtr->models[1].id);
+    modelsPtr->models[1].state = ASCOLTO_MODEL_ERROR;
+    [controller performSelector:@selector(renderLocalModels)];
+    NSButton *repair = (NSButton *)viewWithIdentifier(sheetView, @"download:whisper-turbo-q5");
+    NSCAssert(repair.enabled && !containsLabel(sheetView, @"In uso"), @"A damaged selection offers repair");
+    modelsPtr->models[1].state = ASCOLTO_MODEL_UNSUPPORTED;
+    snprintf(modelsPtr->models[1].message, sizeof(modelsPtr->models[1].message), "Native runtime is unavailable");
+    [controller performSelector:@selector(renderLocalModels)];
+    repair = (NSButton *)viewWithIdentifier(sheetView, @"download:whisper-turbo-q5");
+    NSCAssert(repair && !repair.enabled && containsLabel(sheetView, @"Native runtime is unavailable"),
+              @"An unsupported selection shows why it is unavailable");
+    modelsPtr->models[1].message[0] = 0;
+    modelsPtr->models[1].state = ASCOLTO_MODEL_MISSING;
+
     /* Acceptance Criterion 2: Experimental models grouped separately */
     NSCAssert(containsLabel(sheetView, @"Modelli sperimentali (da 36 GB)"),
               @"Experimental models row is displayed separately");
@@ -472,6 +486,26 @@ static void verifyTranscriptionSettings(AscoltoSettingsWindow *controller, NSStr
     NSTextField *currentSub = [controller valueForKey:@"currentModelSub"];
     NSCAssert([currentSub.stringValue containsString:@"Qwen3-ASR 1.7B"],
               @"Modello in uso on the page immediately reflects the newly chosen model");
+
+    /* Opening on an active 16-bit package seeds the selector only once. */
+    [controller closeModelSheet:nil];
+    snprintf(modelsPtr->selected, sizeof(modelsPtr->selected), "%s", modelsPtr->models[5].id);
+    modelsPtr->models[5].state = ASCOLTO_MODEL_ERROR;
+    [controller openModelSheet:nil];
+    sheetView = controller.window.attachedSheet.contentView;
+    NSSegmentedControl *precision = (NSSegmentedControl *)viewWithIdentifier(sheetView, @"nemotronPrecision");
+    NSCAssert(precision && precision.selectedSegment == 1, @"Open on the selected precision");
+    NSCAssert([(NSButton *)viewWithIdentifier(sheetView, @"download:nemotron-3.5-bf16-ssd") isEnabled],
+              @"Repair a damaged selected experimental package");
+    precision.selectedSegment = 0;
+    [NSApp sendAction:precision.action to:precision.target from:precision];
+    [controller performSelector:@selector(renderLocalModels)];
+    precision = (NSSegmentedControl *)viewWithIdentifier(sheetView, @"nemotronPrecision");
+    NSCAssert(precision.selectedSegment == 0, @"Refresh keeps the displayed precision");
+    chevronBtn = (NSButton *)viewWithIdentifier(sheetView, @"experimentalModels");
+    [NSApp sendAction:chevronBtn.action to:chevronBtn.target from:chevronBtn];
+    NSCAssert(!viewWithIdentifier(sheetView, @"nemotronPrecision"), @"An active package can be collapsed");
+    modelsPtr->models[5].state = ASCOLTO_MODEL_MISSING;
 
     /* Close the sheet */
     NSButton *doneBtn = (NSButton *)viewWithIdentifier(sheetView, @"doneModelSheet");
@@ -1114,13 +1148,13 @@ int main(int argc, const char **argv) {
                     if([state isEqual:@"nemotron-ready"]){snprintf(localModels.selected,40,"nemotron-3.5-q8");localModels.models[0].selected=NO;localModels.models[1].selected=NO;localModels.models[4].selected=YES;}
                 }
                 if([state hasPrefix:@"bf16-"]){
-                    [controller setValue:@16 forKey:@"nemotronBits"];
+                    [controller setValue:@16 forKey:@"nemotronBits"]; [controller setValue:@YES forKey:@"showExperimental"];
                     localModels.models[5].state=[state isEqual:@"bf16-ready"]?ASCOLTO_MODEL_READY:[state isEqual:@"bf16-preparing"]?ASCOLTO_MODEL_VERIFYING:ASCOLTO_MODEL_ERROR;
                     snprintf(localModels.models[5].message,256,"%s",[state isEqual:@"bf16-preparing"]?"Preparing native model files…":[state isEqual:@"bf16-error"]?"Not enough free disk space for this package. Free space and retry.":"Downloaded · verified");
                     if([state isEqual:@"bf16-ready"]){snprintf(localModels.selected,40,"nemotron-3.5-bf16-ssd");localModels.models[0].selected=NO;localModels.models[1].selected=NO;localModels.models[5].selected=YES;}
                 }
                 if([state hasPrefix:@"q8-"]){
-                    [controller setValue:@8 forKey:@"nemotronBits"];
+                    [controller setValue:@8 forKey:@"nemotronBits"]; [controller setValue:@YES forKey:@"showExperimental"];
                     localModels.models[4].state=[state isEqual:@"q8-ready"]?ASCOLTO_MODEL_READY:ASCOLTO_MODEL_DOWNLOADING;
                     localModels.models[4].transferred=9000000000ULL;
                 }
@@ -1129,7 +1163,7 @@ int main(int argc, const char **argv) {
             }
         }
         [controller setValue:@0 forKey:@"transcriptionTab"];
-        [controller setValue:@8 forKey:@"nemotronBits"]; [controller buildPage];
+        [controller setValue:@8 forKey:@"nemotronBits"]; [controller setValue:@YES forKey:@"showExperimental"]; [controller buildPage];
         for(NSNumber* bits in @[@8,@16,@8]) {
             NSView* rows=[controller valueForKey:@"localRows"];
             NSSegmentedControl* precision=nil; int headings=0;

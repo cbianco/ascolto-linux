@@ -479,6 +479,32 @@ class Database:
             self._record_import(path, digest, 'session', session=session)
             return session
 
+    def _import_export_targets(self, session_id):
+        """Reserve writable copies once. The original artifact paths remain valid aliases."""
+        with self.transaction():
+            session = self.connection.execute(
+                'SELECT s.legacy_source FROM sessions s JOIN export_outbox o ON o.session_id=s.id WHERE s.id=?',
+                (session_id,)).fetchone()
+            if not session or not session[0]:
+                return None
+            source = Path(session[0])
+            originals = {source, source.with_suffix('.md'), source.with_suffix('.jsonl')}
+            if source.parent.name == 'Data' and source.name == 'transcript.jsonl':
+                originals.add(source.parent.parent/'transcript.md')
+            existing = {row['kind']: Path(row['path']) for row in self.connection.execute(
+                "SELECT kind,path FROM artifacts WHERE session_id=? AND kind IN ('transcript_md','transcript_jsonl')",
+                (session_id,)) if Path(row['path']) not in originals}
+            if 'transcript_md' in existing and 'transcript_jsonl' in existing:
+                return existing['transcript_md'], existing['transcript_jsonl']
+            database_file = self.connection.execute('PRAGMA database_list').fetchone()['file']
+            parent = (Path(database_file).parent if database_file else source.parent) / 'Edited transcripts'
+            parent.mkdir(mode=0o700, exist_ok=True)
+            folder = Path(tempfile.mkdtemp(prefix=f'call-{session_id}-', dir=parent))
+            targets = folder/'transcript.md', folder/'transcript.jsonl'
+            for kind, path in zip(('transcript_md', 'transcript_jsonl'), targets):
+                self.register_artifact(session_id, kind, path, state='pending')
+            return targets
+
     def publish_exports(self, session_id, markdown_path, jsonl_path):
         """Render on a background worker under the database publication transaction.
 
@@ -487,6 +513,7 @@ class Database:
         A crash between per-file renames rolls back the ack; retry writes both.
         Never call from an audio callback or the UI thread.
         """
+        imported_targets = self._import_export_targets(session_id)
         with self.transaction():
             request = self.connection.execute('SELECT revision FROM export_outbox WHERE session_id=?', (session_id,)).fetchone()
             if not request:
@@ -494,7 +521,7 @@ class Database:
             revision = request[0]
             session = dict(self.connection.execute('SELECT * FROM sessions WHERE id=?', (session_id,)).fetchone())
             rows = [dict(row) for row in self.connection.execute('SELECT u.*,s.label AS speaker FROM utterances u LEFT JOIN speakers s ON s.id=u.speaker_id WHERE u.session_id=? ORDER BY u.start_ms,u.id', (session_id,))]
-            targets = (Path(markdown_path).resolve(), Path(jsonl_path).resolve())
+            targets = imported_targets or (Path(markdown_path).resolve(), Path(jsonl_path).resolve())
             if targets[0] == targets[1]:
                 raise DatabaseError('Transcript exports require two distinct paths')
             for path, expected in zip(targets, ('transcript_md', 'transcript_jsonl')):

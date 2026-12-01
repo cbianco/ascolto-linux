@@ -148,6 +148,14 @@ def _finite_time(value):
             math.isfinite(value) and value >= 0)
 
 
+def _valid_speaker(channel, speaker, source_id):
+    if channel not in ("MIC", "SYS") or not isinstance(speaker, str):
+        return False
+    if isinstance(source_id, str) and re.fullmatch(r"db:[1-9][0-9]*:[1-9][0-9]*", source_id):
+        return bool(speaker.strip()) and speaker.isprintable()
+    return speaker == "ME" if channel == "MIC" else bool(re.fullmatch(r"SPEAKER_\d+|REMOTE|UNKNOWN", speaker))
+
+
 def load_turns(path, allow_empty=False):
     """Read both native JSONL schemas; metadata has no transcript authority."""
     path = Path(path)
@@ -173,11 +181,6 @@ def load_turns(path, allow_empty=False):
                         channel not in ("MIC", "SYS") or not isinstance(text, str) or
                         not isinstance(speaker, str) or not text.strip()):
                     raise ValueError()
-                if channel == "MIC":
-                    if speaker != "ME":
-                        raise ValueError()
-                elif not re.fullmatch(r"SPEAKER_\d+|REMOTE|UNKNOWN", speaker):
-                    raise ValueError()
                 # Persisted utterance IDs survive chronological export reordering.
                 # Legacy and immutable cloud artifacts retain physical-line identity.
                 identifier = item.get("source_id", "")
@@ -186,6 +189,8 @@ def load_turns(path, allow_empty=False):
                         raise ValueError()
                 else:
                     identifier = f"turn-{line_number}"
+                if not _valid_speaker(channel, speaker, identifier):
+                    raise ValueError()
                 turns.append(Turn(identifier, channel, speaker,
                                   float(start), float(end), text.strip()))
     except (ValueError, UnicodeError):
@@ -203,9 +208,7 @@ def validate_turns(turns):
                 turn.source_id in seen or not _finite_time(turn.start_s) or
                 not _finite_time(turn.end_s) or turn.end_s <= turn.start_s or
                 not isinstance(turn.text, str) or not turn.text.strip() or
-                turn.channel not in ("MIC", "SYS") or not isinstance(turn.speaker, str) or
-                (turn.channel == "MIC" and turn.speaker != "ME") or
-                (turn.channel == "SYS" and not re.fullmatch(r"SPEAKER_\d+|REMOTE|UNKNOWN", turn.speaker))):
+                not _valid_speaker(turn.channel, turn.speaker, turn.source_id)):
             raise WorkflowError("invalid_source", "The local timeline has invalid or duplicate speech records.")
         seen.add(turn.source_id)
 
@@ -250,7 +253,7 @@ source_id from the supplied transcript. Copy each quotation from exactly one
 source turn, preserving spelling and punctuation. Never join turns, translate
 quotations, insert ellipses or correct the ASR inside a quotation. Include every
 required field, including nullable owner and due. Keep speaker labels unchanged. Use null
-for an unknown owner or deadline. An owner may only be ME or an existing remote
+for an unknown owner or deadline. An owner must use an existing
 speaker label supported by that speaker's quoted commitment. A due value must be
 verbatim words from an evidence quote; do not calculate dates from relative days.
 Unclear ASR text is uncertain evidence, not a fact. Omit credentials and unnecessary

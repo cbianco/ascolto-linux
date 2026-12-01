@@ -109,7 +109,7 @@ typedef enum {
 ascolto_permission_state_t ascolto_macos_microphone_permission_state(void);
 ascolto_permission_state_t ascolto_macos_audio_capture_permission_state(void);
 /* Attempts a tap so macOS registers the app and can show the audio-only prompt. */
-void ascolto_macos_request_audio_capture_permission(char* bundle_path, size_t cap);
+bool ascolto_macos_request_audio_capture_permission(void);
 ascolto_permission_state_t ascolto_macos_calendar_permission_state(void);
 
 /* Requests microphone consent on the main thread. The capture monitor observes
@@ -307,6 +307,14 @@ typedef struct {
     FILE *sys_raw;
 } ascolto_transcript_files_t;
 
+/* A searchable prefix from the recording that owns the panel snapshot.
+ * end is zero while all turns still fit in the in-memory display. */
+typedef struct {
+    char path[1024];
+    int64_t end;
+    bool write_failed;
+} ascolto_live_archive_snapshot_t;
+
 /* Live Application Controller state shared between CoreAudio, Worker, and Menu Bar UI */
 typedef struct ascolto_live_app_s {
     pthread_mutex_t lock;
@@ -325,6 +333,7 @@ typedef struct ascolto_live_app_s {
     bool live_language_missing; /* macOS translation pack absent or pair unsupported */
     char live_status[128];
     char live_text[16384];
+    ascolto_live_archive_snapshot_t live_archive;
     ascolto_macos_capture_t* capture;
     /* The capture queue owns the sample positions, so it is the one place that can
        apply a pause boundary where the samples were captured. Producers that feed
@@ -391,6 +400,9 @@ void ascolto_live_app_set_auto_trigger(ascolto_live_app_t* app, bool enabled);
 void ascolto_live_app_set_save_audio(ascolto_live_app_t* app, bool enabled);
 void ascolto_live_app_set_live_translation(ascolto_live_app_t* app, bool enabled);
 void ascolto_live_app_copy_live_state(ascolto_live_app_t* app, char* text, size_t text_cap, char* status, size_t status_cap, bool* active, bool* language_missing);
+void ascolto_live_app_copy_panel_state(ascolto_live_app_t* app, char* text, size_t text_cap,
+                                       char* status, size_t status_cap, bool* active,
+                                       bool* language_missing, ascolto_live_archive_snapshot_t* archive);
 void ascolto_live_app_set_cloud_recap(ascolto_live_app_t* app, bool enabled);
 void ascolto_live_app_set_recap_tts(ascolto_live_app_t* app, bool enabled);
 int ascolto_recap_start(const ascolto_config_t* config, const char* md_path, bool mp3_only, bool prepare_only);

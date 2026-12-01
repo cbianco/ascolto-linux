@@ -159,6 +159,7 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"Settings": @"Impostazioni",
             @"on this Mac": @"sul Mac",
             @"Live translation": @"Traduzione live",
+            @"Live captions could not be saved.": @"Impossibile salvare i sottotitoli live.",
             @"Live transcript": @"Trascrizione live",
             @"Translate into Italian": @"Traduci in italiano",
             @"Live transcript active": @"Trascrizione live attiva",
@@ -305,6 +306,8 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"Press Return to save · Esc to cancel": @"Invio per salvare · Esc per annullare",
             @"Delete “%@”?": @"Eliminare «%@»?",
             @"Audio, transcript and summary are moved to the Trash.\nThe call disappears from the list.": @"Audio, trascrizione e riassunto vengono spostati nel Cestino.\nLa call sparisce dall’elenco.",
+            @"Retry moving remaining files to Trash": @"Riprova a spostare nel Cestino i file rimanenti",
+            @"Finish the active operation before deleting this call.": @"Attendi la fine dell’operazione in corso prima di eliminare questa chiamata.",
             @"Move to Trash": @"Sposta nel Cestino",
             @"The call could not be renamed.": @"Non è stato possibile rinominare la call.",
             @"The call could not be moved to the Trash.": @"Non è stato possibile spostare la call nel Cestino.",
@@ -387,6 +390,10 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"Audio not kept": @"Audio non conservato",
             /* Transcript language selector */
             @"Original": @"Originale",
+            @"Original transcript": @"Trascrizione originale",
+            @"Transcript version": @"Versione della trascrizione",
+            @"Local version %ld": @"Versione locale %ld",
+            @"Show more calls": @"Mostra altre chiamate",
             @"Both": @"Entrambi",
             @"Selected": @"Selezionato",
             /* Transcript audio player */

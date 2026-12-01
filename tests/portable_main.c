@@ -124,6 +124,11 @@ static int verify_complete_model_input(void) {
 
 int main(void) {
     int failures = ascolto_capture_buffer_verify() + verify_consumer() + verify_complete_model_input();
+    float captured[2048 + 13] = {0};
+    captured[2047] = -.875f;
+    captured[2060] = .125f;
+    if (ascolto_audio_peak(captured, 2061) != .875f ||
+        ascolto_audio_peak(captured + 2048, 13) != .125f) failures++;
     printf("Portable queue and complete model input: %d failures\n", failures);
     return failures ? 1 : 0;
 }

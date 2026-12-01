@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "ascolto/live_translation.h"
 
 #include "ascolto/audio_processing.h"
@@ -496,14 +497,17 @@ void ascolto_live_translation_summary(const char *path, int *ok, int *unavailabl
     if (!path || !*path) return;
     FILE *file = fopen(path, "rb");
     if (!file) return;
-    char line[4096];
-    /* A bounded scan: a long call must not make the call list quadratic. */
-    for (int lines = 0; lines < 200000 && fgets(line, sizeof(line), file); lines++) {
+    char *line = NULL;
+    size_t capacity = 0;
+    while (getline(&line, &capacity, file) >= 0) {
         if (!strstr(line, "\"event\":\"live_translation\"")) continue;
-        bool translated = strstr(line, "\"status\":\"ok\"") != NULL;
-        if (translated) { if (ok) (*ok)++; }
-        else if (unavailable) (*unavailable)++;
+        if (strstr(line, "\"status\":\"ok\"")) {
+            if (ok) (*ok)++;
+        } else if (strstr(line, "\"status\":\"unavailable\"")) {
+            if (unavailable) (*unavailable)++;
+        }
     }
+    free(line);
     fclose(file);
 }
 

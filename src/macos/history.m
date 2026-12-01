@@ -1,6 +1,12 @@
 #import "history.h"
 #import "strings.h"
 #import <sqlite3.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "ascolto/database.h"
 #include "ascolto/live_translation.h"
 #include "ascolto/storage.h"
@@ -44,6 +50,7 @@ static sqlite3* open_history_database(NSString* config) {
 @property (nonatomic, assign) int64_t startMS;
 @property (nonatomic, assign) int64_t endMS;
 @property (nonatomic, copy) NSString* text;
+@property (nonatomic, copy) NSString* channel;
 @end
 
 @implementation AscoltoCallTranslation
@@ -94,8 +101,6 @@ static NSArray<NSString*>* speaker_suggestions(NSString* text) {
 
 @end
 
-/* The live translation file is appended to for the whole call, so the detail
- * reads a bounded prefix and drops a trailing partial line. */
 /* Streams a JSONL file line by line. A prefix cut hides the end of a long call's
  * artifact, which is exactly where the later turns and their captions are. */
 static void for_each_json_line(NSString* path, BOOL (^block)(NSDictionary* entry)) {
@@ -156,6 +161,9 @@ static NSArray<AscoltoCallTranslation*>* load_translations(NSString* path, BOOL*
         AscoltoCallTranslation* segment = [AscoltoCallTranslation new];
         segment.startMS = (int64_t)llround([start doubleValue] * 1000.0 + offsetMS);
         segment.endMS = (int64_t)llround([end doubleValue] * 1000.0 + offsetMS);
+        id channel = entry[@"channel"];
+        if (channel && ![channel isEqual:@"MIC"] && ![channel isEqual:@"SYS"]) return YES;
+        segment.channel = channel ?: @"SYS";
         segment.text = body;
         [segments addObject:segment];
         /* A generous bound: a normal long call is never cut, and a pathological
@@ -169,34 +177,40 @@ static NSArray<AscoltoCallTranslation*>* load_translations(NSString* path, BOOL*
     return segments;
 }
 
-/* Approved pairing rule: a translated segment belongs to the Others' turn it
- * overlaps most. A segment that overlaps none stays in the artifact only. */
+/* Each channel has its own clock-ordered stream. Historical events without a
+ * channel were produced by the system-audio worker. Simultaneous speakers
+ * must never compete for the same translation. */
 static void pair_translations(NSArray<AscoltoCallTurn*>* turns,
                               NSArray<AscoltoCallTranslation*>* segments) {
-    NSMutableArray<AscoltoCallTurn*>* ordered = [NSMutableArray array];
-    for (AscoltoCallTurn* turn in turns) if (turn.others) [ordered addObject:turn];
-    [ordered sortUsingComparator:^NSComparisonResult(AscoltoCallTurn* left, AscoltoCallTurn* right) {
-        return left.startMS == right.startMS ? NSOrderedSame
-             : left.startMS < right.startMS ? NSOrderedAscending : NSOrderedDescending;
-    }];
-    /* Both lists are in time order, so each turn is visited once: a long call
-       no longer costs a full scan per caption. */
-    NSUInteger low = 0;
-    for (AscoltoCallTranslation* segment in segments) {
-        while (low < ordered.count && ordered[low].endMS <= segment.startMS) low++;
-        AscoltoCallTurn* best = nil;
-        int64_t bestOverlap = 0;
-        for (NSUInteger index = low; index < ordered.count; index++) {
-            AscoltoCallTurn* turn = ordered[index];
-            if (turn.startMS >= segment.endMS) break;
-            int64_t overlap = MIN(turn.endMS, segment.endMS) - MAX(turn.startMS, segment.startMS);
-            if (overlap <= 0 || overlap <= bestOverlap) continue;
-            best = turn;
-            bestOverlap = overlap;
+    for (NSString* channel in @[@"MIC", @"SYS"]) {
+        NSMutableArray<AscoltoCallTurn*>* ordered = [NSMutableArray array];
+        for (AscoltoCallTurn* turn in turns)
+            if ([turn.channel isEqual:channel]) [ordered addObject:turn];
+        if (!ordered.count) continue;
+        NSMutableArray<AscoltoCallTranslation*>* captions = [NSMutableArray array];
+        for (AscoltoCallTranslation* segment in segments)
+            if ([segment.channel isEqual:channel]) [captions addObject:segment];
+        [captions sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(AscoltoCallTranslation* a, AscoltoCallTranslation* b) {
+            return a.startMS == b.startMS ? NSOrderedSame : a.startMS < b.startMS ? NSOrderedAscending : NSOrderedDescending;
+        }];
+        /* Canonical turns come from ORDER BY start_ms,id. */
+        NSUInteger low = 0;
+        for (AscoltoCallTranslation* segment in captions) {
+            while (low < ordered.count && ordered[low].endMS <= segment.startMS) low++;
+            AscoltoCallTurn* best = nil;
+            int64_t bestOverlap = 0;
+            for (NSUInteger index = low; index < ordered.count; index++) {
+                AscoltoCallTurn* turn = ordered[index];
+                if (turn.startMS >= segment.endMS) break;
+                int64_t overlap = MIN(turn.endMS, segment.endMS) - MAX(turn.startMS, segment.startMS);
+                if (overlap > bestOverlap) {
+                    best = turn;
+                    bestOverlap = overlap;
+                }
+            }
+            if (best) best.translation = best.translation.length
+                ? [best.translation stringByAppendingFormat:@" %@", segment.text] : segment.text;
         }
-        if (!best) continue;
-        best.translation = best.translation.length ? [best.translation stringByAppendingFormat:@" %@", segment.text]
-                                                   : segment.text;
     }
 }
 
@@ -235,39 +249,122 @@ static NSArray<AscoltoCallTurn*>* load_cloud_turns(NSString* path, NSString** mo
     return turns;
 }
 
-static void load_calls(NSString* config, NSInteger limit, void (^completion)(NSArray<AscoltoCallRecord*>*)) {
+static void search_fold(sqlite3_context* context, int argc, sqlite3_value** values) {
+    (void)argc;
+    @autoreleasepool {
+        const unsigned char* text = sqlite3_value_text(values[0]);
+        NSString* folded = text ? [NSString stringWithUTF8String:(const char*)text].lowercaseString : @"";
+        sqlite3_result_text(context, folded.UTF8String, -1, SQLITE_TRANSIENT);
+    }
+}
+
+static void search_description(sqlite3_context* context, int argc, sqlite3_value** values) {
+    (void)argc;
+    @autoreleasepool {
+        const unsigned char* title = sqlite3_value_text(values[0]);
+        NSString* name = title && *title ? [NSString stringWithUTF8String:(const char*)title] : ASTR(@"Unknown call");
+        NSDate* date = [NSDate dateWithTimeIntervalSince1970:sqlite3_value_int64(values[1]) / 1000.0];
+        NSMutableString* text = [NSMutableString stringWithString:name];
+        NSArray* formatters = (__bridge NSArray*)sqlite3_user_data(context);
+        for (NSDateFormatter* formatter in formatters) [text appendFormat:@" %@", [formatter stringFromDate:date]];
+        NSCalendar* calendar = NSCalendar.currentCalendar;
+        if ([calendar isDateInToday:date]) [text appendFormat:@" %@", ASTR(@"Today")];
+        if ([calendar isDateInYesterday:date]) [text appendFormat:@" %@", ASTR(@"Yesterday")];
+        sqlite3_result_text(context, text.lowercaseString.UTF8String, -1, SQLITE_TRANSIENT);
+    }
+}
+
+static NSArray<NSDateFormatter*>* search_date_formats(void) {
+    NSDateFormatter* medium = [NSDateFormatter new]; medium.dateStyle = NSDateFormatterMediumStyle;
+    NSDateFormatter* shortDate = [NSDateFormatter new]; shortDate.dateStyle = NSDateFormatterShortStyle;
+    NSDateFormatter* time = [NSDateFormatter new]; time.timeStyle = NSDateFormatterShortStyle;
+    NSDateFormatter* weekday = [NSDateFormatter new];
+    weekday.dateFormat = [NSDateFormatter dateFormatFromTemplate:@"EEEE" options:0 locale:nil];
+    return @[medium, shortDate, time, weekday];
+}
+
+/* Shared by the search and version picker. A job may still be writing a child
+ * session, even though its session row already says completed. */
+#define COMPLETED_READING "s.state='completed' AND NOT EXISTS (SELECT 1 FROM native_transcription_jobs j WHERE j.session_id=s.id AND j.state!='completed')"
+#define SOURCE_SESSION "CASE WHEN json_valid(s.metadata_json) THEN json_extract(s.metadata_json,'$.native_transcription_source_session') END"
+
+static NSString* preferred_recap(sqlite3* db, int64_t session, BOOL* provisional) {
+    sqlite3_stmt* q = NULL;
+    NSString* path = nil;
+    const char* sql = "SELECT a.path,coalesce(j.phase,'final')='provisional' AS provisional"
+        " FROM artifacts a LEFT JOIN recap_jobs j ON j.id=a.recap_job_id AND j.session_id=a.session_id"
+        " WHERE a.session_id=?1 AND a.kind='recap_md' AND a.state='ready'"
+        " AND (a.recap_job_id IS NULL OR (j.task='recap' AND j.status='completed'))"
+        " ORDER BY provisional,a.created_at_ms DESC,a.id DESC";
+    if (sqlite3_prepare_v2(db, sql, -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, session);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            NSString* candidate = column(q, 0);
+            if (![NSFileManager.defaultManager isReadableFileAtPath:candidate]) continue;
+            path = candidate;
+            if (provisional) *provisional = sqlite3_column_int(q, 1) != 0;
+            break;
+        }
+    }
+    sqlite3_finalize(q);
+    return path;
+}
+
+static void load_calls(NSString* config, NSString* search, AscoltoCallRecord* after, NSInteger limit,
+                       void (^completion)(NSArray<AscoltoCallRecord*>*, BOOL)) {
     NSMutableArray<AscoltoCallRecord*>* records = [NSMutableArray array];
-    /* The list now shares the archive with rename and delete, so its connection
-     * needs the same write-capable open as the detail: a read-only reader
-     * cannot recreate a WAL the last writer just checkpointed away. */
+    BOOL more = NO;
     sqlite3* db = open_history_database(config);
     if (db) {
+        NSArray* terms = [[search.lowercaseString componentsSeparatedByCharactersInSet:
+                           NSCharacterSet.whitespaceAndNewlineCharacterSet] filteredArrayUsingPredicate:
+                          [NSPredicate predicateWithFormat:@"length > 0"]];
+        /* The normal list only touches one page. During search SQLite compares
+         * each term against the metadata or the turns of one reading. The id
+         * returned with the row is the transcript the user can actually open. */
+        const char* plain =
+            "WITH page(id,matched) AS (SELECT s.id,0 FROM sessions s WHERE (" SOURCE_SESSION ") IS NULL"
+            " AND (?2 IS NULL OR (s.started_at_ms,s.id)<(?2,?3)) ORDER BY s.started_at_ms DESC,s.id DESC LIMIT ?4) ";
+        const char* filtered =
+            "WITH words(term) AS MATERIALIZED (SELECT value FROM json_each(?1)),"
+            " readings(owner,version) AS MATERIALIZED (SELECT coalesce(" SOURCE_SESSION ",s.id),s.id FROM sessions s"
+            " WHERE (" SOURCE_SESSION ") IS NULL OR (" COMPLETED_READING ")),"
+            " candidates AS MATERIALIZED (SELECT s.id,s.started_at_ms,archive_description("
+            " coalesce(nullif(s.call_title,''),nullif(s.meeting_title,''),s.source_app,''),s.started_at_ms) description"
+            " FROM sessions s WHERE (" SOURCE_SESSION ") IS NULL AND (?2 IS NULL OR (s.started_at_ms,s.id)<(?2,?3))),"
+            " matches AS MATERIALIZED (SELECT p.id,p.started_at_ms, CASE WHEN NOT EXISTS (SELECT 1 FROM words"
+            " WHERE instr(p.description,term)=0) THEN 0 ELSE (SELECT r.version FROM readings r WHERE r.owner=p.id"
+            " AND NOT EXISTS (SELECT 1 FROM words WHERE instr(p.description,term)=0 AND NOT EXISTS"
+            " (SELECT 1 FROM utterances u WHERE u.session_id=r.version AND instr(archive_fold(u.text),term)>0))"
+            " ORDER BY (r.version=r.owner) DESC,r.version DESC LIMIT 1) END matched FROM candidates p),"
+            " page AS (SELECT id,matched FROM matches WHERE matched IS NOT NULL ORDER BY started_at_ms DESC,id DESC LIMIT ?4) ";
+        NSArray* __attribute__((objc_precise_lifetime)) formats = nil;
+        if (terms.count) {
+            formats = search_date_formats();
+            sqlite3_create_function(db, "archive_description", 2, SQLITE_UTF8, (__bridge void*)formats, search_description, NULL, NULL);
+            sqlite3_create_function(db, "archive_fold", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, search_fold, NULL, NULL);
+        }
         const char* sql =
             "SELECT s.id,s.started_at_ms,s.ended_at_ms,s.state,"
             "coalesce(nullif(s.call_title,''),nullif(s.meeting_title,''),s.source_app,''),"
             "(SELECT count(*) FROM speakers p WHERE p.session_id=s.id),"
-            "(SELECT a.path FROM artifacts a WHERE a.session_id=s.id AND a.kind='transcript_md' ORDER BY a.id DESC LIMIT 1),"
-            /* A provisional recap is not a final summary: take the latest
-               completed final job first, and fall back to a provisional file
-               only when the call has no final one yet. */
-            "(SELECT a.path FROM artifacts a WHERE a.session_id=s.id AND a.kind='recap_md' AND a.state='ready'"
-            " AND EXISTS (SELECT 1 FROM recap_jobs j WHERE j.session_id=s.id AND j.task='recap'"
-            "  AND j.phase='final' AND j.status='completed' AND (a.recap_job_id IS NULL OR a.recap_job_id=j.id))"
-            " ORDER BY a.id DESC LIMIT 1),"
-            "(SELECT a.path FROM artifacts a WHERE a.session_id=s.id AND a.kind='recap_md' AND a.state='ready'"
-            " ORDER BY a.id DESC LIMIT 1),"
+            "(SELECT a.path FROM artifacts a WHERE a.session_id=s.id AND a.kind='transcript_md' AND a.state='ready' ORDER BY a.id DESC LIMIT 1),"
             "(SELECT u.text FROM utterances u WHERE u.session_id=s.id ORDER BY u.start_ms DESC LIMIT 1),"
-            "(SELECT group_concat(u.text,' ') FROM utterances u WHERE u.session_id=s.id "
-            "OR u.session_id IN (SELECT c.id FROM sessions c WHERE CASE WHEN json_valid(c.metadata_json) "
-            "THEN json_extract(c.metadata_json,'$.native_transcription_source_session') END=s.id)) "
-            "FROM sessions s "
-            "WHERE CASE WHEN json_valid(s.metadata_json) THEN "
-            "json_extract(s.metadata_json,'$.native_transcription_source_session') END IS NULL "
-            "ORDER BY s.started_at_ms DESC LIMIT ?";
+            "page.matched,s.legacy_source FROM page JOIN sessions s ON s.id=page.id ORDER BY s.started_at_ms DESC,s.id DESC";
+        NSString* query = [@(terms.count ? filtered : plain) stringByAppendingString:@(sql)];
         sqlite3_stmt* statement = NULL;
-        if (sqlite3_prepare_v2(db, sql, -1, &statement, NULL) == SQLITE_OK) {
-            sqlite3_bind_int64(statement, 1, (sqlite3_int64)MAX(1, limit));
+        if (sqlite3_prepare_v2(db, query.UTF8String, -1, &statement, NULL) == SQLITE_OK) {
+            if (terms.count) {
+                NSData* json = [NSJSONSerialization dataWithJSONObject:terms options:0 error:NULL];
+                sqlite3_bind_text(statement, 1, json.bytes, (int)json.length, SQLITE_TRANSIENT);
+            }
+            if (after) {
+                sqlite3_bind_int64(statement, 2, llround(after.started.timeIntervalSince1970 * 1000));
+                sqlite3_bind_int64(statement, 3, after.sessionID);
+            }
+            sqlite3_bind_int64(statement, 4, limit + 1);
             while (sqlite3_step(statement) == SQLITE_ROW) {
+                if ((NSInteger)records.count == limit) { more = YES; break; }
                 AscoltoCallRecord* record = [AscoltoCallRecord new];
                 record.sessionID = sqlite3_column_int64(statement, 0);
                 record.started = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)sqlite3_column_int64(statement, 1) / 1000.0];
@@ -278,22 +375,24 @@ static void load_calls(NSString* config, NSInteger limit, void (^completion)(NSA
                 record.title = title.length ? title : AscoltoText(@"Unknown call");
                 record.failed = [record.machineState isEqual:@"failed"];
                 record.participants = sqlite3_column_int(statement, 5);
-                record.transcriptPath = column(statement, 6);
-                record.recapPath = column(statement, 7);
-                if (!record.recapPath.length) {
-                    /* No final summary yet: show the provisional one, labelled. */
-                    record.recapPath = column(statement, 8);
-                    record.recapProvisional = record.recapPath.length > 0;
-                }
-                record.snippet = column(statement, 9);
-                record.transcriptText = column(statement, 10) ?: record.snippet;
-                if (!record.folderPath.length && record.transcriptPath.length)
-                    record.folderPath = record.transcriptPath.stringByDeletingLastPathComponent;
+                NSString* transcript = column(statement, 6);
+                if (transcript.length && [NSFileManager.defaultManager isReadableFileAtPath:transcript])
+                    record.transcriptPath = transcript;
+                BOOL provisional = NO;
+                record.recapPath = preferred_recap(db, record.sessionID, &provisional);
+                record.recapProvisional = provisional;
+                record.snippet = column(statement, 7);
+                record.matchedTranscriptID = sqlite3_column_int64(statement, 8);
+                NSString* legacy = column(statement, 9);
+                NSString* folder = (legacy ?: transcript).stringByDeletingLastPathComponent;
+                if ([legacy.lastPathComponent isEqual:@"transcript.jsonl"] && [folder.lastPathComponent isEqual:@"Data"])
+                    folder = folder.stringByDeletingLastPathComponent;
+                record.folderPath = folder;
                 if (!record.folderPath.length && record.recapPath.length)
                     record.folderPath = record.recapPath.stringByDeletingLastPathComponent;
                 if (record.folderPath.length) {
                     NSString* live = [record.folderPath stringByAppendingPathComponent:@"Live-translation/live-translation.jsonl"];
-                    if ([NSFileManager.defaultManager fileExistsAtPath:live]) {
+                    if ([NSFileManager.defaultManager isReadableFileAtPath:live]) {
                         record.translationPath = live;
                         /* The header exists before any turn: count real captions so
                            an empty file cannot report a completed translation. */
@@ -310,21 +409,23 @@ static void load_calls(NSString* config, NSInteger limit, void (^completion)(NSA
         sqlite3_close(db);
     }
     dispatch_async(dispatch_get_main_queue(), ^{
-        completion(records);
+        completion(records, more);
     });
 }
 
-void AscoltoLoadRecentCalls(NSString* configPath, NSInteger limit, void (^completion)(NSArray<AscoltoCallRecord*>* calls)) {
+void AscoltoLoadCallPage(NSString* configPath, NSString* search, AscoltoCallRecord* after,
+                         NSInteger limit, void (^completion)(NSArray<AscoltoCallRecord*>*, BOOL)) {
     if (!completion) return;
-    if (!configPath.length) {
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(@[]); });
+    if (!configPath.length || limit < 1) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(@[], NO); });
         return;
     }
     NSString* config = [configPath copy];
-    dispatch_async(history_queue(), ^{ load_calls(config, limit, completion); });
+    NSString* query = [search copy] ?: @"";
+    dispatch_async(history_queue(), ^{ load_calls(config, query, after, limit, completion); });
 }
 
-static void load_detail(NSString* config, int64_t sessionID, void (^completion)(AscoltoCallDetail*)) {
+static void load_detail(NSString* config, int64_t sessionID, int64_t preferredVersion, void (^completion)(AscoltoCallDetail*)) {
     AscoltoCallDetail* detail = [AscoltoCallDetail new];
     detail.speakerLabels = @[];
     detail.speakerChannels = @[];
@@ -344,6 +445,19 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
     sqlite3* db = open_history_database(config);
     if (db) {
         sqlite3_stmt* statement = NULL;
+        NSMutableArray<NSNumber*>* versions = [NSMutableArray array];
+        const char* completed = "SELECT s.id FROM sessions s WHERE (" SOURCE_SESSION ")=?1 AND ("
+                                COMPLETED_READING ") ORDER BY s.id DESC";
+        if (sqlite3_prepare_v2(db, completed, -1, &statement, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(statement, 1, sessionID);
+            while (sqlite3_step(statement) == SQLITE_ROW)
+                [versions addObject:@(sqlite3_column_int64(statement, 0))];
+        }
+        sqlite3_finalize(statement);
+        statement = NULL;
+        detail.localVersionIDs = versions;
+        int64_t reading = [versions containsObject:@(preferredVersion)] ? preferredVersion : sessionID;
+        detail.transcriptSessionID = reading;
         /* The per-call cloud action needs a saved selection and the explicit
          * upload consent, both of which live in the transcription row. */
         const char* cloudPreferences =
@@ -364,12 +478,12 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
         }
         statement = NULL;
         const char* sql =
-            "SELECT coalesce(nullif(json_extract(s.metadata_json,'$.local_model'),''),"
+            "SELECT coalesce(nullif(json_extract(v.metadata_json,'$.local_model'),''),"
             " (SELECT nullif(json_extract(u.metadata_json,'$.local_model'),'') FROM utterances u"
-            "  WHERE u.session_id=s.id AND json_valid(u.metadata_json) ORDER BY u.id DESC LIMIT 1),''),"
-            "(SELECT u.language FROM utterances u WHERE u.session_id=s.id AND u.language IS NOT NULL"
+            "  WHERE u.session_id=v.id AND json_valid(u.metadata_json) ORDER BY u.id DESC LIMIT 1),''),"
+            "(SELECT u.language FROM utterances u WHERE u.session_id=v.id AND u.language IS NOT NULL"
             " AND u.language<>'' ORDER BY u.id DESC LIMIT 1),"
-            "(SELECT count(*) FROM utterances u WHERE u.session_id=s.id),"
+            "(SELECT count(*) FROM utterances u WHERE u.session_id=v.id),"
             "s.state,coalesce(s.capture_backend,''),"
             "(SELECT count(*) FROM native_transcription_jobs j WHERE j.session_id=s.id"
             " AND j.state IN ('recording','queued','running')),"
@@ -378,12 +492,13 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
             " json_extract(c.metadata_json,'$.native_transcription_source_session') END=s.id"
             " AND j.state IN ('recording','queued','running')),"
             "coalesce(json_extract(s.metadata_json,'$.attendees'),'')"
-            " FROM sessions s WHERE s.id=?1";
+            " FROM sessions s JOIN sessions v ON v.id=?2 WHERE s.id=?1";
         NSString* sessionState = @"";
         NSString* captureBackend = @"";
         NSInteger activeJobs = 0;
         if (sqlite3_prepare_v2(db, sql, -1, &statement, NULL) == SQLITE_OK) {
-            sqlite3_bind_int64(statement, 1, (sqlite3_int64)sessionID);
+            sqlite3_bind_int64(statement, 1, sessionID);
+            sqlite3_bind_int64(statement, 2, reading);
             if (sqlite3_step(statement) == SQLITE_ROW) {
                 detail.transcriptionModelID = column(statement, 0) ?: @"";
                 detail.language = column(statement, 1) ?: @"";
@@ -419,7 +534,7 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
         NSMutableArray<NSString*>* labels = [NSMutableArray array];
         NSMutableArray<NSString*>* channels = [NSMutableArray array];
         if (sqlite3_prepare_v2(db, "SELECT label,channel FROM speakers WHERE session_id=?1 ORDER BY channel,id", -1, &statement, NULL) == SQLITE_OK) {
-            sqlite3_bind_int64(statement, 1, (sqlite3_int64)sessionID);
+            sqlite3_bind_int64(statement, 1, (sqlite3_int64)reading);
             while (sqlite3_step(statement) == SQLITE_ROW) {
                 NSString* label = column(statement, 0);
                 if (!label.length) continue;
@@ -435,7 +550,7 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
             "SELECT coalesce(sp.label,u.channel),u.start_ms,u.end_ms,u.text,u.channel"
             " FROM utterances u LEFT JOIN speakers sp ON sp.id=u.speaker_id"
             " WHERE u.session_id=?1 ORDER BY u.start_ms,u.id", -1, &statement, NULL) == SQLITE_OK) {
-            sqlite3_bind_int64(statement, 1, (sqlite3_int64)sessionID);
+            sqlite3_bind_int64(statement, 1, (sqlite3_int64)reading);
             while (sqlite3_step(statement) == SQLITE_ROW) {
                 NSString* text = [(column(statement, 3) ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
                 if (!text.length) continue;
@@ -453,9 +568,9 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
         }
         detail.turns = turns;
         NSMutableDictionary<NSString*, NSString*>* artifacts = [NSMutableDictionary dictionary];
-        NSString* recapPath = nil;
+        NSString* recapPath = preferred_recap(db, sessionID, NULL);
         NSString* transcriptPath = nil;
-        if (sqlite3_prepare_v2(db, "SELECT kind,path FROM artifacts WHERE session_id=?1 ORDER BY id", -1, &statement, NULL) == SQLITE_OK) {
+        if (sqlite3_prepare_v2(db, "SELECT kind,path FROM artifacts WHERE session_id=?1 AND state='ready' ORDER BY id", -1, &statement, NULL) == SQLITE_OK) {
             sqlite3_bind_int64(statement, 1, (sqlite3_int64)sessionID);
             while (sqlite3_step(statement) == SQLITE_ROW) {
                 NSString* kind = column(statement, 0);
@@ -464,8 +579,19 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
                 artifacts[kind] = path;
                 /* The latest attempt may have left no file; read the newest
                  * one that is actually there, like the details column. */
-                if ([kind isEqual:@"recap_md"] && [NSFileManager.defaultManager fileExistsAtPath:path]) recapPath = path;
+
                 if ([kind isEqual:@"transcript_md"] && [NSFileManager.defaultManager fileExistsAtPath:path]) transcriptPath = path;
+            }
+            sqlite3_finalize(statement);
+        }
+        if (recapPath) artifacts[@"recap_md"] = recapPath;
+        else [artifacts removeObjectForKey:@"recap_md"];
+        if (reading != sessionID) {
+            transcriptPath = nil;
+            statement = NULL;
+            if (sqlite3_prepare_v2(db, "SELECT path FROM artifacts WHERE session_id=?1 AND kind='transcript_md' AND state='ready' ORDER BY id DESC LIMIT 1", -1, &statement, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(statement, 1, reading);
+                if (sqlite3_step(statement) == SQLITE_ROW) transcriptPath = column(statement, 0);
             }
             sqlite3_finalize(statement);
         }
@@ -495,7 +621,15 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
             if (path.length && [NSFileManager.defaultManager isReadableFileAtPath:path]) readable[kind] = path;
         }
         detail.readableArtifacts = readable;
-        detail.playbackAvailable = stereoReady || channelsReady;
+        NSMutableDictionary<NSString*, NSDate*>* modified = [NSMutableDictionary dictionary];
+        for (NSString* kind in @[@"transcript_md", @"recap_md"]) {
+            NSString* path = readable[kind];
+            if (!path) continue;
+            NSDate* date = [NSFileManager.defaultManager attributesOfItemAtPath:path error:NULL][NSFileModificationDate];
+            if (date) modified[path] = date;
+        }
+        detail.modifiedDates = modified;
+        detail.playbackAvailable = stereoReady || readable[@"audio_mic_flac"] || readable[@"audio_sys_flac"];
         detail.uploadInputsAvailable = jsonlReady && (stereoReady || channelsReady);
         detail.canRetranscribe = audioKept && activeJobs == 0 &&
             ([sessionState isEqual:@"completed"] || [sessionState isEqual:@"failed"]) &&
@@ -523,13 +657,18 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
 }
 
 void AscoltoLoadCallDetail(NSString* configPath, int64_t sessionID, void (^completion)(AscoltoCallDetail* detail)) {
+    AscoltoLoadCallVersion(configPath, sessionID, sessionID, completion);
+}
+
+void AscoltoLoadCallVersion(NSString* configPath, int64_t sessionID, int64_t versionID,
+                            void (^completion)(AscoltoCallDetail* detail)) {
     if (!completion) return;
     if (!configPath.length || sessionID <= 0) {
         dispatch_async(dispatch_get_main_queue(), ^{ completion([AscoltoCallDetail new]); });
         return;
     }
     NSString* config = [configPath copy];
-    dispatch_async(history_queue(), ^{ load_detail(config, sessionID, completion); });
+    dispatch_async(history_queue(), ^{ load_detail(config, sessionID, versionID, completion); });
 }
 
 NSString* AscoltoReadPreview(NSString* path, NSUInteger maxCharacters) {
@@ -559,8 +698,7 @@ void AscoltoRenameSpeaker(NSString* configPath, int64_t sessionID, NSString* cha
     NSString* speakerChannel = [channel copy];
     dispatch_async(history_queue(), ^{
         BOOL saved = NO;
-        BOOL unchanged = [AscoltoSpeakerName(speaker) caseInsensitiveCompare:trimmed] == NSOrderedSame ||
-                         [speaker caseInsensitiveCompare:trimmed] == NSOrderedSame;
+        BOOL unchanged = [AscoltoSpeakerName(speaker) isEqualToString:trimmed] || [speaker isEqualToString:trimmed];
         if (unchanged) {
             saved = YES;
         } else {
@@ -592,137 +730,304 @@ void AscoltoRenameSpeaker(NSString* configPath, int64_t sessionID, NSString* cha
     });
 }
 
-/* A call folder is the one that holds transcript.md; Data/ and Audio/ sit below
- * it, so an artifact older than the transcript resolves from them. */
-static NSString* folder_for_artifact(NSString* path) {
-    NSString* parent = path.stringByDeletingLastPathComponent;
-    NSString* name = parent.lastPathComponent;
-    if ([name isEqual:@"Audio"] || [name isEqual:@"Data"])
-        return parent.stringByDeletingLastPathComponent;
-    return parent;
-}
-
-/* What a delete may move to the Trash: whole call folders, and single files
- * wherever a folder is not the call's own. Legacy archives keep several calls
- * side by side in the archive root, so a folder is only ever moved when it has
- * the per-call layout, is not (above) the archive or configuration folder and
- * holds nothing that belongs to another call. */
+/* A deletion commits its file identities with the row deletion. The background
+ * Trash pass can run again after process death or an unavailable volume. */
 static BOOL path_is_within(NSString* path, NSString* folder) {
     return [path isEqual:folder] || [path hasPrefix:[folder stringByAppendingString:@"/"]];
 }
 
-/* Positive evidence for moving a whole folder: this call registered its own
- * transcript directly inside it, and nothing that belongs to nobody sits beside
- * it. A shared archive root that merely happens to contain a Data/ or Audio/
- * child is not a call folder, and its untouched files must survive a delete that
- * names one call. */
-static BOOL owns_folder(NSString* folder, NSArray<NSString*>* own, NSString* configDirectory,
-                        NSString* archiveRoot, NSArray<NSString*>* otherPaths) {
-    if (folder.pathComponents.count < 3 || [folder isEqual:NSHomeDirectory().stringByStandardizingPath]) return NO;
-    if (path_is_within(configDirectory, folder)) return NO;
-    if (archiveRoot.length && path_is_within(archiveRoot, folder)) return NO;
-    for (NSString* other in otherPaths)
-        if (path_is_within(other, folder)) return NO;
-    BOOL owns_transcript = NO;
-    for (NSString* path in own)
-        if ([path.stringByDeletingLastPathComponent isEqual:folder] &&
-            [path.lastPathComponent isEqual:@"transcript.md"]) owns_transcript = YES;
-    if (!owns_transcript) return NO;
-    /* The per-call subfolders are the call's by layout; anything else in the
-       folder has to be one of this call's own registered files. */
-    NSDirectoryEnumerator* entries = [NSFileManager.defaultManager enumeratorAtPath:folder];
-    for (NSString* entry in entries) {
-        NSString* full = [folder stringByAppendingPathComponent:entry].stringByStandardizingPath;
-        BOOL isDirectory = NO;
-        if (![NSFileManager.defaultManager fileExistsAtPath:full isDirectory:&isDirectory]) continue;
-        if (isDirectory) continue;
-        if ([own containsObject:full]) continue;
-        NSString* top = entry.pathComponents.firstObject;
-        if ([top isEqual:@"Data"] || [top isEqual:@"Audio"] || [top isEqual:@"Recap-history"]) continue;
-        return NO;
-    }
-    return YES;
+static NSString* file_identity(NSString* path) {
+    struct stat s;
+    if (lstat(path.fileSystemRepresentation, &s)) return nil;
+    return [NSString stringWithFormat:@"%c:%llu:%lld:%ld",
+        S_ISDIR(s.st_mode) ? 'd' : 'f', (unsigned long long)s.st_ino,
+        (long long)s.st_birthtimespec.tv_sec, s.st_birthtimespec.tv_nsec];
 }
 
-/* Targets for one call and its local retranscription versions: folders first,
- * then the files that no moved folder already carries. */
-static NSArray<NSString*>* call_trash_targets(sqlite3* db, int64_t sessionID,
-                                              NSString* configDirectory, NSString* archiveRoot) {
-    NSMutableSet<NSNumber*>* sessions = [NSMutableSet setWithObject:@(sessionID)];
-    sqlite3_stmt* statement = NULL;
-    if (sqlite3_prepare_v2(db,
-        "SELECT id FROM sessions WHERE CASE WHEN json_valid(metadata_json) THEN "
-        "json_extract(metadata_json,'$.native_transcription_source_session') END=?1",
-        -1, &statement, NULL) != SQLITE_OK) return nil;
-    sqlite3_bind_int64(statement, 1, (sqlite3_int64)sessionID);
-    while (sqlite3_step(statement) == SQLITE_ROW)
-        [sessions addObject:@(sqlite3_column_int64(statement, 0))];
-    sqlite3_finalize(statement);
+/* Device numbers can change after remount. A volume UUID, or the mount
+ * source for network filesystems without UUIDs, identifies the archive across
+ * launches. A bare mount-point directory is not the disconnected volume. */
+static BOOL mounted_archive_volume(NSString* path) {
+    NSArray* parts = path.pathComponents;
+    if (parts.count < 3 || ![parts[1] isEqual:@"Volumes"]) return YES;
+    NSURL* root = [NSURL fileURLWithPath:[@"/Volumes" stringByAppendingPathComponent:parts[2]]];
+    NSNumber* isVolume = nil;
+    return [root getResourceValue:&isVolume forKey:NSURLIsVolumeKey error:NULL] && isVolume.boolValue;
+}
 
-    NSMutableArray<NSString*>* own = [NSMutableArray array];
-    NSMutableArray<NSString*>* others = [NSMutableArray array];
-    if (sqlite3_prepare_v2(db, "SELECT session_id,path FROM artifacts", -1, &statement, NULL) != SQLITE_OK) return nil;
-    while (sqlite3_step(statement) == SQLITE_ROW) {
-        NSString* path = column(statement, 1).stringByStandardizingPath;
-        if (!path.length) continue;
-        [([sessions containsObject:@(sqlite3_column_int64(statement, 0))] ? own : others) addObject:path];
+static NSString* trash_volume(NSString* path) {
+    if (!mounted_archive_volume(path)) return nil;
+    NSString* parent = path.stringByDeletingLastPathComponent;
+    NSURL* url = [NSURL fileURLWithPath:parent];
+    NSString* uuid = nil;
+    if ([url getResourceValue:&uuid forKey:NSURLVolumeUUIDStringKey error:NULL] && uuid.length) return uuid;
+    struct statfs fs;
+    if (statfs(parent.fileSystemRepresentation, &fs)) return nil;
+    return [NSString stringWithUTF8String:fs.f_mntfromname];
+}
+
+/* Include hidden files and directories. A read error makes whole-folder
+ * ownership unprovable. lstat does not follow directory symlinks. */
+static NSDictionary<NSString*, NSString*>* tree_snapshot(NSString* root, NSSet* permitted) {
+    NSMutableDictionary* entries = [NSMutableDictionary dictionary];
+    NSMutableArray* todo = [NSMutableArray arrayWithObject:root];
+    while (todo.count) {
+        NSString* path = todo.lastObject;
+        [todo removeLastObject];
+        if (permitted && ![permitted containsObject:path]) return nil;
+        NSString* identity = file_identity(path);
+        if (!identity) return nil;
+        entries[path] = identity;
+        if (![identity hasPrefix:@"d:"]) continue;
+        NSArray* names = [NSFileManager.defaultManager contentsOfDirectoryAtPath:path error:NULL];
+        if (!names) return nil;
+        for (NSString* name in names) [todo addObject:[path stringByAppendingPathComponent:name]];
     }
-    sqlite3_finalize(statement);
+    return entries;
+}
 
-    NSMutableArray<NSString*>* candidates = [NSMutableArray array];
+static NSArray<NSNumber*>* deletion_family(sqlite3* db, int64_t session) {
+    sqlite3_stmt* q = NULL;
+    const char* query = "SELECT s.id FROM sessions s WHERE s.id=?1 OR "
+        "(CASE WHEN json_valid(s.metadata_json) THEN json_extract(s.metadata_json,'$.native_transcription_source_session') END)=?1";
+    if (sqlite3_prepare_v2(db, query, -1, &q, NULL) != SQLITE_OK) return nil;
+    sqlite3_bind_int64(q, 1, session);
+    NSMutableArray* ids = [NSMutableArray array];
+    int rc;
+    while ((rc = sqlite3_step(q)) == SQLITE_ROW) [ids addObject:@(sqlite3_column_int64(q, 0))];
+    sqlite3_finalize(q);
+    return rc == SQLITE_DONE && [ids containsObject:@(session)] ? ids : nil;
+}
+
+static BOOL collect_owned_paths(sqlite3* db, NSArray<NSNumber*>* family,
+                                NSMutableSet* own, NSMutableSet* other, NSMutableSet* ready) {
+    sqlite3_stmt* q = NULL;
+    /* A native job also records its two raw paths and the transcript at which
+     * the recorder opened its two live-caption files. Imported files have no
+     * such association. Empty and unknown siblings never become owned. */
+    const char* sql = "SELECT session_id,path,state='ready',1 FROM artifacts UNION ALL "
+        "SELECT session_id,mic_path,0,1 FROM native_transcription_jobs UNION ALL "
+        "SELECT session_id,sys_path,0,1 FROM native_transcription_jobs UNION ALL "
+        "SELECT a.session_id,substr(a.path,1,length(a.path)-length('transcript.md')) || 'Live-translation/' || f.name,0,1 "
+        "FROM artifacts a JOIN native_transcription_jobs j ON j.session_id=a.session_id "
+        "JOIN (SELECT 'live-translation.jsonl' name UNION ALL SELECT 'live-translation.md') f "
+        "WHERE a.kind='transcript_md' AND a.path LIKE '%/transcript.md' AND "
+        "CASE WHEN json_valid(j.metadata_json) THEN json_extract(j.metadata_json,'$.transcript_md') END=a.path UNION ALL "
+        "SELECT session_id,source_path,0,0 FROM legacy_imports WHERE kind='session' AND session_id IS NOT NULL UNION ALL "
+        "SELECT id,legacy_source,0,0 FROM sessions WHERE legacy_source IS NOT NULL";
+    if (sqlite3_prepare_v2(db, sql, -1, &q, NULL) != SQLITE_OK) return NO;
+    int rc;
+    while ((rc = sqlite3_step(q)) == SQLITE_ROW) {
+        NSString* path = column(q, 1);
+        if (!path.isAbsolutePath) continue;
+        NSString* normalized = [path.stringByDeletingLastPathComponent.stringByResolvingSymlinksInPath
+                                  stringByAppendingPathComponent:path.lastPathComponent];
+        BOOL ours = [family containsObject:@(sqlite3_column_int64(q, 0))];
+        /* Legacy source references protect another caller's inputs without
+         * turning an unregistered import source into a deletion target. */
+        if (!ours || sqlite3_column_int(q, 3)) [(ours ? own : other) addObject:normalized];
+        if (ours && sqlite3_column_int(q, 2)) [ready addObject:normalized];
+    }
+    sqlite3_finalize(q);
+    return rc == SQLITE_DONE;
+}
+
+static NSDictionary* deletion_plan(sqlite3* db, NSArray<NSNumber*>* family, NSString* config, NSString* archive) {
+    NSMutableSet* own = [NSMutableSet set], *other = [NSMutableSet set], *ready = [NSMutableSet set];
+    if (!collect_owned_paths(db, family, own, other, ready)) return nil;
+    NSMutableSet* parents = [NSMutableSet set];
     for (NSString* path in own) {
-        NSString* folder = folder_for_artifact(path);
-        if (owns_folder(folder, own, configDirectory, archiveRoot, others)) [candidates addObject:folder];
-    }
-    [candidates sortUsingComparator:^NSComparisonResult(NSString* left, NSString* right) {
-        return left.length == right.length ? [left compare:right] : left.length < right.length ? NSOrderedAscending : NSOrderedDescending;
-    }];
-    [candidates addObjectsFromArray:own];
-    NSMutableArray<NSString*>* targets = [NSMutableArray array];
-    for (NSString* candidate in candidates) {
-        BOOL covered = NO;
-        for (NSString* kept in targets)
-            if (path_is_within(candidate, kept)) { covered = YES; break; }
-        if (covered) continue;
-        BOOL isDirectory = NO;
-        if (![NSFileManager.defaultManager fileExistsAtPath:candidate isDirectory:&isDirectory]) continue;
-        /* A directory is moved only when it passed the ownership test, and a
-         * file another call also lists stays where it is. */
-        if (isDirectory && !owns_folder(candidate, own, configDirectory, archiveRoot, others)) continue;
-        if (!isDirectory && [others containsObject:candidate]) continue;
-        [targets addObject:candidate];
-    }
-    return targets;
-}
-
-/* Moves the selected paths, remembering where each one landed so a later
- * failure can put it back instead of leaving a visible call without its files. */
-static BOOL trash_targets(NSArray<NSString*>* targets, NSMutableArray<NSString*>* trashed,
-                          NSMutableArray<NSString*>* origins) {
-    for (NSString* target in targets) {
-        NSURL* result = nil;
-        if (![NSFileManager.defaultManager trashItemAtURL:[NSURL fileURLWithPath:target]
-                                        resultingItemURL:&result error:NULL]) return NO;
-        if (result.path.length) {
-            [trashed addObject:result.path];
-            [origins addObject:target];
+        NSString* parent = path.stringByDeletingLastPathComponent;
+        while (parent.length > 1 && ![parents containsObject:parent]) {
+            [parents addObject:parent];
+            parent = parent.stringByDeletingLastPathComponent;
         }
     }
+    NSMutableSet* permitted = [own mutableCopy];
+    [permitted unionSet:parents];
+    NSMutableDictionary* targets = [NSMutableDictionary dictionary];
+    for (NSString* path in own) {
+        if (![path.lastPathComponent isEqual:@"transcript.md"]) continue;
+        NSString* folder = path.stringByDeletingLastPathComponent;
+        NSNumber* isVolume = nil;
+        [[NSURL fileURLWithPath:folder] getResourceValue:&isVolume forKey:NSURLIsVolumeKey error:NULL];
+        if (isVolume.boolValue || folder.pathComponents.count < 3 || path_is_within(config, folder) ||
+            path_is_within(NSHomeDirectory().stringByResolvingSymlinksInPath, folder) ||
+            (archive.length && path_is_within(archive, folder))) continue;
+        BOOL eligible = YES;
+        for (NSString* foreign in other) if (path_is_within(foreign, folder)) { eligible = NO; break; }
+        if (!eligible) continue;
+        NSDictionary* tree = tree_snapshot(folder, permitted);
+        if (!tree) continue;
+        for (NSString* entry in tree) {
+            NSSet* permitted = [tree[entry] hasPrefix:@"d:"] ? parents : own;
+            if (![permitted containsObject:entry]) { eligible = NO; break; }
+        }
+        if (eligible) targets[folder] = tree;
+    }
+    /* A containing qualified folder carries its child version folders too. */
+    for (NSString* folder in targets.allKeys) {
+        for (NSString* parent in targets.allKeys)
+            if (![parent isEqual:folder] && path_is_within(folder, parent)) {
+                [targets removeObjectForKey:folder]; break;
+            }
+    }
+    for (NSString* path in own) {
+        BOOL covered = NO;
+        for (NSString* target in targets) if (path_is_within(path, target)) { covered = YES; break; }
+        if (covered || [other containsObject:path]) continue;
+        NSString* identity = file_identity(path);
+        if (!identity) {
+            if (errno != ENOENT && errno != ENOTDIR) return nil;
+            /* An unavailable archive cannot tell us the identity of its files.
+             * Keep the call visible until the owner can reconnect the volume. */
+            if (!mounted_archive_volume(path)) return nil;
+            if ([ready containsObject:path] && ![NSFileManager.defaultManager fileExistsAtPath:path.stringByDeletingLastPathComponent]) return nil;
+            continue;
+        }
+        if (![identity hasPrefix:@"d:"]) targets[path] = @{path: identity};
+    }
+    NSMutableDictionary* plan = [NSMutableDictionary dictionary];
+    for (NSString* root in targets) {
+        NSString* volume = trash_volume(root);
+        if (!volume) return nil;
+        plan[root] = @{@"volume":volume, @"files":targets[root]};
+    }
+    return plan;
+}
+
+static BOOL lock_writers(sqlite3* db, NSArray<NSNumber*>* family, NSString* config, NSMutableArray* descriptors) {
+    sqlite3_stmt* q = NULL;
+    const char* sql = "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND state NOT IN ('completed','failed')) "
+        "OR EXISTS(SELECT 1 FROM native_transcription_jobs WHERE session_id=?1 AND state IN ('recording','queued','running')) "
+        "OR EXISTS(SELECT 1 FROM recap_jobs WHERE session_id=?1 AND status IN ('queued','validating','running'))";
+    if (sqlite3_prepare_v2(db, sql, -1, &q, NULL) != SQLITE_OK) return NO;
+    BOOL idle = YES;
+    NSString* base = config.stringByDeletingLastPathComponent;
+    for (NSNumber* sid in family) {
+        sqlite3_bind_int64(q, 1, sid.longLongValue);
+        if (sqlite3_step(q) != SQLITE_ROW || sqlite3_column_int(q, 0)) { idle = NO; break; }
+        sqlite3_reset(q);
+        NSArray* locks = @[[NSString stringWithFormat:@"ascolto.sqlite3.retranscribe-%@.lock", sid],
+            [NSString stringWithFormat:@".session-%@-recap.lock", sid], [NSString stringWithFormat:@".session-%@-transcription.lock", sid],
+            [NSString stringWithFormat:@".session-%@-archive.lock", sid]];
+        for (NSString* name in locks) {
+            int fd = open([base stringByAppendingPathComponent:name].fileSystemRepresentation,
+                          O_CLOEXEC | O_NOFOLLOW | O_CREAT | O_RDWR, 0600);
+            if (fd < 0) { idle = NO; break; }
+            [descriptors addObject:@(fd)];
+            if (flock(fd, LOCK_EX | LOCK_NB)) { idle = NO; break; }
+        }
+        if (!idle) break;
+    }
+    sqlite3_finalize(q);
+    return idle;
+}
+
+/* Return the unchanged, still-owned target(s). A new file registered under an
+ * old path is protected even when it happens to be the very same inode. */
+static BOOL trash_original(NSString* root, NSDictionary* tree, NSSet* protectedPaths,
+                           NSMutableArray* moved) {
+    NSFileManager* fm = NSFileManager.defaultManager;
+    NSString* expected = tree[root];
+    NSString* current = file_identity(root);
+    if (!current) return errno == ENOENT && [fm fileExistsAtPath:root.stringByDeletingLastPathComponent];
+    if (![current isEqual:expected] || [protectedPaths containsObject:root] || [protectedPaths containsObject:current]) return YES;
+    if ([expected hasPrefix:@"d:"]) {
+        NSDictionary* actual = tree_snapshot(root, nil);
+        if (!actual) return NO;
+        BOOL whole = [actual isEqual:tree];
+        for (NSString* path in tree) {
+            if ([protectedPaths containsObject:path] || [protectedPaths containsObject:tree[path]]) { whole = NO; break; }
+        }
+        for (NSString* path in protectedPaths) if (path.isAbsolutePath && path_is_within(path, root)) { whole = NO; break; }
+        if (!whole) {
+            for (NSString* path in tree) {
+                if ([tree[path] hasPrefix:@"d:"] || ![actual[path] isEqual:tree[path]]) continue;
+                if (!trash_original(path, @{path:tree[path]}, protectedPaths, moved)) return NO;
+            }
+            return YES;
+        }
+    }
+    NSURL* result = nil;
+    if (![fm trashItemAtURL:[NSURL fileURLWithPath:root] resultingItemURL:&result error:NULL]) return NO;
+    if (result.path) [moved addObject:result.path];
     return YES;
 }
 
-/* Deleting a call is all or nothing: whatever already reached the Trash comes
- * back, newest first, so the call stays complete and deletable again. */
-static void restore_trashed(NSArray<NSString*>* trashed, NSArray<NSString*>* origins) {
-    NSFileManager* files = NSFileManager.defaultManager;
-    for (NSInteger index = (NSInteger)trashed.count - 1; index >= 0; index--) {
-        NSString* from = trashed[(NSUInteger)index];
-        NSString* to = origins[(NSUInteger)index];
-        if (![files fileExistsAtPath:from] || [files fileExistsAtPath:to]) continue;
-        [files createDirectoryAtPath:to.stringByDeletingLastPathComponent
-         withIntermediateDirectories:YES attributes:nil error:NULL];
-        [files moveItemAtPath:from toPath:to error:NULL];
+static BOOL finish_trash(ascolto_db_t* store, NSString* key, NSMutableArray* moved, NSMutableArray* pending) {
+    if (ascolto_db_begin(store)) return NO;
+    sqlite3* db = ascolto_db_sqlite(store);
+    sqlite3_stmt* q = NULL;
+    int rc = sqlite3_prepare_v2(db, "SELECT value FROM native_settings WHERE key=?1", -1, &q, NULL);
+    NSDictionary* plan = nil;
+    if (!rc) {
+        sqlite3_bind_text(q, 1, key.UTF8String, -1, SQLITE_TRANSIENT);
+        rc = sqlite3_step(q);
+        if (rc == SQLITE_ROW) {
+            NSData* data = [column(q, 0) dataUsingEncoding:NSUTF8StringEncoding];
+            plan = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+            rc = [plan isKindOfClass:NSDictionary.class] ? SQLITE_OK : SQLITE_CORRUPT;
+        } else if (rc == SQLITE_DONE) rc = SQLITE_OK;
     }
+    sqlite3_finalize(q);
+    NSMutableSet* livePaths = [NSMutableSet set];
+    if (!rc && plan && !collect_owned_paths(db, @[], nil, livePaths, nil)) rc = SQLITE_ERROR;
+    /* Case and normalization aliases may identify the same object on APFS. */
+    for (NSString* path in livePaths.allObjects) {
+        NSString* identity = file_identity(path);
+        if (identity) [livePaths addObject:identity];
+    }
+    NSMutableDictionary* remaining = [NSMutableDictionary dictionary];
+    if (!rc) {
+        for (NSString* root in plan) {
+            NSDictionary* target = plan[root];
+            if (![target[@"volume"] isEqual:trash_volume(root)] ||
+                !trash_original(root, target[@"files"], livePaths, moved)) {
+                remaining[root] = plan[root];
+                [pending addObject:root];
+            }
+        }
+        if (remaining.count) {
+            NSData* json = [NSJSONSerialization dataWithJSONObject:remaining options:0 error:NULL];
+            NSString* encoded = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+            rc = encoded ? ascolto_storage_set(store, key.UTF8String, encoded.UTF8String) : SQLITE_ERROR;
+        } else {
+            q = NULL;
+            rc = sqlite3_prepare_v2(db, "DELETE FROM native_settings WHERE key=?1", -1, &q, NULL);
+            if (!rc) {
+                sqlite3_bind_text(q, 1, key.UTF8String, -1, SQLITE_TRANSIENT);
+                rc = sqlite3_step(q) == SQLITE_DONE ? SQLITE_OK : sqlite3_errcode(db);
+            }
+            sqlite3_finalize(q);
+        }
+    }
+    if (!rc) rc = ascolto_db_commit(store);
+    if (rc) ascolto_db_rollback(store);
+    return rc == SQLITE_OK;
+}
+
+void AscoltoRetryPendingTrash(NSString* config, void (^completion)(NSArray<NSString*>* paths)) {
+    if (!config.length || !completion) return;
+    dispatch_async(history_queue(), ^{
+        sqlite3* reader = open_history_database(config);
+        sqlite3_stmt* q = NULL;
+        NSMutableArray* keys = [NSMutableArray array], *pending = [NSMutableArray array];
+        if (reader && sqlite3_prepare_v2(reader, "SELECT key FROM native_settings WHERE key GLOB 'macos.trash.*'", -1, &q, NULL) == SQLITE_OK)
+            while (sqlite3_step(q) == SQLITE_ROW) [keys addObject:column(q, 0)];
+        sqlite3_finalize(q);
+        if (reader) sqlite3_close(reader);
+        if (keys.count) {
+            ascolto_db_t* store = NULL;
+            if (ascolto_storage_open(config.UTF8String, &store)) [pending addObject:config.stringByDeletingLastPathComponent];
+            else {
+                for (NSString* key in keys)
+                    if (!finish_trash(store, key, nil, pending)) [pending addObject:config.stringByDeletingLastPathComponent];
+                ascolto_db_close(store);
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(pending); });
+    });
 }
 
 void AscoltoRenameCall(NSString* configPath, int64_t sessionID, NSString* title,
@@ -749,32 +1054,28 @@ void AscoltoDeleteCall(NSString* configPath, int64_t sessionID,
     }
     NSString* config = [configPath copy];
     dispatch_async(history_queue(), ^{
-        NSMutableArray<NSString*>* trashed = [NSMutableArray array];
-        NSString* configDirectory = config.stringByDeletingLastPathComponent.stringByStandardizingPath;
-        char root[4096] = "";
-        ascolto_db_t* settings = NULL;
-        if (ascolto_storage_open(config.UTF8String, &settings) == SQLITE_OK) {
-            ascolto_storage_read_text(settings, "output_dir", root, sizeof(root));
-            ascolto_db_close(settings);
+        ascolto_db_t* store = NULL;
+        NSMutableArray* moved = [NSMutableArray array], *locks = [NSMutableArray array];
+        BOOL committed = NO;
+        if (ascolto_storage_open(config.UTF8String, &store) == SQLITE_OK && !ascolto_db_begin(store)) {
+            sqlite3* db = ascolto_db_sqlite(store);
+            NSArray* ids = deletion_family(db, sessionID);
+            NSString* key = [@"macos.trash." stringByAppendingString:NSUUID.UUID.UUIDString];
+            if (ids && lock_writers(db, ids, config, locks)) {
+                char archive[4096] = "";
+                ascolto_storage_read_text(store, "output_dir", archive, sizeof(archive));
+                NSDictionary* plan = deletion_plan(db, ids, config.stringByDeletingLastPathComponent.stringByResolvingSymlinksInPath,
+                                                    @(archive).stringByResolvingSymlinksInPath);
+                NSData* json = plan ? [NSJSONSerialization dataWithJSONObject:plan options:0 error:NULL] : nil;
+                NSString* encoded = json ? [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] : nil;
+                committed = encoded && !ascolto_storage_set(store, key.UTF8String, encoded.UTF8String) &&
+                    !ascolto_db_session_delete(store, sessionID) && !ascolto_db_commit(store);
+            }
+            if (committed) finish_trash(store, key, moved, nil);
+            else ascolto_db_rollback(store);
         }
-        NSString* archiveRoot = root[0] ? @(root).stringByStandardizingPath : @"";
-        NSArray<NSString*>* targets = nil;
-        sqlite3* db = open_history_database(config);
-        if (db) {
-            targets = call_trash_targets(db, sessionID, configDirectory, archiveRoot);
-            sqlite3_close(db);
-        }
-        /* The rows go last: a file that cannot reach the Trash leaves the call
-         * visible instead of hiding files that are still in the archive. A
-         * failure on either side puts back whatever already moved. */
-        NSMutableArray<NSString*>* origins = [NSMutableArray array];
-        BOOL deleted = targets && trash_targets(targets, trashed, origins);
-        if (deleted) deleted = ascolto_storage_session_delete(config.UTF8String, sessionID) == SQLITE_OK;
-        if (!deleted) {
-            restore_trashed(trashed, origins);
-            [trashed removeAllObjects];
-        }
-        NSArray<NSString*>* moved = trashed.copy;
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(deleted, moved); });
+        for (NSNumber* fd in locks) close(fd.intValue);
+        ascolto_db_close(store);
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(committed, moved); });
     });
 }

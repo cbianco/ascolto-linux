@@ -247,6 +247,45 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(events[0]['calendar_notes'], 'Agenda Ω')
         self.assertEqual(events[1]['rms_db'], -27)
 
+    def test_recap_recovers_speaker_edits_without_overwriting_legacy_transcripts(self):
+        self.connect()
+        for with_json in (False, True):
+            with self.subTest(with_json=with_json):
+                root = self.folder / str(with_json)
+                root.mkdir()
+                md = root / '2026-10-15_10-30-00_call.md'
+                md.write_text('- **[00:01 - 00:03] SPEAKER_1** *(canale SYS · app: Meet)*: Original words.\n')
+                originals = {md: md.read_bytes()}
+                if with_json:
+                    trace = md.with_suffix('.jsonl')
+                    trace.write_text(json.dumps({'channel': 'SYS', 'speaker': 'SPEAKER_1', 'text': 'Original words.',
+                                                 'start_s': 1, 'end_s': 3}) + '\n')
+                    originals[trace] = trace.read_bytes()
+                with self.manager.database() as db:
+                    session = db.import_session(md, 'UTC')
+                    with db.transaction():
+                        db.connection.execute("UPDATE speakers SET label='Alice' WHERE session_id=?", (session,))
+                        db.queue_export(session)
+                result = handle_request(self.manager, {'action': 'recap', 'transcript': str(md)})
+                self.assertTrue(result['job_id'])
+                body = next(body for url, body in reversed(self.transport.calls) if url.endswith('/chat/completions'))
+                prompt = json.loads(body['messages'][-1]['content'])
+                self.assertEqual(prompt['transcript'][0]['speaker'], 'Alice')
+                with self.manager.database() as db:
+                    edited = {row['kind']: Path(row['path']) for row in db.connection.execute(
+                        "SELECT kind,path FROM artifacts WHERE session_id=? AND kind LIKE 'transcript_%' ORDER BY id", (session,))}
+                    self.assertTrue(set(edited.values()).isdisjoint(originals))
+                    for file in edited.values():
+                        self.assertIn('Alice', file.read_text())
+                    self.assertFalse(db.connection.execute('SELECT 1 FROM export_outbox WHERE session_id=?', (session,)).fetchone())
+                    db.connection.execute("UPDATE speakers SET label='ALICE' WHERE session_id=?", (session,))
+                    db.queue_export(session)
+                    recover_exports(db)
+                    for file in edited.values():
+                        self.assertIn('ALICE', file.read_text())
+                    self.assertIsNone(db.import_session(md, 'UTC'))
+                self.assertEqual(originals, {file: file.read_bytes() for file in originals})
+
     def test_source_ids_survive_a_late_earlier_utterance(self):
         from ai_workflows import load_turns
         session=self.session(state='recording')

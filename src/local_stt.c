@@ -339,7 +339,9 @@ ascolto_local_models_t *ascolto_local_models_create(const char *config) {
     return m;
 }
 void ascolto_local_models_snapshot(ascolto_local_models_t *m, ascolto_local_models_snapshot_t *out) {
-    if (!out) return; memset(out, 0, sizeof(*out)); if (!m) return;
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!m) return;
     pthread_mutex_lock(&m->mutex); *out = m->snapshot; pthread_mutex_unlock(&m->mutex);
 }
 void ascolto_local_models_destroy(ascolto_local_models_t *m) {
@@ -469,7 +471,10 @@ int ascolto_local_models_download(ascolto_local_models_t *m, const char *id) {
     pthread_mutex_unlock(&m->operations); return rc ? -1 : 0;
 }
 void ascolto_local_models_cancel(ascolto_local_models_t *m, const char *id) {
-    if (!m) return; pthread_mutex_lock(&m->mutex); if (model_index(id) == m->downloading) m->cancel = true; pthread_mutex_unlock(&m->mutex);
+    if (!m) return;
+    pthread_mutex_lock(&m->mutex);
+    if (model_index(id) == m->downloading) m->cancel = true;
+    pthread_mutex_unlock(&m->mutex);
 }
 int ascolto_local_models_select(ascolto_local_models_t *m, const char *id) {
     int i = model_index(id); if (!m || i < 0) return -1;
@@ -547,7 +552,8 @@ static int begin_model(ascolto_local_models_t *m, ascolto_local_stt_t *session, 
         }
         close_verified(&verified);
         if (!session->context) {
-            if (session->library) dlclose(session->library); memset(session, 0, sizeof(*session));
+            if (session->library) dlclose(session->library);
+            memset(session, 0, sizeof(*session));
             report(m, error[0] ? error : (selected ?
                 "Selected native runtime is incompatible or unavailable. Reinstall this build or choose Whistle." :
                 "Requested native runtime is incompatible or unavailable. Reinstall this build before retrying the job."));
