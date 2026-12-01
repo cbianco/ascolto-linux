@@ -212,6 +212,13 @@ bin/ascolto-live-runtime-test: tests/live_runtime.c $(call objects,$(SESSION_SRC
 test-live-runtime: bin/ascolto-live-runtime-test models/whistle.cact $(TRANSLATE_HELPER) tests/fixtures/english_sample.wav
 	./bin/ascolto-live-runtime-test
 
+# Real-time replay of a dual-channel call through the live runtime; not part of
+# the default build because it drives the real speech model on the wall clock.
+bin/ascolto-live-replay: tests/live_replay.c $(call objects,$(SESSION_SRCS)) $(call objects,$(CAPTURE_SRCS)) src/wav_audio.c vendor/needle/libneedle.a
+	@mkdir -p build/macos/tests
+	$(CC) $(OBJCFLAGS) -c tests/live_replay.c -o build/macos/tests/live_replay.o
+	$(CC) -Iinclude $(call objects,$(SESSION_SRCS)) $(call objects,$(CAPTURE_SRCS)) src/wav_audio.c build/macos/tests/live_replay.o $(LDFLAGS) -o $@
+
 simulate: build
 	@test -f tests/fixtures/call_mic.wav || $(MAKE) fixtures
 	./$(HARNESS) simulate \

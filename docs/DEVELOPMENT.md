@@ -143,6 +143,46 @@ or live recognition. Run just the lightweight scoring/replay fixtures with
 `python3 -m unittest discover -s tests -p 'test_nemotron_eval.py'` and
 `python3 -m unittest discover -s tests -p 'test_nemotron_queue_replay.py'`.
 
+## Live transcript measurement
+
+`bin/ascolto-live-replay` replays a dual-channel call through the unchanged live
+runtime on the wall clock. Build it with
+`make -f Makefile.macos bin/ascolto-live-replay` (it is not part of `all`, because
+it drives the real speech model):
+
+`./bin/ascolto-live-replay --mic tests/fixtures/call_mic.wav --sys tests/fixtures/call_sys.wav --out DIR [--speed 1.0] [--language it] [--keywords "a,b"]`
+
+Both WAVs must be 16 kHz mono; the harness fails with a clear message otherwise.
+It writes a private config and database in `DIR`, starts the runtime, feeds 20 ms
+blocks of both channels (a short channel is padded with silence so both keep the
+same timeline), stops it, and prints audio seconds, wall seconds, the number of
+`live_translation` events, the JSONL path and caption delays. `--speed 1` is real
+time, `--speed 2` twice as fast, and `--speed 0` as fast as the process can feed;
+the live worker bounds its queue to two seconds, so an unthrottled replay drops
+turn audio and produces fewer captions. A caption delay is the wall time at which
+the turn first appears in `ascolto_live_app_copy_live_state` (polled every 100 ms)
+minus the turn's end on the audio timeline, so a delayed caption adds its latency
+to mean/p50/p95/max and an accelerated replay reports negative delays. Replay is
+draft-only: the refinement API is not part of this harness yet (one marked TODO
+in `tests/live_replay.c` shows where a refiner is handed to the start call).
+
+Score the resulting JSONL against hand-corrected text with
+`python3 scripts/score_live_transcript.py --jsonl DIR/Live-translation/live-translation.jsonl --reference REF.txt [--reference REF2.txt] [--json]`.
+A reference is UTF-8 text with optional leading headers `# channel: SYS|MIC`
+(default SYS), `# start_s: <float>` and `# end_s: <float>` (default whole call);
+the rest is the corrected text. A caption belongs to that reference when its
+channel matches and its midpoint falls inside the range. The `draft` hypothesis
+concatenates the `live_translation` source texts in time order; each `refined`
+hypothesis uses the latest `refined` event that lists a turn (`{"event":"refined",
+"turns":[{"turn":n,"text":"…"}],"model":"…"}`) and the draft for the turns it
+does not list, with one row per model. Text uses the Nemotron normalization plus
+Italian words for digit tokens 0-100 (`28` and `ventotto` are the same token), so
+numbers do not count as recognition errors. The table reports reference words,
+WER with substitutions/deletions/insertions, and micro-averaged totals per
+channel; a channel with no captions in range scores as all deletions. The scorer
+is stdlib-only and its fixtures run with
+`python3 -m unittest tests.test_score_live_transcript`.
+
 ## Native post-call queue
 
 `make test-echo` builds the pinned native SpeexDSP dependency and checks speaker
