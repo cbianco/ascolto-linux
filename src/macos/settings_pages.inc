@@ -630,7 +630,7 @@ static NSString* live_correction_note(const ascolto_local_models_snapshot_t* sna
         if (!strcmp(snapshot->models[i].id, ASCOLTO_LIVE_REFINER_MODEL)) { *turbo = &snapshot->models[i]; break; }
     }
     if (*turbo && (*turbo)->state == ASCOLTO_MODEL_READY)
-        return ASTR(@"Corrects live captions a few seconds later with Whisper turbo.");
+        return ASTR(@"Corrects the live transcript a few seconds later with Whisper turbo.");
     if (*turbo && ((*turbo)->state == ASCOLTO_MODEL_DOWNLOADING || (*turbo)->state == ASCOLTO_MODEL_VERIFYING)) {
         uint64_t transferred = (*turbo)->transferred;
         uint64_t total = (*turbo)->bytes ? (*turbo)->bytes : 1;

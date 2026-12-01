@@ -1030,7 +1030,7 @@ static void verifyLiveCorrectionSettings(AscoltoSettingsWindow *controller, NSSt
     NSCAssert(blockMissingToggle.enabled && blockMissingToggle.state == NSControlStateValueOn,
               @"The switch becomes enabled and keeps the saved on value once turbo is ready");
     NSView *readyPage = [controller valueForKey:@"page"];
-    NSCAssert(containsLabel(readyPage, @"Corregge i sottotitoli live pochi secondi dopo con Whisper turbo."),
+    NSCAssert(containsLabel(readyPage, @"Corregge la trascrizione live pochi secondi dopo con Whisper turbo."),
               @"Ready turbo explains what the correction does");
     NSCAssert(blockMissingDownload.hidden, @"No download action is needed once turbo is ready");
     [controller.window.appearance performAsCurrentDrawingAppearance:^{

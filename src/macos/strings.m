@@ -61,7 +61,7 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"About 21 MB/hour": @"Circa 21 MB all’ora",
             @"Model in use": @"Modello in uso",
             @"Correct live text": @"Correggi il testo live",
-            @"Corrects live captions a few seconds later with Whisper turbo.": @"Corregge i sottotitoli live pochi secondi dopo con Whisper turbo.",
+            @"Corrects the live transcript a few seconds later with Whisper turbo.": @"Corregge la trascrizione live pochi secondi dopo con Whisper turbo.",
             @"Requires Whisper turbo (574 MB)": @"Richiede Whisper turbo (574 MB)",
             @"Call language": @"Lingua delle call",
             @"Change transcription model": @"Cambia modello di trascrizione",
