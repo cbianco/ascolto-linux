@@ -2,6 +2,7 @@
 #define ASCOLTO_LIVE_TRANSLATION_H
 
 #include "ascolto/audio_types.h"
+#include "ascolto/local_stt.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -166,6 +167,47 @@ uint32_t ascolto_live_turns_append(ascolto_live_turns_t *turns, ascolto_channel_
 /* The live turn with that ID, or NULL once it has been evicted. */
 ascolto_live_turn_t *ascolto_live_turns_find(ascolto_live_turns_t *turns,
                                              ascolto_channel_t channel, uint32_t ordinal);
+
+/* Refines a turn in place: the text is trimmed and cut at a UTF-8 boundary,
+ * and the turn becomes REFINED. A changed text drops the stale translation so
+ * it is redone later; an unchanged text keeps it. Empty or missing turns, or
+ * a turn already gone, change nothing and return false. */
+bool ascolto_live_turns_replace(ascolto_live_turns_t *turns, ascolto_channel_t channel,
+                                uint32_t ordinal, const char *text);
+
+/* --------------------------------------------------------------------------
+ * Refinement window: which turns are re-transcribed together, and which of the
+ * new words belong to which turn.
+ * -------------------------------------------------------------------------- */
+
+typedef struct { double start_s, end_s; } ascolto_live_window_t;
+
+/* Plans the refinement window ending at the given turn of `channel`.
+   start = start_s of the earliest turn of that channel with start_s >= end_s - max_s
+   and start_s >= final_before_s; if none qualifies (single turn longer than max_s),
+   start = max(end - max_s, final_before_s) clipped to that turn. Returns false if the
+   turn is not found. */
+bool ascolto_live_plan_window(const ascolto_live_turns_t *turns, ascolto_channel_t channel,
+                              uint32_t ordinal, double max_s, double final_before_s,
+                              ascolto_live_window_t *out);
+
+typedef struct {
+    uint32_t ordinal;
+    char text[ASCOLTO_LIVE_TURN_TEXT_MAX];
+} ascolto_live_turn_text_t;
+
+/* words have times relative to window->start_s. Considers turns of `channel` with
+   start_s >= window->start_s and end_s <= window->end_s + 0.001, in timeline order.
+   A word belongs to the turn whose range [turn.start_s, next considered turn.start_s)
+   contains its midpoint (window start + (w.start_s + w.end_s)/2); words before the first
+   considered turn go to the first; words after the last go to the last.
+   Concatenates the word texts as-is (whisper words carry their leading space), trims
+   leading/trailing whitespace. Writes one entry per considered turn (empty text if no
+   words) into out (up to cap), returns the count. */
+int ascolto_live_assign_words(const ascolto_live_turns_t *turns, ascolto_channel_t channel,
+                              const ascolto_live_window_t *window,
+                              const ascolto_stt_word_t *words, int word_count,
+                              ascolto_live_turn_text_t *out, int cap);
 
 /* Counts the caption events in a call's live JSONL: `ok` reached the provider,
  * `unavailable` did not. The header alone is zero turns, not a translation. */

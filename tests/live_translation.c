@@ -590,6 +590,144 @@ static void test_turn_store_truncates_utf8(void) {
     CHECK(turns.count == 1 && valid_utf8(turns.turns[0].text));
 }
 
+/* A refinement replaces the text in place and keeps the turn addressable. */
+static void test_turn_store_replace(void) {
+    ascolto_live_turns_t turns = {0};
+    CHECK(!ascolto_live_turns_replace(NULL, ASCOLTO_CHANNEL_SYS, 1, "x"));
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 0, 1, "en",
+                                    "draft text", "bozza") == 1);
+    ascolto_live_turn_t *turn = ascolto_live_turns_find(&turns, ASCOLTO_CHANNEL_SYS, 1);
+    CHECK(turn != NULL && turn->translated && turn->state == ASCOLTO_LIVE_TURN_DRAFT);
+
+    /* Not found, empty and whitespace-only leave the turn untouched. */
+    CHECK(!ascolto_live_turns_replace(&turns, ASCOLTO_CHANNEL_SYS, 2, "other"));
+    CHECK(!ascolto_live_turns_replace(&turns, ASCOLTO_CHANNEL_MIC, 1, "other"));
+    CHECK(!ascolto_live_turns_replace(&turns, ASCOLTO_CHANNEL_SYS, 1, ""));
+    CHECK(!ascolto_live_turns_replace(&turns, ASCOLTO_CHANNEL_SYS, 1, " \t\n "));
+    CHECK(!ascolto_live_turns_replace(&turns, ASCOLTO_CHANNEL_SYS, 1, NULL));
+    CHECK(!strcmp(turn->text, "draft text") && turn->translated);
+    CHECK(turn->state == ASCOLTO_LIVE_TURN_DRAFT);
+
+    /* A changed text trims, refines and drops the stale translation. */
+    CHECK(ascolto_live_turns_replace(&turns, ASCOLTO_CHANNEL_SYS, 1, "  refined  "));
+    CHECK(!strcmp(turn->text, "refined"));
+    CHECK(turn->state == ASCOLTO_LIVE_TURN_REFINED);
+    CHECK(!turn->translated && !turn->translation[0]);
+
+    /* The identical text keeps its translation. */
+    snprintf(turn->translation, sizeof(turn->translation), "%s", "rifinito");
+    turn->translated = true;
+    CHECK(ascolto_live_turns_replace(&turns, ASCOLTO_CHANNEL_SYS, 1, "refined"));
+    CHECK(turn->translated && !strcmp(turn->translation, "rifinito"));
+    CHECK(turn->state == ASCOLTO_LIVE_TURN_REFINED);
+    CHECK(ascolto_live_turns_replace(&turns, ASCOLTO_CHANNEL_SYS, 1, "changed"));
+    CHECK(!turn->translated && !turn->translation[0]);
+
+    /* A long refinement is cut at a character, never inside one. */
+    char big[4096];
+    size_t used = 0;
+    for (int index = 0; index < 2000; index++) {
+        big[used++] = (char)0xC3;
+        big[used++] = (char)0xA8;
+    }
+    big[used] = '\0';
+    CHECK(ascolto_live_turns_replace(&turns, ASCOLTO_CHANNEL_SYS, 1, big));
+    CHECK(strlen(turn->text) >= ASCOLTO_LIVE_TURN_TEXT_MAX - 2);
+    CHECK(strlen(turn->text) + 1 <= ASCOLTO_LIVE_TURN_TEXT_MAX);
+    CHECK(valid_utf8(turn->text) && strlen(turn->text) % 2 == 0);
+}
+
+/* The window ends at the refined turn and never reaches past the watermark. */
+static void test_plan_window(void) {
+    ascolto_live_turns_t turns = {0};
+    ascolto_live_window_t window = {0};
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 0, 5, "en", "One.", NULL) == 1);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_MIC, 5, 8, "it", "Due.", NULL) == 1);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 10, 12, "en", "Three.", NULL) == 2);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 20, 22, "en", "Four.", NULL) == 3);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 28, 30, "en", "Five.", NULL) == 4);
+
+    CHECK(!ascolto_live_plan_window(&turns, ASCOLTO_CHANNEL_SYS, 9, 30, 0, &window));
+    CHECK(!ascolto_live_plan_window(NULL, ASCOLTO_CHANNEL_SYS, 4, 30, 0, &window));
+    CHECK(!ascolto_live_plan_window(&turns, ASCOLTO_CHANNEL_SYS, 4, 30, 0, NULL));
+
+    /* 30 s reaches back to the first turn. */
+    CHECK(ascolto_live_plan_window(&turns, ASCOLTO_CHANNEL_SYS, 4, 30, 0, &window));
+    CHECK(window.start_s == 0 && window.end_s == 30);
+    /* A 10 s window starts at the turn inside it; the other channel is ignored. */
+    CHECK(ascolto_live_plan_window(&turns, ASCOLTO_CHANNEL_SYS, 4, 10, 0, &window));
+    CHECK(window.start_s == 20 && window.end_s == 30);
+    /* The final watermark wins over the size limit. */
+    CHECK(ascolto_live_plan_window(&turns, ASCOLTO_CHANNEL_SYS, 4, 30, 21, &window));
+    CHECK(window.start_s == 28 && window.end_s == 30);
+    CHECK(ascolto_live_plan_window(&turns, ASCOLTO_CHANNEL_SYS, 4, 30, 0.5, &window));
+    CHECK(window.start_s == 10 && window.end_s == 30);
+
+    /* One 40 s turn is longer than the window: start inside it. */
+    ascolto_live_turns_reset(&turns);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_MIC, 0, 40, "it", "Lunga.", NULL) == 1);
+    CHECK(ascolto_live_plan_window(&turns, ASCOLTO_CHANNEL_MIC, 1, 30, 0, &window));
+    CHECK(window.start_s == 10 && window.end_s == 40);
+    CHECK(ascolto_live_plan_window(&turns, ASCOLTO_CHANNEL_MIC, 1, 30, 39, &window));
+    CHECK(window.start_s == 39 && window.end_s == 40);
+}
+
+/* New words land on the turn whose range holds their midpoint. */
+static void test_assign_words(void) {
+    ascolto_live_turns_t turns = {0};
+    ascolto_live_window_t window = {0, 5};
+    ascolto_live_turn_text_t out[4];
+    ascolto_stt_word_t words[5];
+    memset(words, 0, sizeof(words));
+
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 0, 2, "en", "One.", NULL) == 1);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_MIC, 3, 5, "it", "Altro.", NULL) == 1);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 3, 5, "en", "Two.", NULL) == 2);
+    /* Outside the window: not considered. */
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 7, 9, "en", "Late.", NULL) == 3);
+
+    snprintf(words[0].text, sizeof(words[0].text), " Lead");
+    words[0].start_s = -0.5f;
+    words[0].end_s = -0.1f;
+    snprintf(words[1].text, sizeof(words[1].text), " One");
+    words[1].start_s = 1.0f;
+    words[1].end_s = 1.4f;
+    snprintf(words[2].text, sizeof(words[2].text), " Gap");
+    words[2].start_s = 2.4f;
+    words[2].end_s = 2.8f;
+    snprintf(words[3].text, sizeof(words[3].text), " Two");
+    words[3].start_s = 3.4f;
+    words[3].end_s = 3.8f;
+    snprintf(words[4].text, sizeof(words[4].text), " Tail");
+    words[4].start_s = 5.6f;
+    words[4].end_s = 5.9f;
+
+    int count = ascolto_live_assign_words(&turns, ASCOLTO_CHANNEL_SYS, &window, words, 5, out, 4);
+    CHECK(count == 2);
+    CHECK(out[0].ordinal == 1 && !strcmp(out[0].text, "Lead One Gap"));
+    CHECK(out[1].ordinal == 2 && !strcmp(out[1].text, "Two Tail"));
+
+    /* A cap bounds the written entries. */
+    count = ascolto_live_assign_words(&turns, ASCOLTO_CHANNEL_SYS, &window, words, 5, out, 1);
+    CHECK(count == 1 && out[0].ordinal == 1 && !strcmp(out[0].text, "Lead One Gap"));
+    CHECK(ascolto_live_assign_words(&turns, ASCOLTO_CHANNEL_SYS, &window, words, 5, out, 0) == 0);
+    CHECK(ascolto_live_assign_words(&turns, ASCOLTO_CHANNEL_SYS, &window, NULL, 0, out, 4) == 2);
+
+    /* A considered turn without words stays empty. */
+    ascolto_live_turns_reset(&turns);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 0, 2, "en", "One.", NULL) == 1);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 2, 4, "en", "Two.", NULL) == 2);
+    ascolto_live_window_t second = {0, 4};
+    ascolto_stt_word_t only[1];
+    memset(only, 0, sizeof(only));
+    snprintf(only[0].text, sizeof(only[0].text), " Later");
+    only[0].start_s = 2.4f;
+    only[0].end_s = 2.8f;
+    count = ascolto_live_assign_words(&turns, ASCOLTO_CHANNEL_SYS, &second, only, 1, out, 4);
+    CHECK(count == 2);
+    CHECK(!out[0].text[0] && !strcmp(out[1].text, "Later"));
+}
+
 int main(void) {
     test_vad_one_turn();
     test_vad_max_turn();
@@ -610,6 +748,9 @@ int main(void) {
     test_turn_store_ids();
     test_turn_store_eviction();
     test_turn_store_truncates_utf8();
+    test_turn_store_replace();
+    test_plan_window();
+    test_assign_words();
     printf("Live translation checks: %d\n", checks);
     return 0;
 }

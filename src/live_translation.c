@@ -569,6 +569,154 @@ ascolto_live_turn_t *ascolto_live_turns_find(ascolto_live_turns_t *turns,
     return NULL;
 }
 
+bool ascolto_live_turns_replace(ascolto_live_turns_t *turns, ascolto_channel_t channel,
+                                uint32_t ordinal, const char *text) {
+    ascolto_live_turn_t *turn = ascolto_live_turns_find(turns, channel, ordinal);
+    if (!turn || !text) return false;
+    const char *start = text;
+    while (*start && isspace((unsigned char)*start)) start++;
+    const char *end = start + strlen(start);
+    while (end > start && isspace((unsigned char)end[-1])) end--;
+    if (end == start) return false;
+
+    /* The text is cut at a character boundary, exactly like the store does: a
+       half character makes the panel decode nothing at all. */
+    char refined[ASCOLTO_LIVE_TURN_TEXT_MAX];
+    size_t length = (size_t)(end - start);
+    if (length > sizeof(refined) - 1) {
+        length = sizeof(refined) - 1;
+        while (length > 0 && ((unsigned char)start[length] & 0xC0) == 0x80) length--;
+    }
+    memcpy(refined, start, length);
+    refined[length] = '\0';
+
+    /* Only a real change invalidates the translation; a repeated refinement
+       with the same words must not make the panel flicker. */
+    if (strcmp(turn->text, refined) != 0) {
+        memcpy(turn->text, refined, length + 1);
+        turn->translation[0] = '\0';
+        turn->translated = false;
+    }
+    turn->state = ASCOLTO_LIVE_TURN_REFINED;
+    return true;
+}
+
+bool ascolto_live_plan_window(const ascolto_live_turns_t *turns, ascolto_channel_t channel,
+                              uint32_t ordinal, double max_s, double final_before_s,
+                              ascolto_live_window_t *out) {
+    if (!turns || !out || ordinal == 0) return false;
+    const ascolto_live_turn_t *last = NULL;
+    for (int index = 0; index < turns->count; index++) {
+        if (turns->turns[index].channel == channel && turns->turns[index].ordinal == ordinal) {
+            last = &turns->turns[index];
+            break;
+        }
+    }
+    if (!last) return false;
+
+    double limit = max_s > 0 ? last->end_s - max_s : last->end_s;
+    bool found = false;
+    double start = 0;
+    for (int index = 0; index < turns->count; index++) {
+        const ascolto_live_turn_t *turn = &turns->turns[index];
+        if (turn->channel != channel) continue;
+        if (turn->start_s < limit || turn->start_s < final_before_s) continue;
+        if (!found || turn->start_s < start) {
+            start = turn->start_s;
+            found = true;
+        }
+    }
+    if (!found) {
+        /* One turn is longer than the whole window: start inside it instead of
+           reaching back past a boundary that does not exist. */
+        start = limit > final_before_s ? limit : final_before_s;
+        if (start < last->start_s) start = last->start_s;
+        if (start > last->end_s) start = last->end_s;
+    }
+    out->start_s = start;
+    out->end_s = last->end_s;
+    return true;
+}
+
+/* Appends one word to a turn's text without splitting a character and without
+   overrunning the buffer. */
+static void append_word_text(char *destination, size_t capacity, size_t *used,
+                             const char *word) {
+    if (!destination || !used || !word || capacity == 0) return;
+    size_t length = strlen(word);
+    if (*used + length > capacity - 1) {
+        if (*used >= capacity - 1) return;
+        length = capacity - 1 - *used;
+        while (length > 0 && ((unsigned char)word[length] & 0xC0) == 0x80) length--;
+    }
+    memcpy(destination + *used, word, length);
+    *used += length;
+    destination[*used] = '\0';
+}
+
+/* Trims the surrounding whitespace in place; the words keep their own inner
+   spacing. */
+static void trim_text(char *text) {
+    if (!text) return;
+    char *start = text;
+    while (*start && isspace((unsigned char)*start)) start++;
+    char *end = start + strlen(start);
+    while (end > start && isspace((unsigned char)end[-1])) end--;
+    size_t length = (size_t)(end - start);
+    if (start != text) memmove(text, start, length);
+    text[length] = '\0';
+}
+
+int ascolto_live_assign_words(const ascolto_live_turns_t *turns, ascolto_channel_t channel,
+                              const ascolto_live_window_t *window,
+                              const ascolto_stt_word_t *words, int word_count,
+                              ascolto_live_turn_text_t *out, int cap) {
+    if (!turns || !window || !out || cap <= 0) return 0;
+
+    /* Timeline order, not insertion order: a window's turns are contiguous. */
+    const ascolto_live_turn_t *considered[ASCOLTO_LIVE_TURNS_MAX];
+    int count = 0;
+    for (int index = 0; index < turns->count; index++) {
+        const ascolto_live_turn_t *turn = &turns->turns[index];
+        if (turn->channel != channel) continue;
+        if (turn->start_s < window->start_s) continue;
+        if (turn->end_s > window->end_s + 0.001) continue;
+        int position = count;
+        while (position > 0 && considered[position - 1]->start_s > turn->start_s) {
+            considered[position] = considered[position - 1];
+            position--;
+        }
+        considered[position] = turn;
+        count++;
+    }
+
+    int written = count < cap ? count : cap;
+    size_t used[ASCOLTO_LIVE_TURNS_MAX];
+    for (int index = 0; index < written; index++) {
+        out[index].ordinal = considered[index]->ordinal;
+        out[index].text[0] = '\0';
+        used[index] = 0;
+    }
+    if (written == 0) return 0;
+
+    for (int index = 0; index < word_count && words; index++) {
+        double midpoint = window->start_s +
+            ((double)words[index].start_s + (double)words[index].end_s) * 0.5;
+        int target = 0;
+        for (int turn = 0; turn < count; turn++) {
+            if (midpoint >= considered[turn]->start_s) target = turn;
+            else break;
+        }
+        /* A turn past the cap is not written: its words are dropped rather
+           than landing on the wrong turn. */
+        if (target >= written) continue;
+        append_word_text(out[target].text, sizeof(out[target].text), &used[target],
+                         words[index].text);
+    }
+    for (int index = 0; index < written; index++) trim_text(out[index].text);
+    return written;
+}
+
 struct ascolto_live_worker {
     pthread_t thread;
     pthread_mutex_t mutex;
