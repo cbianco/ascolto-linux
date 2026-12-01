@@ -6,16 +6,18 @@
  * time when the turn became visible through the app's live snapshot minus the
  * turn's end on the audio timeline.
  *
- * Replay stays draft-only: the refinement API lands on another branch, so the one
- * place that will hand a refiner to the start call is marked with a TODO.
+ * With --refine turbo the production Whisper large-v3-turbo refiner runs too, using
+ * the installed model in the user's real config directory read-only.
  *
  * Usage:
  *   bin/ascolto-live-replay --mic MIC.wav --sys SYS.wav --out DIR
  *                           [--speed 1.0] [--language it] [--keywords "a,b"]
+ *                           [--refine turbo] [--models-config PATH] [--translate]
  */
 #include "ascolto.h"
 #include "ascolto/filesystem.h"
 #include "ascolto/offline.h"
+#include "live_refiner.h"
 
 #include <errno.h>
 #include <math.h>
@@ -25,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #define BLOCK_SAMPLES 320 /* 20 ms at 16 kHz */
 #define POLL_INTERVAL_NS 100000000L /* 100 ms */
@@ -165,6 +168,37 @@ static int compare_doubles(const void *left, const void *right) {
     return (a > b) - (a < b);
 }
 
+/* Wraps the injected refiner so the replay can report per-window latency. The
+ * callback runs only on the refinement thread; the summary reads after stop. */
+typedef struct {
+    const ascolto_live_refiner_t *inner;
+    double *latencies_s;
+    size_t count;
+    size_t capacity;
+} replay_refiner_t;
+
+static void replay_record_latency(replay_refiner_t *wrapper, double elapsed_s) {
+    if (wrapper->count == wrapper->capacity) {
+        size_t capacity = wrapper->capacity ? wrapper->capacity * 2 : 32;
+        double *grown = realloc(wrapper->latencies_s, capacity * sizeof(*grown));
+        if (!grown) return;
+        wrapper->latencies_s = grown;
+        wrapper->capacity = capacity;
+    }
+    wrapper->latencies_s[wrapper->count++] = elapsed_s;
+}
+
+static int replay_refine(void *context, const float *pcm, int count, double window_start_s,
+                         const char *language, const char *prompt, ascolto_stt_text_t *out,
+                         ascolto_stt_word_t *words, int words_cap, int *word_count) {
+    replay_refiner_t *wrapper = context;
+    double started = monotonic_s();
+    int rc = wrapper->inner->refine(wrapper->inner->ctx, pcm, count, window_start_s, language,
+                                    prompt, out, words, words_cap, word_count);
+    replay_record_latency(wrapper, monotonic_s() - started);
+    return rc;
+}
+
 /* One block of a channel, zero-padded past the end of its audio. */
 static void fill_block(float *block, int count, const ascolto_audio_buffer_t *audio, int position) {
     memset(block, 0, (size_t)count * sizeof(float));
@@ -177,12 +211,15 @@ static void fill_block(float *block, int count, const ascolto_audio_buffer_t *au
 static void usage(void) {
     fprintf(stderr,
             "usage: ascolto-live-replay --mic MIC.wav --sys SYS.wav --out DIR\n"
-            "                           [--speed 1.0] [--language it] [--keywords \"a,b\"]\n");
+            "                           [--speed 1.0] [--language it] [--keywords \"a,b\"]\n"
+            "                           [--refine turbo] [--models-config PATH] [--translate]\n");
 }
 
 int main(int argc, char **argv) {
     const char *mic_path = NULL, *sys_path = NULL, *out_dir = NULL;
     const char *language = "it", *keyword_list = NULL;
+    const char *models_config = NULL;
+    bool refine_turbo = false, translate = false;
     double speed = 1.0;
     for (int index = 1; index < argc; index++) {
         const char *arg = argv[index];
@@ -192,6 +229,17 @@ int main(int argc, char **argv) {
         else if (!strcmp(arg, "--out") && value) { out_dir = value; index++; }
         else if (!strcmp(arg, "--language") && value) { language = value; index++; }
         else if (!strcmp(arg, "--keywords") && value) { keyword_list = value; index++; }
+        else if (!strcmp(arg, "--refine") && value) {
+            if (!strcmp(value, "turbo")) refine_turbo = true;
+            else if (!strcmp(value, "none")) refine_turbo = false;
+            else {
+                fprintf(stderr, "error: --refine accepts only turbo or none\n");
+                return 2;
+            }
+            index++;
+        }
+        else if (!strcmp(arg, "--models-config") && value) { models_config = value; index++; }
+        else if (!strcmp(arg, "--translate")) { translate = true; }
         else if (!strcmp(arg, "--speed") && value) {
             char *end = NULL;
             speed = strtod(value, &end);
@@ -232,8 +280,8 @@ int main(int argc, char **argv) {
     snprintf(config.config_path, sizeof(config.config_path), "%s/config.json", out_dir);
     snprintf(config.output_dir, sizeof(config.output_dir), "%s", out_dir);
     snprintf(config.language, sizeof(config.language), "%s", language);
-    /* Captions carry the source text; translation is not part of this replay. */
-    config.live_translation = false;
+    /* Captions carry the source text; translation is opt-in for this replay. */
+    config.live_translation = translate;
     if (ascolto_config_save(&config, NULL) != 0) {
         fprintf(stderr, "error: cannot save the replay config in %s\n", out_dir);
         return 1;
@@ -261,11 +309,69 @@ int main(int argc, char **argv) {
     app.config = config;
     snprintf(app.files.md_path, sizeof(app.files.md_path), "%s/transcript.md", out_dir);
 
-    /* TODO(ticket 08): pass the refiner to the start call here once the
-       refinement API lands; replay stays draft-only until then. */
-    ascolto_live_runtime_t *runtime = ascolto_live_runtime_start(&app);
+    ascolto_local_models_t *models = NULL;
+    ascolto_live_refiner_context_t *refiner_context = NULL;
+    replay_refiner_t refiner_wrapper = {0};
+    ascolto_live_runtime_t *runtime = NULL;
+    if (refine_turbo) {
+        char default_config[1024];
+        if (!models_config) {
+            const char *home = getenv("HOME");
+            if (!home || !home[0]) {
+                fprintf(stderr, "error: HOME is not set; pass --models-config PATH\n");
+                return 1;
+            }
+            snprintf(default_config, sizeof(default_config),
+                     "%s/.config/ascolto/config.json", home);
+            models_config = default_config;
+        }
+        models = ascolto_local_models_create(models_config);
+        if (!models) {
+            fprintf(stderr, "error: cannot open the model manager for %s\n", models_config);
+            return 1;
+        }
+        ascolto_local_models_snapshot_t snapshot = {0};
+        for (int attempt = 0; attempt < 6000; attempt++) {
+            ascolto_local_models_snapshot(models, &snapshot);
+            bool scanning = false;
+            for (int index = 1; index < ASCOLTO_LOCAL_MODEL_COUNT; index++)
+                if (snapshot.models[index].state == ASCOLTO_MODEL_CHECKING ||
+                    snapshot.models[index].state == ASCOLTO_MODEL_VERIFYING)
+                    scanning = true;
+            if (!scanning) break;
+            struct timespec wait = {0, 10000000};
+            nanosleep(&wait, NULL);
+        }
+        bool ready = false;
+        for (int index = 0; index < ASCOLTO_LOCAL_MODEL_COUNT; index++)
+            if (!strcmp(snapshot.models[index].id, ASCOLTO_LIVE_REFINER_MODEL) &&
+                snapshot.models[index].state == ASCOLTO_MODEL_READY)
+                ready = true;
+        if (!ready) {
+            fprintf(stderr,
+                    "error: %s is not installed and verified in %s; install it before --refine turbo\n",
+                    ASCOLTO_LIVE_REFINER_MODEL, models_config);
+            ascolto_local_models_destroy(models);
+            return 1;
+        }
+        refiner_context = ascolto_live_refiner_create(models);
+        const ascolto_live_refiner_t *inner = ascolto_live_refiner_interface(refiner_context);
+        if (!inner) {
+            fprintf(stderr, "error: cannot create the turbo refiner\n");
+            ascolto_live_refiner_destroy(refiner_context);
+            ascolto_local_models_destroy(models);
+            return 1;
+        }
+        refiner_wrapper.inner = inner;
+        ascolto_live_refiner_t wrapper = { replay_refine, &refiner_wrapper, inner->model };
+        runtime = ascolto_live_runtime_start_with_refiner(&app, &wrapper);
+    } else {
+        runtime = ascolto_live_runtime_start(&app);
+    }
     if (!runtime) {
         fprintf(stderr, "error: the live runtime did not start\n");
+        ascolto_live_refiner_destroy(refiner_context);
+        ascolto_local_models_destroy(models);
         return 1;
     }
 
@@ -294,6 +400,10 @@ int main(int argc, char **argv) {
     double wall_s = monotonic_s() - poller.origin_s;
     ascolto_live_runtime_stop(runtime);
     double stop_wall_s = monotonic_s() - poller.origin_s;
+    /* The runtime joined its refinement thread; only now are its model and
+       private session safe to close, before the manager itself. */
+    ascolto_live_refiner_destroy(refiner_context);
+    ascolto_local_models_destroy(models);
 
     /* Captions flushed while stopping belong to this call: one last look after the
        runtime has drained, then the poller can quit. */
@@ -304,16 +414,40 @@ int main(int argc, char **argv) {
     char jsonl_path[1024];
     snprintf(jsonl_path, sizeof(jsonl_path), "%s/Live-translation/live-translation.jsonl", out_dir);
     int captions = 0, per_channel[2] = {0, 0};
+    int refined_events = 0, refined_ok = 0, refined_empty = 0, refined_failed = 0;
+    double newest_draft_end = 0, latest_refined_end = -1, max_backlog = 0;
     FILE *jsonl = fopen(jsonl_path, "rb");
     if (jsonl) {
         char line[8192];
         while (fgets(line, sizeof(line), jsonl)) {
-            if (!strstr(line, "\"event\":\"live_translation\"")) continue;
-            captions++;
-            if (strstr(line, "\"channel\":\"MIC\"")) per_channel[0]++;
-            else if (strstr(line, "\"channel\":\"SYS\"")) per_channel[1]++;
+            if (strstr(line, "\"event\":\"live_translation\"")) {
+                captions++;
+                if (strstr(line, "\"channel\":\"MIC\"")) per_channel[0]++;
+                else if (strstr(line, "\"channel\":\"SYS\"")) per_channel[1]++;
+                const char *end = strstr(line, "\"end_s\":");
+                if (end) {
+                    double value = strtod(end + strlen("\"end_s\":"), NULL);
+                    if (value > newest_draft_end) newest_draft_end = value;
+                }
+            } else if (strstr(line, "\"event\":\"refined\"")) {
+                refined_events++;
+                if (strstr(line, "\"status\":\"ok\"")) refined_ok++;
+                else if (strstr(line, "\"status\":\"empty\"")) refined_empty++;
+                else if (strstr(line, "\"status\":\"failed\"")) refined_failed++;
+                const char *end = strstr(line, "\"window_end_s\":");
+                if (end) {
+                    double value = strtod(end + strlen("\"window_end_s\":"), NULL);
+                    latest_refined_end = value;
+                    double backlog = newest_draft_end - value;
+                    if (backlog > max_backlog) max_backlog = backlog;
+                }
+            }
         }
         fclose(jsonl);
+    }
+    if (latest_refined_end >= 0 && newest_draft_end > latest_refined_end) {
+        double backlog = newest_draft_end - latest_refined_end;
+        if (backlog > max_backlog) max_backlog = backlog;
     }
 
     size_t sample_count;
@@ -339,8 +473,29 @@ int main(int argc, char **argv) {
     } else {
         printf("delay_s unavailable (no turn was observed)\n");
     }
+    if (refine_turbo) {
+        printf("refined_events=%d (ok=%d, empty=%d, failed=%d)\n",
+               refined_events, refined_ok, refined_empty, refined_failed);
+        if (refiner_wrapper.count) {
+            qsort(refiner_wrapper.latencies_s, refiner_wrapper.count, sizeof(double),
+                  compare_doubles);
+            double sum = 0.0;
+            for (size_t index = 0; index < refiner_wrapper.count; index++)
+                sum += refiner_wrapper.latencies_s[index];
+            printf("refine_s mean=%.3f p50=%.3f p95=%.3f max=%.3f (n=%zu)\n",
+                   sum / (double)refiner_wrapper.count,
+                   percentile(refiner_wrapper.latencies_s, refiner_wrapper.count, 50),
+                   percentile(refiner_wrapper.latencies_s, refiner_wrapper.count, 95),
+                   refiner_wrapper.latencies_s[refiner_wrapper.count - 1],
+                   refiner_wrapper.count);
+        } else {
+            printf("refine_s unavailable (no refinement call)\n");
+        }
+        printf("refine_backlog_s max=%.3f\n", max_backlog);
+    }
     printf("jsonl=%s\n", jsonl_path);
 
+    free(refiner_wrapper.latencies_s);
     free(delays);
     free(poller.samples);
     pthread_mutex_destroy(&poller.lock);

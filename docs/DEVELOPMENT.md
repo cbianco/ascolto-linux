@@ -150,7 +150,7 @@ runtime on the wall clock. Build it with
 `make -f Makefile.macos bin/ascolto-live-replay` (it is not part of `all`, because
 it drives the real speech model):
 
-`./bin/ascolto-live-replay --mic tests/fixtures/call_mic.wav --sys tests/fixtures/call_sys.wav --out DIR [--speed 1.0] [--language it] [--keywords "a,b"]`
+`./bin/ascolto-live-replay --mic tests/fixtures/call_mic.wav --sys tests/fixtures/call_sys.wav --out DIR [--speed 1.0] [--language it] [--keywords "a,b"] [--refine turbo] [--models-config PATH] [--translate]`
 
 Both WAVs must be 16 kHz mono; the harness fails with a clear message otherwise.
 It writes a private config and database in `DIR`, starts the runtime, feeds 20 ms
@@ -162,9 +162,16 @@ the live worker bounds its queue to two seconds, so an unthrottled replay drops
 turn audio and produces fewer captions. A caption delay is the wall time at which
 the turn first appears in `ascolto_live_app_copy_live_state` (polled every 100 ms)
 minus the turn's end on the audio timeline, so a delayed caption adds its latency
-to mean/p50/p95/max and an accelerated replay reports negative delays. Replay is
-draft-only: the refinement API is not part of this harness yet (one marked TODO
-in `tests/live_replay.c` shows where a refiner is handed to the start call).
+to mean/p50/p95/max and an accelerated replay reports negative delays.
+
+`--refine turbo` runs the production Whisper large-v3-turbo refiner. It reads the
+installed model through `~/.config/ascolto/config.json` (or `--models-config
+PATH`) without downloading, selecting or removing anything, and fails clearly if
+`whisper-turbo-q5` is not ready. Such a run also prints refined event counts by
+status, per-window refinement latency (mean/p50/p95/max of the callback wall
+time) and the maximum draft backlog in seconds. `--translate` turns live
+translation on for the replay, so refined turns exercise the translation path.
+Without `--refine turbo` the replay stays draft-only as before.
 
 Score the resulting JSONL against hand-corrected text with
 `python3 scripts/score_live_transcript.py --jsonl DIR/Live-translation/live-translation.jsonl --reference REF.txt [--reference REF2.txt] [--json]`.
