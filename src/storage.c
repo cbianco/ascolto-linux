@@ -305,7 +305,7 @@ int ascolto_storage_publish(ascolto_db_t *db, int64_t session) {
   }
   rc = sqlite3_prepare_v2(sql,
                           "SELECT kind,path FROM artifacts WHERE session_id=? "
-                          "AND kind IN ('transcript_md','transcript_jsonl')",
+                          "AND recap_job_id IS NULL AND kind IN ('transcript_md','transcript_jsonl') ORDER BY id",
                           -1, &query, NULL);
   if (!rc) {
     sqlite3_bind_int64(query, 1, session);
@@ -472,10 +472,21 @@ int ascolto_storage_publish(ascolto_db_t *db, int64_t session) {
     if (close_export(events, jt, jsonl))
       rc = SQLITE_IOERR;
   }
-  if (!rc)
-    rc = artifact(db, session, "transcript_md", md, "ready");
-  if (!rc)
-    rc = artifact(db, session, "transcript_jsonl", jsonl, "ready");
+  if (!rc) {
+    rc = sqlite3_prepare_v2(sql, "UPDATE artifacts SET state='ready',sha256=NULL "
+                                 "WHERE session_id=?1 AND path IN (?2,?3) AND recap_job_id IS NULL",
+                            -1, &query, NULL);
+    if (!rc) {
+      sqlite3_bind_int64(query, 1, session);
+      sqlite3_bind_text(query, 2, md, -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(query, 3, jsonl, -1, SQLITE_TRANSIENT);
+      if (sqlite3_step(query) != SQLITE_DONE)
+        rc = sqlite3_errcode(sql);
+      else if (sqlite3_changes(sql) != 2)
+        rc = SQLITE_CONSTRAINT;
+    }
+    sqlite3_finalize(query);
+  }
   if (!rc)
     rc = ascolto_db_export_ack(db, session, revision);
   if (!rc)
@@ -827,12 +838,12 @@ int ascolto_storage_latest_transcript(const char *config, char *markdown,
       ascolto_db_sqlite(db),
       "SELECT a.path,(SELECT j.path FROM artifacts j WHERE "
       "j.session_id=a.session_id AND j.kind='transcript_jsonl' AND "
-      "j.state='ready' ORDER BY j.created_at_ms DESC,j.id DESC LIMIT 1) "
+      "j.state='ready' ORDER BY j.id DESC LIMIT 1) "
       "FROM artifacts a JOIN sessions s ON s.id=a.session_id "
       "WHERE a.kind='transcript_md' AND a.state='ready' "
       "AND CASE WHEN json_valid(s.metadata_json) THEN "
       "coalesce(json_extract(s.metadata_json,'$.native_transcription_source_session'),0) ELSE 0 END=0 "
-      "ORDER BY s.started_at_ms DESC,s.id DESC,a.created_at_ms DESC,a.id DESC",
+      "ORDER BY s.started_at_ms DESC,s.id DESC,a.id DESC",
       -1, &query, NULL);
   if (!rc) {
     int step;

@@ -164,7 +164,7 @@ def handle_request(manager, request):
         session = _session(db, request.get('transcript'), request.get('session_id'))
         recover_exports(db, session)
         source = db.connection.execute("SELECT path FROM artifacts WHERE session_id=? AND kind='transcript_jsonl' AND state='ready' ORDER BY id DESC LIMIT 1", (session,)).fetchone()
-        if not source:
+        if not source or db.connection.execute('SELECT 1 FROM export_outbox WHERE session_id=?', (session,)).fetchone():
             raise WorkflowError('invalid_source', 'The committed local transcript has not been exported. Retry after saving finishes.')
         transcription = operation in ('transcription', 'plan_transcription')
         task = 'transcription' if transcription else 'recap'

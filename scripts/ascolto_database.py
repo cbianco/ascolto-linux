@@ -524,9 +524,15 @@ class Database:
             targets = imported_targets or (Path(markdown_path).resolve(), Path(jsonl_path).resolve())
             if targets[0] == targets[1]:
                 raise DatabaseError('Transcript exports require two distinct paths')
+            registered = {}
+            for row in self.connection.execute(
+                    "SELECT kind,path FROM artifacts WHERE session_id=? AND kind IN ('transcript_md','transcript_jsonl')",
+                    (session_id,)):
+                registered.setdefault((Path(row['path']).resolve(), row['kind']), []).append(row['path'])
             for path, expected in zip(targets, ('transcript_md', 'transcript_jsonl')):
                 owner = self.connection.execute('SELECT session_id,kind FROM artifacts WHERE path=?', (str(path),)).fetchone()
-                if owner and (owner[0] != session_id or owner[1] != expected):
+                if (owner and (owner[0] != session_id or owner[1] != expected)) or any(
+                        dest == path and kind != expected for dest, kind in registered):
                     raise DatabaseError('Export path belongs to another artifact')
             lines = ['# Call transcript\n\n']
             events = [{**json.loads(session['metadata_json']), 'event': 'session_start', 'started_at_ms': session['started_at_ms'], 'capture_backend': session['capture_backend'], 'window_title': session['call_title'] or '', 'calendar_title': session['meeting_title'] or ''}]
@@ -543,7 +549,9 @@ class Database:
             for path, kind, content in output:
                 _atomic_text(path, content)
                 digest = hashlib.sha256(content.encode()).hexdigest()
-                self.connection.execute("INSERT INTO artifacts(session_id,kind,path,state,created_at_ms,sha256) VALUES(?,?,?,'ready',?,?) ON CONFLICT(path) DO UPDATE SET state='ready',sha256=excluded.sha256", (session_id, kind, str(path), now_ms(), digest))
+                names = registered.get((path, kind), [str(path)])
+                self.connection.executemany("INSERT INTO artifacts(session_id,kind,path,state,created_at_ms,sha256) VALUES(?,?,?,'ready',?,?) ON CONFLICT(path) DO UPDATE SET state='ready',sha256=excluded.sha256",
+                                            [(session_id, kind, name, now_ms(), digest) for name in names])
             self.connection.execute('DELETE FROM export_outbox WHERE session_id=? AND revision=?', (session_id, revision))
         return True
 
