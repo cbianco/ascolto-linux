@@ -507,37 +507,66 @@ void ascolto_live_translation_summary(const char *path, int *ok, int *unavailabl
     fclose(file);
 }
 
-/* Drops the oldest complete turn. A cut inside a turn or inside a UTF-8 sequence
- * makes the panel decode nothing at all, so whole readable turns are kept. */
-static void evict_oldest_turn(char *buffer, size_t *used) {
-    size_t cut = 0;
-    char *boundary = strstr(buffer, "\n\n");
-    if (boundary) cut = (size_t)(boundary - buffer) + 2;
-    if (cut == 0 || cut > *used) {
-        cut = *used / 2;
-        while (cut < *used && ((unsigned char)buffer[cut] & 0xC0) == 0x80) cut++;
+/* Keeps the store bounded without cutting a multi-byte character: a truncated
+ * UTF-8 sequence makes Foundation decode nil and blank the panel. */
+static void copy_utf8(char *destination, size_t capacity, const char *text) {
+    if (!destination || capacity == 0) return;
+    destination[0] = '\0';
+    if (!text) return;
+    size_t length = strlen(text);
+    if (length > capacity - 1) {
+        length = capacity - 1;
+        while (length > 0 && ((unsigned char)text[length] & 0xC0) == 0x80) length--;
     }
-    if (cut == 0 || cut > *used) return;
-    memmove(buffer, buffer + cut, *used - cut + 1);
-    *used -= cut;
+    memcpy(destination, text, length);
+    destination[length] = '\0';
 }
 
-void ascolto_live_text_append(char *buffer, size_t capacity, size_t *used, const char *text) {
-    if (!buffer || !capacity || !used || !text || !text[0]) return;
-    if (*used >= capacity) *used = capacity - 1;
-    size_t add = strlen(text);
-    while (*used + add + 1 > capacity) {
-        size_t before = *used;
-        evict_oldest_turn(buffer, used);
-        if (*used == before) break;
+void ascolto_live_turns_reset(ascolto_live_turns_t *turns) {
+    if (!turns) return;
+    memset(turns, 0, sizeof(*turns));
+}
+
+static int live_turn_channel_index(ascolto_channel_t channel) {
+    return channel == ASCOLTO_CHANNEL_MIC ? ASCOLTO_CHANNEL_MIC : ASCOLTO_CHANNEL_SYS;
+}
+
+uint32_t ascolto_live_turns_append(ascolto_live_turns_t *turns, ascolto_channel_t channel,
+                                   double start_s, double end_s, const char *language,
+                                   const char *text, const char *translation) {
+    if (!turns || !text || !text[0]) return 0;
+    /* A full store drops the oldest turn whole, as the flat buffer always did:
+       a cut inside a turn or a character makes the panel unreadable. */
+    if (turns->count >= ASCOLTO_LIVE_TURNS_MAX) {
+        memmove(&turns->turns[0], &turns->turns[1],
+                sizeof(turns->turns[0]) * (size_t)(ASCOLTO_LIVE_TURNS_MAX - 1));
+        turns->count = ASCOLTO_LIVE_TURNS_MAX - 1;
     }
-    if (*used + add + 1 > capacity) {
-        add = capacity - *used - 1;
-        while (add > 0 && ((unsigned char)text[add] & 0xC0) == 0x80) add--;
+    ascolto_live_turn_t *turn = &turns->turns[turns->count++];
+    memset(turn, 0, sizeof(*turn));
+    int index = live_turn_channel_index(channel);
+    turn->channel = (ascolto_channel_t)index;
+    turn->ordinal = ++turns->next_ordinal[index];
+    turn->start_s = start_s;
+    turn->end_s = end_s;
+    turn->state = ASCOLTO_LIVE_TURN_DRAFT;
+    copy_utf8(turn->language, sizeof(turn->language), language);
+    copy_utf8(turn->text, sizeof(turn->text), text);
+    if (translation && translation[0]) {
+        copy_utf8(turn->translation, sizeof(turn->translation), translation);
+        turn->translated = true;
     }
-    memcpy(buffer + *used, text, add);
-    buffer[*used + add] = '\0';
-    *used += add;
+    return turn->ordinal;
+}
+
+ascolto_live_turn_t *ascolto_live_turns_find(ascolto_live_turns_t *turns,
+                                             ascolto_channel_t channel, uint32_t ordinal) {
+    if (!turns || ordinal == 0) return NULL;
+    for (int index = 0; index < turns->count; index++) {
+        if (turns->turns[index].channel == channel && turns->turns[index].ordinal == ordinal)
+            return &turns->turns[index];
+    }
+    return NULL;
 }
 
 struct ascolto_live_worker {

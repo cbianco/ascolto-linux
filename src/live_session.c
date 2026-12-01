@@ -327,7 +327,7 @@ static int start_session_unlocked(ascolto_live_app_t* app, bool is_manual) {
     /* A new call starts with an empty panel: earlier turns belong to the call
        that produced them, and only that one. */
     pthread_mutex_lock(&app->live_lock);
-    app->live_text[0] = '\0';
+    ascolto_live_turns_reset(&app->live_turns);
     pthread_mutex_unlock(&app->live_lock);
     /* The live transcript starts with the call; translation stays off until the
        user asks for it, so the panel shows text without sending it anywhere. */
@@ -563,12 +563,14 @@ void ascolto_live_app_set_live_translation(ascolto_live_app_t* app, bool enabled
     if (stopped) ascolto_live_runtime_stop(stopped);
 }
 
-void ascolto_live_app_copy_live_state(ascolto_live_app_t* app, char* text, size_t text_cap,
+void ascolto_live_app_copy_live_state(ascolto_live_app_t* app, ascolto_live_turns_t* turns,
                                       char* status, size_t status_cap, bool* active,
                                       bool* language_missing) {
     if (!app) return;
     pthread_mutex_lock(&app->live_lock);
-    if (text && text_cap) snprintf(text, text_cap, "%s", app->live_text);
+    /* A plain struct copy: callers build strings and views after the unlock and
+       never hold this mutex while doing UI work. */
+    if (turns) *turns = app->live_turns;
     if (status && status_cap) snprintf(status, status_cap, "%s", app->live_status);
     if (active) *active = app->live_active;
     if (language_missing) *language_missing = app->live_language_missing;

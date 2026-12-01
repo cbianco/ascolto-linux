@@ -1993,20 +1993,35 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(transcriptClipChanged:)
                                                    name:NSViewBoundsDidChangeNotification object:clip];
     }
-    self.liveTranscriptSignature = [self liveTextFromSnapshot];
+    self.liveTranscriptSignature = [self liveTranscriptSignatureFor:[self liveTurnsFromSnapshot]];
     return card;
 }
 
-- (NSString*)liveTextFromSnapshot {
-    NSString* text = self.snapshot ? self.snapshot()[@"liveText"] : nil;
-    return [text isKindOfClass:NSString.class] ? text : @"";
+- (NSArray<AscoltoLiveTurn*>*)liveTurnsFromValues:(NSDictionary*)values {
+    NSArray<AscoltoLiveTurn*>* turns = values[@"liveTurns"];
+    return [turns isKindOfClass:NSArray.class] ? turns : @[];
 }
 
-/* Live turns carry no channel or end time; the row only needs the speaker, the
+- (NSArray<AscoltoLiveTurn*>*)liveTurnsFromSnapshot {
+    return [self liveTurnsFromValues:self.snapshot ? self.snapshot() : nil];
+}
+
+/* A turn corrected in place keeps its ID, so the identity covers the text of
+ * every turn: a changed phrase redraws the rows, an unchanged one does not. */
+- (NSString*)liveTranscriptSignatureFor:(NSArray<AscoltoLiveTurn*>*)liveTurns {
+    NSMutableString* signature = [NSMutableString string];
+    for (AscoltoLiveTurn* turn in liveTurns)
+        [signature appendFormat:@"%ld:%lu|%@|%@\n", (long)turn.channel,
+                                   (unsigned long)turn.ordinal,
+                                   turn.original ?: @"", turn.translation ?: @""];
+    return signature;
+}
+
+/* Live turns carry no end time in the row; it only needs the speaker, the
  * time, the original and the optional translation. */
 - (NSArray<AscoltoCallTurn*>*)liveTranscriptTurns {
     NSMutableArray<AscoltoCallTurn*>* turns = [NSMutableArray array];
-    for (AscoltoLiveTurn* live in ascolto_parse_live_turns([self liveTextFromSnapshot])) {
+    for (AscoltoLiveTurn* live in [self liveTurnsFromSnapshot]) {
         if (!live.original.length) continue;
         AscoltoCallTurn* turn = [AscoltoCallTurn new];
         turn.speakerLabel = live.speaker.length ? live.speaker : ASTR(@"Others");
@@ -2042,13 +2057,13 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     }
 }
 
-/* Only a changed live text redraws the rows: the header and its actions stay. */
+/* Only changed live turns redraw the rows: the header and its actions stay. */
 - (void)refreshLiveTranscriptWithValues:(NSDictionary*)values {
     if (self.detailTab != 1 || !self.liveTranscriptStack) return;
     if (!self.selected || ![self isRecordingCall:self.selected]) return;
-    NSString* text = [values[@"liveText"] isKindOfClass:NSString.class] ? values[@"liveText"] : @"";
-    if ([text isEqualToString:self.liveTranscriptSignature ?: @""]) return;
-    self.liveTranscriptSignature = text;
+    NSString* signature = [self liveTranscriptSignatureFor:[self liveTurnsFromValues:values]];
+    if ([signature isEqualToString:self.liveTranscriptSignature ?: @""]) return;
+    self.liveTranscriptSignature = signature;
     NSStackView* stack = self.liveTranscriptStack;
     for (NSView* view in stack.arrangedSubviews.copy) {
         [stack removeArrangedSubview:view];

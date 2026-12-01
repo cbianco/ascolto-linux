@@ -496,31 +496,98 @@ static bool valid_utf8(const char *text) {
     return true;
 }
 
-/* A full panel drops whole turns, in valid UTF-8, keeping the newest ones. */
-static void test_panel_text_keeps_whole_turns(void) {
-    char buffer[256] = {0};
-    size_t used = 0;
-    for (int i = 0; i < 40; i++) {
-        char block[128];
-        snprintf(block, sizeof(block), "[00:%02d] Altri · it\nSeduta è finita 🎙️ %d\n→ Riunione è chiusa %d\n\n",
-                 i, i, i);
-        ascolto_live_text_append(buffer, sizeof(buffer), &used, block);
-        CHECK(used == strlen(buffer) && used < sizeof(buffer));
-        CHECK(valid_utf8(buffer));
-        CHECK(used == 0 || buffer[0] == '[');
+/* The store gives every turn a stable per-channel ID and finds it back. */
+static void test_turn_store_ids(void) {
+    ascolto_live_turns_t turns = {0};
+    ascolto_live_turns_reset(&turns);
+    CHECK(turns.count == 0);
+    CHECK(ascolto_live_turns_find(&turns, ASCOLTO_CHANNEL_SYS, 1) == NULL);
+
+    uint32_t sys_one = ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 1.0, 2.5,
+                                                  "en", "First.", "Primo.");
+    uint32_t mic_one = ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_MIC, 2.0, 3.0,
+                                                  "it", "Secondo.", NULL);
+    uint32_t sys_two = ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 4.0, 5.0,
+                                                  "en", "Third.", "");
+    /* Ordinals start at 1 and count per channel. */
+    CHECK(sys_one == 1 && mic_one == 1 && sys_two == 2);
+    CHECK(turns.count == 3);
+
+    ascolto_live_turn_t *found = ascolto_live_turns_find(&turns, ASCOLTO_CHANNEL_SYS, 2);
+    CHECK(found != NULL && !strcmp(found->text, "Third."));
+    CHECK(found->channel == ASCOLTO_CHANNEL_SYS && found->ordinal == 2);
+    CHECK(found->state == ASCOLTO_LIVE_TURN_DRAFT);
+    CHECK(found->start_s == 4.0 && found->end_s == 5.0);
+    CHECK(ascolto_live_turns_find(&turns, ASCOLTO_CHANNEL_MIC, 2) == NULL);
+    CHECK(ascolto_live_turns_find(&turns, ASCOLTO_CHANNEL_SYS, 3) == NULL);
+    CHECK(ascolto_live_turns_find(NULL, ASCOLTO_CHANNEL_SYS, 1) == NULL);
+    CHECK(ascolto_live_turns_find(&turns, ASCOLTO_CHANNEL_SYS, 0) == NULL);
+
+    /* Only a non-empty translation is a translation. */
+    CHECK(turns.turns[0].translated && !strcmp(turns.turns[0].translation, "Primo."));
+    CHECK(!turns.turns[1].translated && !turns.turns[1].translation[0]);
+    CHECK(!turns.turns[2].translated && !turns.turns[2].translation[0]);
+
+    /* An empty source is not a turn and consumes no ordinal. */
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 6.0, 7.0, "en", "", "x") == 0);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 6.0, 7.0, "en", NULL, NULL) == 0);
+    CHECK(turns.count == 3 && turns.next_ordinal[ASCOLTO_CHANNEL_SYS] == 2);
+
+    /* A new session starts empty and starts its ordinals again. */
+    ascolto_live_turns_reset(&turns);
+    CHECK(turns.count == 0 && turns.next_ordinal[0] == 0 && turns.next_ordinal[1] == 0);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 0.0, 1.0, "en", "Again.", NULL) == 1);
+}
+
+/* A full store drops the oldest turn whole and never reuses a dropped ID. */
+static void test_turn_store_eviction(void) {
+    ascolto_live_turns_t turns = {0};
+    char text[32];
+    for (int index = 0; index < ASCOLTO_LIVE_TURNS_MAX + 5; index++) {
+        snprintf(text, sizeof(text), "Turn %d.", index);
+        CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, index, index + 1, "en",
+                                        text, NULL) == (uint32_t)index + 1);
     }
-    /* The newest turn survives; the oldest were dropped whole. */
-    CHECK(strstr(buffer, "Riunione è chiusa 39"));
-    CHECK(!strstr(buffer, "[00:00]"));
-    /* Longest single turn that cannot fit on its own is cut at a character. */
-    char big[512];
-    memset(big, 0, sizeof(big));
-    for (int i = 0; i < 200; i++) strcat(big, "è");
-    char small[64] = {0};
-    size_t small_used = 0;
-    ascolto_live_text_append(small, sizeof(small), &small_used, big);
-    CHECK(small_used < sizeof(small) && valid_utf8(small));
-    CHECK(small_used % 2 == 0);
+    CHECK(turns.count == ASCOLTO_LIVE_TURNS_MAX);
+    CHECK(!strcmp(turns.turns[0].text, "Turn 5."));
+    CHECK(turns.turns[turns.count - 1].ordinal == ASCOLTO_LIVE_TURNS_MAX + 5);
+    /* Insertion order is kept and every later ordinal keeps increasing. */
+    for (int index = 1; index < turns.count; index++)
+        CHECK(turns.turns[index].ordinal == turns.turns[index - 1].ordinal + 1);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 99, 100, "en", "Next.", NULL) ==
+          ASCOLTO_LIVE_TURNS_MAX + 6);
+    CHECK(turns.count == ASCOLTO_LIVE_TURNS_MAX);
+    CHECK(ascolto_live_turns_find(&turns, ASCOLTO_CHANNEL_SYS, 1) == NULL);
+    CHECK(ascolto_live_turns_find(&turns, ASCOLTO_CHANNEL_SYS, ASCOLTO_LIVE_TURNS_MAX + 6) != NULL);
+    /* The microphone channel has its own counter. */
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_MIC, 100, 101, "it", "Mia.", NULL) == 1);
+}
+
+/* Long text and language are cut at a character, never inside one. */
+static void test_turn_store_truncates_utf8(void) {
+    ascolto_live_turns_t turns = {0};
+    char big[4096];
+    size_t used = 0;
+    for (int index = 0; index < 2000; index++) {
+        big[used++] = (char)0xC3;
+        big[used++] = (char)0xA8;
+    }
+    big[used] = '\0';
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_MIC, 0, 1,
+                                    "english-language-code", big, big) == 1);
+    const ascolto_live_turn_t *turn = &turns.turns[0];
+    CHECK(strlen(turn->text) + 1 <= ASCOLTO_LIVE_TURN_TEXT_MAX);
+    CHECK(strlen(turn->text) >= ASCOLTO_LIVE_TURN_TEXT_MAX - 2);
+    CHECK(valid_utf8(turn->text));
+    CHECK(strlen(turn->text) % 2 == 0);
+    CHECK(strlen(turn->translation) == strlen(turn->text));
+    CHECK(valid_utf8(turn->translation) && turn->translated);
+    CHECK(strlen(turn->language) == ASCOLTO_LIVE_TURN_LANGUAGE_MAX - 1);
+
+    /* One turn longer than the whole store still fits, cut at a character. */
+    ascolto_live_turns_reset(&turns);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 0, 1, "it", big, NULL) == 1);
+    CHECK(turns.count == 1 && valid_utf8(turns.turns[0].text));
 }
 
 int main(void) {
@@ -540,7 +607,9 @@ int main(void) {
     test_worker_overflow();
     test_vad_gap_keeps_time();
     test_worker_overflow_keeps_time();
-    test_panel_text_keeps_whole_turns();
+    test_turn_store_ids();
+    test_turn_store_eviction();
+    test_turn_store_truncates_utf8();
     printf("Live translation checks: %d\n", checks);
     return 0;
 }

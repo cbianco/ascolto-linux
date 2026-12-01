@@ -57,11 +57,11 @@ static NSString* live_trimmed(NSString* text) {
 
 void ascolto_live_last_pair(ascolto_live_app_t* app, NSString** original,
                             NSString** translation, NSString** status) {
-    char text[16384] = {0};
+    ascolto_live_turns_t store = {0};
     char state[128] = {0};
-    ascolto_live_app_copy_live_state(app, text, sizeof(text), state, sizeof(state), NULL, NULL);
+    ascolto_live_app_copy_live_state(app, &store, state, sizeof(state), NULL, NULL);
     if (status) *status = state[0] ? [NSString stringWithUTF8String:state] : nil;
-    AscoltoLiveTurn* last = ascolto_parse_live_turns(text[0] ? [NSString stringWithUTF8String:text] : nil).lastObject;
+    AscoltoLiveTurn* last = ascolto_live_turns_to_models(&store).lastObject;
     if (original) *original = last.original;
     if (translation) *translation = last.translation;
 }
@@ -1220,9 +1220,9 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
 
 - (void)refresh {
     if (!_app) return;
-    char text[16384] = {0};
+    ascolto_live_turns_t store = {0};
     bool languageMissing = false;
-    ascolto_live_app_copy_live_state(_app, text, sizeof(text), NULL, 0, NULL, &languageMissing);
+    ascolto_live_app_copy_live_state(_app, &store, NULL, 0, NULL, &languageMissing);
     ascolto_live_snapshot_t snapshot;
     ascolto_live_app_read_snapshot(_app, &snapshot);
 
@@ -1243,7 +1243,7 @@ static void live_panel_configure(AscoltoPanelButton* button, NSString* symbol, N
 
     _languageMissing = languageMissing;
     _translationEnabled = snapshot.config.live_translation;
-    NSArray<AscoltoLiveTurn*>* turns = ascolto_parse_live_turns(text[0] ? [NSString stringWithUTF8String:text] : nil);
+    NSArray<AscoltoLiveTurn*>* turns = ascolto_live_turns_to_models(&store);
 
     _stateLabel.stringValue = [self stateTextForSnapshot:&snapshot];
     _statusDot.fillColor = snapshot.session_paused

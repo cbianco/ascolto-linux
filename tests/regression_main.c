@@ -410,9 +410,9 @@ static int verify_live_write_failure(const char* directory) {
     /* The call folder cannot be created below a regular file. */
     snprintf(app.files.md_path, sizeof(app.files.md_path), "%s/sub/transcript.md", blocker);
     ascolto_live_runtime_t* runtime = ascolto_live_runtime_start(&app);
-    char status[128] = {0}, text[128] = {0};
+    char status[128] = {0};
     bool active = false;
-    if (runtime) ascolto_live_app_copy_live_state(&app, text, sizeof(text), status, sizeof(status), &active, NULL);
+    if (runtime) ascolto_live_app_copy_live_state(&app, NULL, status, sizeof(status), &active, NULL);
     bool pass = runtime != NULL && active &&
                 strcmp(status, "Impossibile salvare la traduzione live") == 0;
     ascolto_live_runtime_stop(runtime);

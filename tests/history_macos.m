@@ -459,13 +459,12 @@ static void write_panel_preview(AscoltoLivePanel *live, NSString *directory,
 }
 
 static void append_live_turn(ascolto_live_app_t *app, int index) {
-  char block[256];
-  snprintf(block, sizeof(block),
-           "[%02d:%02d] Altri · en\nEnglish sentence %d about the rollback.\n→ Frase italiana %d sul rollback.\n\n",
-           index / 60, index % 60, index, index);
+  char original[128], translation[128];
+  snprintf(original, sizeof(original), "English sentence %d about the rollback.", index);
+  snprintf(translation, sizeof(translation), "Frase italiana %d sul rollback.", index);
   pthread_mutex_lock(&app->live_lock);
-  size_t used = strlen(app->live_text);
-  snprintf(app->live_text + used, sizeof(app->live_text) - used, "%s", block);
+  ascolto_live_turns_append(&app->live_turns, ASCOLTO_CHANNEL_SYS, (double)index,
+                            (double)index + 2.0, "en", original, translation);
   pthread_mutex_unlock(&app->live_lock);
 }
 
@@ -3509,18 +3508,21 @@ static void verify_live_panel(AscoltoMenuController *controller,
  * arrows and the close controls. Fixture copy follows the design screen. */
 static void clear_live_turns(ascolto_live_app_t *app) {
   pthread_mutex_lock(&app->live_lock);
-  app->live_text[0] = '\0';
+  ascolto_live_turns_reset(&app->live_turns);
   pthread_mutex_unlock(&app->live_lock);
 }
 
 static void append_search_turn(ascolto_live_app_t *app, const char *time,
                                const char *original, const char *translation) {
-  char block[512];
-  snprintf(block, sizeof(block), "[%s] Altri · en\n%s\n→ %s\n\n", time,
-           original, translation);
+  /* The fixture names the minute; the store keeps the timeline start and the
+   * panel derives the label again. */
+  int minutes = 0, seconds = 0;
+  sscanf(time, "%d:%d", &minutes, &seconds);
   pthread_mutex_lock(&app->live_lock);
-  size_t used = strlen(app->live_text);
-  snprintf(app->live_text + used, sizeof(app->live_text) - used, "%s", block);
+  ascolto_live_turns_append(&app->live_turns, ASCOLTO_CHANNEL_SYS,
+                            (double)(minutes * 60 + seconds),
+                            (double)(minutes * 60 + seconds + 2), "en",
+                            original, translation);
   pthread_mutex_unlock(&app->live_lock);
 }
 
@@ -3680,10 +3682,12 @@ static void verify_live_panel_search(AscoltoMenuController *controller,
   assert(!live_panel_at_bottom(scroll) && back.hidden);
   /* Capture and translation are untouched by the search surface. */
   assert(app->state == ASCOLTO_STATE_RECORDING);
-  char liveText[16384] = {0};
-  ascolto_live_app_copy_live_state(app, liveText, sizeof(liveText), NULL, 0, NULL, NULL);
-  assert(strstr(liveText, "Frase 33 sul piano.") != NULL);
-  assert(strstr(liveText, "Sentence 33 about the plan.") != NULL);
+  ascolto_live_turns_t liveTurns = {0};
+  ascolto_live_app_copy_live_state(app, &liveTurns, NULL, 0, NULL, NULL);
+  assert(liveTurns.count > 0);
+  const ascolto_live_turn_t *newest = &liveTurns.turns[liveTurns.count - 1];
+  assert(!strcmp(newest->text, "Sentence 33 about the plan."));
+  assert(!strcmp(newest->translation, "Frase 33 sul piano."));
   ascolto_live_snapshot_t snapshot;
   ascolto_live_app_read_snapshot(app, &snapshot);
   assert(snapshot.config.live_translation && snapshot.state == ASCOLTO_STATE_RECORDING);

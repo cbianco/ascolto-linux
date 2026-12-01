@@ -58,12 +58,18 @@ static void set_status(ascolto_live_runtime_t *runtime, const char *status) {
     pthread_mutex_unlock(&runtime->app->live_lock);
 }
 
-static void append_live_text(ascolto_live_runtime_t *runtime, const char *text) {
-    if (!runtime || !text || !text[0]) return;
+static void append_live_turn(ascolto_live_runtime_t *runtime, bool mic, double start_s,
+                             double end_s, const char *language, const char *source,
+                             const char *translated, bool translated_ok) {
+    if (!runtime || !source || !source[0]) return;
+    /* The panel shows the detected language on the header and a failed
+       translation is a status, never text: a localized UI must not show an
+       Italian sentence where a translation goes. */
+    const char *translation = translated_ok && translated && translated[0] ? translated : NULL;
     pthread_mutex_lock(&runtime->app->live_lock);
-    size_t used = strlen(runtime->app->live_text);
-    ascolto_live_text_append(runtime->app->live_text, sizeof(runtime->app->live_text),
-                             &used, text);
+    ascolto_live_turns_append(&runtime->app->live_turns,
+                              mic ? ASCOLTO_CHANNEL_MIC : ASCOLTO_CHANNEL_SYS,
+                              start_s, end_s, language, source, translation);
     pthread_mutex_unlock(&runtime->app->live_lock);
 }
 
@@ -146,19 +152,8 @@ static bool write_caption(ascolto_live_runtime_t *runtime, bool mic, double star
     if (fflush(runtime->md) != 0) ok = false;
     if (!ok) write_failure(runtime);
 
-    char block[4096];
-    /* The detected language belongs on the header, and a failed translation is a
-       status, never text: a localized UI must not show an Italian sentence where
-       a translation goes. */
-    snprintf(block, sizeof(block), "[%s] %s%s%s\n%s\n", time, mic ? "Io" : "Altri",
-             language && language[0] ? " · " : "", language ? language : "", source);
-    append_live_text(runtime, block);
-    if (translated_ok && translated && translated[0]) {
-        snprintf(block, sizeof(block), "→ %s\n\n", translated);
-        append_live_text(runtime, block);
-    } else {
-        append_live_text(runtime, "\n");
-    }
+    /* The same range the JSONL event above records, on the recording timeline. */
+    append_live_turn(runtime, mic, start_s, end_s, language, source, translated, translated_ok);
     if (!ok) return false;
     runtime->turns++;
     char status[128];

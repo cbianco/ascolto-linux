@@ -116,12 +116,56 @@ void ascolto_live_pipeline_flush(ascolto_live_pipeline_t *pipeline);
 void ascolto_live_pipeline_skip(ascolto_live_pipeline_t *pipeline, int64_t samples);
 
 /* --------------------------------------------------------------------------
- * Bounded caption text for a panel. Evicts whole turns, never half a character:
- * a truncated UTF-8 sequence makes Foundation decode nil and blank the panel.
- * `used` is the current length, updated in place.
+ * Bounded live turn store. It replaces the flat caption buffer: every turn has
+ * a stable ID (channel + ordinal), its range on the recording timeline, its
+ * text and a state. Ordinals start at 1 per channel, are never reused inside a
+ * session and are unaffected by eviction, so a caller can address a turn to
+ * replace its text in place. Paths and labels are the renderer's business: the
+ * "mm:ss" label is derived from start_s when the turn is shown.
  * -------------------------------------------------------------------------- */
 
-void ascolto_live_text_append(char *buffer, size_t capacity, size_t *used, const char *text);
+#define ASCOLTO_LIVE_TURN_TEXT_MAX 1024
+#define ASCOLTO_LIVE_TURN_LANGUAGE_MAX 16
+#define ASCOLTO_LIVE_TURNS_MAX 48
+
+typedef enum {
+    ASCOLTO_LIVE_TURN_DRAFT = 0,
+    ASCOLTO_LIVE_TURN_REFINED = 1
+} ascolto_live_turn_state_t;
+
+typedef struct {
+    ascolto_channel_t channel;
+    uint32_t ordinal;
+    double start_s;
+    double end_s;
+    ascolto_live_turn_state_t state;
+    char language[ASCOLTO_LIVE_TURN_LANGUAGE_MAX];
+    char text[ASCOLTO_LIVE_TURN_TEXT_MAX];
+    char translation[ASCOLTO_LIVE_TURN_TEXT_MAX];
+    bool translated;
+} ascolto_live_turn_t;
+
+typedef struct {
+    ascolto_live_turn_t turns[ASCOLTO_LIVE_TURNS_MAX];
+    int count;
+    /* Next ordinal per channel; 0 means the next append gets 1. */
+    uint32_t next_ordinal[2];
+} ascolto_live_turns_t;
+
+void ascolto_live_turns_reset(ascolto_live_turns_t *turns);
+
+/* Appends a whole turn and returns its ordinal, or 0 for an empty text. A full
+ * store evicts the oldest turn whole; the insertion order is kept. Text and
+ * translation are truncated at a UTF-8 boundary: half a character makes the
+ * panel decode nothing at all. `translation` may be NULL or empty; `translated`
+ * only becomes true for a non-empty translation. */
+uint32_t ascolto_live_turns_append(ascolto_live_turns_t *turns, ascolto_channel_t channel,
+                                   double start_s, double end_s, const char *language,
+                                   const char *text, const char *translation);
+
+/* The live turn with that ID, or NULL once it has been evicted. */
+ascolto_live_turn_t *ascolto_live_turns_find(ascolto_live_turns_t *turns,
+                                             ascolto_channel_t channel, uint32_t ordinal);
 
 /* Counts the caption events in a call's live JSONL: `ok` reached the provider,
  * `unavailable` did not. The header alone is zero turns, not a translation. */

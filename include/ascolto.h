@@ -4,6 +4,7 @@
 #include "ascolto/audio_types.h"
 #include "ascolto/audio_processing.h"
 #include "ascolto/capture_buffer.h"
+#include "ascolto/live_translation.h"
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -327,7 +328,9 @@ typedef struct ascolto_live_app_s {
     bool live_active;
     bool live_language_missing; /* macOS translation pack absent or pair unsupported */
     char live_status[128];
-    char live_text[16384];
+    /* Turns read by the live panel and the recording call's detail. Bounded and
+       evicted whole; ids stay stable so a turn's text can be replaced in place. */
+    ascolto_live_turns_t live_turns;
     ascolto_macos_capture_t* capture;
     /* The capture queue owns the sample positions, so it is the one place that can
        apply a pause boundary where the samples were captured. Producers that feed
@@ -393,7 +396,7 @@ void ascolto_live_app_set_paused(ascolto_live_app_t* app, bool paused);
 void ascolto_live_app_set_auto_trigger(ascolto_live_app_t* app, bool enabled);
 void ascolto_live_app_set_save_audio(ascolto_live_app_t* app, bool enabled);
 void ascolto_live_app_set_live_translation(ascolto_live_app_t* app, bool enabled);
-void ascolto_live_app_copy_live_state(ascolto_live_app_t* app, char* text, size_t text_cap, char* status, size_t status_cap, bool* active, bool* language_missing);
+void ascolto_live_app_copy_live_state(ascolto_live_app_t* app, ascolto_live_turns_t* turns, char* status, size_t status_cap, bool* active, bool* language_missing);
 void ascolto_live_app_set_cloud_recap(ascolto_live_app_t* app, bool enabled);
 void ascolto_live_app_set_recap_tts(ascolto_live_app_t* app, bool enabled);
 int ascolto_recap_start(const ascolto_config_t* config, const char* md_path, bool mp3_only, bool prepare_only);

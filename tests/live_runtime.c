@@ -98,9 +98,43 @@ int main(void) {
         int count = audio.num_samples - position;
         if (count > 320) count = 320;
         ascolto_live_runtime_feed(runtime, ASCOLTO_CHANNEL_SYS, audio.samples + position, count);
+        ascolto_live_runtime_feed(runtime, ASCOLTO_CHANNEL_MIC, audio.samples + position, count);
     }
     ascolto_live_runtime_stop(runtime);
     ascolto_audio_free(&audio);
+
+    /* The UI snapshot is a list of turns with stable IDs, not a flat buffer. */
+    ascolto_live_turns_t turns = {0};
+    ascolto_live_app_copy_live_state(&app, &turns, NULL, 0, NULL, NULL);
+    check(turns.count > 0, "the live snapshot has turns");
+    int per_channel[2] = {0, 0};
+    uint32_t previous_ordinal[2] = {0, 0};
+    bool drafts = true, ordered_ranges = true, non_empty = true, increasing = true;
+    for (int index = 0; index < turns.count; index++) {
+        const ascolto_live_turn_t *turn = &turns.turns[index];
+        int channel = turn->channel == ASCOLTO_CHANNEL_MIC ? ASCOLTO_CHANNEL_MIC : ASCOLTO_CHANNEL_SYS;
+        drafts = drafts && turn->state == ASCOLTO_LIVE_TURN_DRAFT;
+        ordered_ranges = ordered_ranges && turn->start_s <= turn->end_s;
+        non_empty = non_empty && turn->text[0] != '\0';
+        increasing = increasing && turn->ordinal > previous_ordinal[channel];
+        previous_ordinal[channel] = turn->ordinal;
+        per_channel[channel]++;
+    }
+    check(drafts, "every live turn is a draft");
+    check(ordered_ranges, "every live turn has start_s <= end_s");
+    check(non_empty, "every live turn has text");
+    /* Ordinals start at 1 and increase per channel, never reused. */
+    check(increasing, "live turn ordinals increase per channel");
+    check(previous_ordinal[ASCOLTO_CHANNEL_SYS] == (uint32_t)per_channel[ASCOLTO_CHANNEL_SYS],
+          "the system channel numbers its turns from 1");
+    check(previous_ordinal[ASCOLTO_CHANNEL_MIC] == (uint32_t)per_channel[ASCOLTO_CHANNEL_MIC],
+          "the microphone channel numbers its turns from 1");
+    check(per_channel[ASCOLTO_CHANNEL_SYS] > 0 && per_channel[ASCOLTO_CHANNEL_MIC] > 0,
+          "both channels produce live turns");
+    /* The copied turns are addressable by their ID. */
+    const ascolto_live_turn_t *first = turns.count > 0 ? &turns.turns[0] : NULL;
+    check(first && ascolto_live_turns_find(&turns, first->channel, first->ordinal) == first,
+          "a live turn is found by its channel and ordinal");
 
     char jsonl_path[1024], md_path[1024];
     snprintf(jsonl_path, sizeof(jsonl_path), "%s/Live-translation/live-translation.jsonl", directory);

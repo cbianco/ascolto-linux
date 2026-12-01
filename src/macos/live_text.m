@@ -1,8 +1,8 @@
 #import "live_panel.h"
 
 /* The live transcript model, declared in live_panel.h. The floating panel and
- * the call detail of the call being recorded read the same copied live text
- * through this file, so neither owns a second parser. It stays out of
+ * the call detail of the call being recorded read the same copied turn store
+ * through this file, so neither owns a second converter. It stays out of
  * live_panel.m because the Settings and Activity preview targets render the
  * call list without linking the live runtime. */
 
@@ -13,37 +13,41 @@ static NSString* live_text_trimmed(NSString* text) {
     return [(text ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
 }
 
-NSArray<AscoltoLiveTurn*>* ascolto_parse_live_turns(NSString* text) {
+static NSString* live_stored_text(const char* text) {
+    if (!text || !text[0]) return @"";
+    return [NSString stringWithUTF8String:text] ?: @"";
+}
+
+/* The header keeps "mm:ss" with the runtime's own rounding, derived from the
+ * turn's start instead of stored in the turn. */
+static NSString* live_turn_time(double seconds) {
+    unsigned long total = seconds > 0 ? (unsigned long)(seconds + 0.5) : 0;
+    return [NSString stringWithFormat:@"%02lu:%02lu", total / 60, total % 60];
+}
+
+NSArray<AscoltoLiveTurn*>* ascolto_live_turns_to_models(const ascolto_live_turns_t* store) {
     NSMutableArray<AscoltoLiveTurn*>* turns = [NSMutableArray array];
-    for (NSString* block in [text ?: @"" componentsSeparatedByString:@"\n\n"]) {
-        NSArray<NSString*>* lines = [block componentsSeparatedByString:@"\n"];
-        if (!lines.count) continue;
-        NSString* header = lines.firstObject;
-        if (![header hasPrefix:@"["]) continue;
+    if (!store) return turns;
+    for (int index = 0; index < store->count; index++) {
+        const ascolto_live_turn_t* stored = &store->turns[index];
         AscoltoLiveTurn* turn = [AscoltoLiveTurn new];
-        NSRange close = [header rangeOfString:@"]"];
-        if (close.location != NSNotFound) {
-            turn.time = live_text_trimmed([header substringWithRange:NSMakeRange(1, close.location - 1)]);
-            NSString* rest = live_text_trimmed([header substringFromIndex:close.location + 1]);
-            NSRange arrow = [rest rangeOfString:@"→"];
-            /* Keep the speaker apart from the detected language after "·". */
-            NSString* who = arrow.location == NSNotFound ? rest : [rest substringToIndex:arrow.location];
-            NSArray<NSString*>* parts = [who componentsSeparatedByString:@"·"];
-            turn.speaker = live_text_trimmed(parts.firstObject);
-            if (parts.count > 1) turn.language = live_text_trimmed(parts[1]);
-            if (arrow.location != NSNotFound)
-                turn.language = live_text_trimmed([rest substringFromIndex:arrow.location + 1]);
-        }
-        NSMutableArray<NSString*>* body = [NSMutableArray array];
-        for (NSUInteger index = 1; index < lines.count; index++) {
-            NSString* line = lines[index];
-            if ([line hasPrefix:@"→"]) {
-                turn.translation = live_text_trimmed([line substringFromIndex:1]);
-            } else if (line.length) {
-                [body addObject:line];
-            }
-        }
-        turn.original = [body componentsJoinedByString:@" "];
+        turn.channel = (NSInteger)stored->channel;
+        turn.mic = stored->channel == ASCOLTO_CHANNEL_MIC;
+        turn.ordinal = stored->ordinal;
+        turn.startSeconds = stored->start_s;
+        turn.endSeconds = stored->end_s;
+        turn.refined = stored->state == ASCOLTO_LIVE_TURN_REFINED;
+        turn.time = live_turn_time(stored->start_s);
+        turn.speaker = turn.mic ? @"Io" : @"Altri";
+        NSString* language = live_text_trimmed(live_stored_text(stored->language));
+        turn.language = language.length ? language : nil;
+        /* The display reads a turn's text as one run of words, as the old flat
+         * buffer's blank-line blocks did. */
+        NSString* original = live_text_trimmed(live_stored_text(stored->text));
+        turn.original = [original stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+        NSString* translation = stored->translated
+            ? live_text_trimmed(live_stored_text(stored->translation)) : @"";
+        turn.translation = translation.length ? translation : nil;
         [turns addObject:turn];
     }
     return turns;
