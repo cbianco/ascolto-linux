@@ -226,6 +226,19 @@ class ProviderTests(unittest.TestCase):
             self.connect("opencode-zen", "go-test-key")
         self.assertEqual(error.exception.code, "wrong_plan")
         self.transport.callback = None
+    def test_go_acknowledgement_is_asked_once_then_any_page_can_select_go(self):
+        self.connect("opencode-go", "go-test-key")
+        model = self.manager.load()["profiles"]["opencode-go"]["models"][0]["id"]
+        with self.assertRaises(ai.ProviderError) as error:
+            self.manager.handle({"action": "use", "provider": "opencode-go", "model": model})
+        self.assertEqual(error.exception.code, "provider_policy_acknowledgement_required")
+        state = self.manager.handle({"action": "use", "provider": "opencode-go", "model": model, "acknowledge_go_policy": True})
+        self.assertTrue(state["settings"]["go_policy_acknowledged"])
+        # The model popup and the automatic switch send no acknowledgement.
+        state = self.manager.handle({"action": "use", "provider": "opencode-go", "model": model})
+        self.assertEqual(state["settings"]["selected_provider"], "opencode-go")
+        state = self.manager.handle({"action": "preferences", "provider": "opencode-go", "model": model, "automatic_recaps": True})
+        self.assertTrue(state["settings"]["automatic_recaps"])
     def test_key_for_the_other_opencode_plan_names_that_plan(self):
         # A Go key verified as Zen (or the reverse) must say which plan it has,
         # not only that there are no models.

@@ -148,6 +148,8 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"Connect a provider to load models": @"Connetti un provider per caricare i modelli",
             @"Refresh": @"Aggiorna",
             @"Use for recaps": @"Usa per i riassunti",
+            @"Use OpenCode Go for call recaps?": @"Usare OpenCode Go per i riassunti delle call?",
+            @"Go is intended for coding agents. Confirm provider support before using it for call recaps. Ascolto identifies itself as a call recap app.": @"Go è pensato per gli agenti di programmazione. Verifica che il provider lo consenta prima di usarlo per i riassunti delle call. Ascolto si presenta come app di riassunti delle call.",
             @"Selected for recaps": @"Scelto per i riassunti",
             @"Current recap provider: ": @"Provider attuale: ",
             @"No provider selected. Recaps are off by default.": @"Nessun provider scelto. I riassunti sono disattivati.",

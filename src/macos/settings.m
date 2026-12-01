@@ -145,6 +145,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
 - (void)presentDisconnectSheet;
 - (void)selectServicePopup:(NSPopUpButton*)sender;
 - (void)summaryModelChanged:(NSPopUpButton*)sender;
+- (BOOL)confirmGoPolicyIfNeeded;
 - (void)summaryLanguageChanged:(NSPopUpButton*)sender;
 - (void)toggleAutomaticSummaries:(NSSwitch*)sender;
 
@@ -1107,12 +1108,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
 - (void)refreshModels:(id)sender { (void)sender; [self request:@{@"action": @"refresh_models", @"provider": _provider}]; }
 - (void)useForRecaps:(id)sender {
     (void)sender;
-    if ([_provider isEqual:@"opencode-go"]) {
-        NSAlert* alert = [[NSAlert alloc] init]; alert.messageText = @"Use OpenCode Go for call recaps?";
-        alert.informativeText = @"Go is intended for coding agents. Confirm provider support before using it for call recaps. Ascolto identifies itself as a call recap app.";
-        [alert addButtonWithTitle:@"Use for recaps"]; [alert addButtonWithTitle:@"Cancel"];
-        if ([alert runModal] != NSAlertFirstButtonReturn) return;
-    }
+    if (![self confirmGoPolicyIfNeeded]) return;
     [self request:@{@"action": @"use", @"provider": _provider, @"model": _model.selectedItem.representedObject ?: @"", @"acknowledge_go_policy": @([_provider isEqual:@"opencode-go"])}];
 }
 - (void)updatePreferences:(id)sender {
@@ -1227,10 +1223,24 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
     [self request:@{@"action": @"refresh_transcription_models"}];
 }
 
+/* Go is a coding plan: the first time a page binds it to recaps, the user
+   confirms once; the worker saves that and recaps read it. */
+- (BOOL)confirmGoPolicyIfNeeded {
+    if (![_provider isEqual:@"opencode-go"] || [_settings[@"go_policy_acknowledged"] boolValue]) return YES;
+    NSAlert* alert = [[NSAlert alloc] init];
+    alert.messageText = ASTR(@"Use OpenCode Go for call recaps?");
+    alert.informativeText = ASTR(@"Go is intended for coding agents. Confirm provider support before using it for call recaps. Ascolto identifies itself as a call recap app.");
+    [alert addButtonWithTitle:ASTR(@"Use for recaps")];
+    [alert addButtonWithTitle:ASTR(@"Cancel")];
+    return [alert runModal] == NSAlertFirstButtonReturn;
+}
+
 - (void)summaryModelChanged:(NSPopUpButton*)sender {
     if (_busy) return;
+    if (![self confirmGoPolicyIfNeeded]) { [self buildPage]; return; }
     NSString* modelId = sender.selectedItem.representedObject ?: sender.titleOfSelectedItem;
-    [self request:@{@"action": @"use", @"provider": _provider, @"model": modelId ?: @""}];
+    [self request:@{@"action": @"use", @"provider": _provider, @"model": modelId ?: @"",
+                    @"acknowledge_go_policy": @([_provider isEqual:@"opencode-go"])}];
 }
 
 - (void)summaryLanguageChanged:(NSPopUpButton*)sender {
@@ -1255,7 +1265,11 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
 
 - (void)toggleAutomaticSummaries:(NSSwitch*)sender {
     if (_busy) return;
-    [self request:[self automaticSummariesRequestForEnabled:sender.state == NSControlStateValueOn]];
+    BOOL enabled = sender.state == NSControlStateValueOn;
+    if (enabled && ![self confirmGoPolicyIfNeeded]) { sender.state = NSControlStateValueOff; return; }
+    NSMutableDictionary* request = [[self automaticSummariesRequestForEnabled:enabled] mutableCopy];
+    if (enabled && [_provider isEqual:@"opencode-go"]) request[@"acknowledge_go_policy"] = @YES;
+    [self request:request];
 }
 
 - (void)disconnectProvider:(id)sender {

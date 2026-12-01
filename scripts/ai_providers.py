@@ -396,6 +396,20 @@ class ProviderManager:
         except Exception:
             raise ProviderError("settings_error", "The settings database could not be updated. The previous committed settings have been kept.") from None
 
+    def go_policy_acknowledged(self):
+        with self.database() as database:
+            row = database.connection.execute("SELECT value FROM native_settings WHERE key='go_policy_acknowledged'").fetchone()
+        return bool(row and row[0] == '1')
+
+    def require_go_policy(self, request):
+        """Go needs one explicit acknowledgement, saved where recaps read it;
+        after that any page may select Go without asking again."""
+        if request.get("acknowledge_go_policy"):
+            with self.database() as database:
+                database.connection.execute("INSERT INTO native_settings VALUES('go_policy_acknowledged','1') ON CONFLICT(key) DO UPDATE SET value='1'")
+        elif not self.go_policy_acknowledged():
+            raise ProviderError("provider_policy_acknowledgement_required", "Acknowledge OpenCode Go's coding-plan restriction before selecting it for call recaps.")
+
     def status(self, settings):
         selected_provider = settings.get("selected_provider", "")
         selected_model = settings.get("profiles", {}).get(selected_provider, {}).get("model", "") if selected_provider else ""
@@ -412,6 +426,8 @@ class ProviderManager:
             reconcile_jobs(database, self.path)
             result['keywords'] = ', '.join(row[0] for row in database.connection.execute('SELECT text FROM keywords WHERE enabled=1 ORDER BY id'))
             result['settings_section'] = database.settings()['settings_section']
+            acknowledged = database.connection.execute("SELECT value FROM native_settings WHERE key='go_policy_acknowledged'").fetchone()
+            result['go_policy_acknowledged'] = bool(acknowledged and acknowledged[0] == '1')
             result['archive'] = archive_status(database)
             result['jobs'] = [dict(row) for row in database.connection.execute('SELECT id,task,status,model_label_snapshot,error_code FROM recap_jobs ORDER BY id DESC LIMIT 5')]
             result['latest_session_state'] = (database.connection.execute("SELECT state FROM sessions WHERE CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json,'$.native_transcription_source_session') END IS NULL ORDER BY started_at_ms DESC,id DESC LIMIT 1").fetchone() or [''])[0]
@@ -708,10 +724,7 @@ class ProviderManager:
                 if not any(m["id"] == model for m in profile.get("models", [])):
                     raise ProviderError("model_required", "Choose a model loaded from this provider before using it for recaps.")
                 if provider == "opencode-go":
-                    if not request.get("acknowledge_go_policy"):
-                        raise ProviderError("provider_policy_acknowledgement_required", "Acknowledge OpenCode Go's coding-plan restriction before selecting it for call recaps.")
-                    with self.database() as database:
-                        database.connection.execute("INSERT INTO native_settings VALUES('go_policy_acknowledged','1') ON CONFLICT(key) DO UPDATE SET value='1'")
+                    self.require_go_policy(request)
                 profile["model"] = model
                 settings["selected_provider"] = provider
                 self.save(settings)
@@ -734,9 +747,8 @@ class ProviderManager:
                     model = request.get("model") or profile.get("model", "")
                     if not model or not any(m["id"] == model for m in profile.get("models", [])):
                         raise ProviderError("model_required", "Choose a model loaded from this provider before enabling automatic summaries.")
-                    if requested == "opencode-go" and not request.get("acknowledge_go_policy") and \
-                            not any(value for value in [profile.get("go_policy_acknowledged")]):
-                        raise ProviderError("provider_policy_acknowledgement_required", "Acknowledge OpenCode Go's coding-plan restriction before selecting it for call recaps.")
+                    if requested == "opencode-go":
+                        self.require_go_policy(request)
                     self.get_credential(requested, settings)
                     profile["model"] = model
                     settings["selected_provider"] = requested
