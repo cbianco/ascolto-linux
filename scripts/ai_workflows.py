@@ -18,6 +18,7 @@ import math
 import os
 from pathlib import Path
 import re
+import unicodedata
 import shutil
 import subprocess
 import sys
@@ -148,6 +149,17 @@ def _finite_time(value):
             math.isfinite(value) and value >= 0)
 
 
+def speaker_label_ok(channel, speaker):
+    """ME, SPEAKER_n, REMOTE and UNKNOWN come from capture; any other label is a
+    name the user gave in the call detail, exported as is (one line, bounded)."""
+    if not isinstance(speaker, str):
+        return False
+    if speaker == "ME" or re.fullmatch(r"SPEAKER_\d+|REMOTE|UNKNOWN", speaker):
+        return channel == "MIC" if speaker == "ME" else channel == "SYS"
+    return (0 < len(speaker) <= 64 and speaker == speaker.strip() and
+            not any(unicodedata.category(c).startswith("C") for c in speaker))
+
+
 def load_turns(path, allow_empty=False):
     """Read both native JSONL schemas; metadata has no transcript authority."""
     path = Path(path)
@@ -173,10 +185,7 @@ def load_turns(path, allow_empty=False):
                         channel not in ("MIC", "SYS") or not isinstance(text, str) or
                         not isinstance(speaker, str) or not text.strip()):
                     raise ValueError()
-                if channel == "MIC":
-                    if speaker != "ME":
-                        raise ValueError()
-                elif not re.fullmatch(r"SPEAKER_\d+|REMOTE|UNKNOWN", speaker):
+                if not speaker_label_ok(channel, speaker):
                     raise ValueError()
                 # Persisted utterance IDs survive chronological export reordering.
                 # Legacy and immutable cloud artifacts retain physical-line identity.
@@ -204,8 +213,7 @@ def validate_turns(turns):
                 not _finite_time(turn.end_s) or turn.end_s <= turn.start_s or
                 not isinstance(turn.text, str) or not turn.text.strip() or
                 turn.channel not in ("MIC", "SYS") or not isinstance(turn.speaker, str) or
-                (turn.channel == "MIC" and turn.speaker != "ME") or
-                (turn.channel == "SYS" and not re.fullmatch(r"SPEAKER_\d+|REMOTE|UNKNOWN", turn.speaker))):
+                not speaker_label_ok(turn.channel, turn.speaker)):
             raise WorkflowError("invalid_source", "The local timeline has invalid or duplicate speech records.")
         seen.add(turn.source_id)
 

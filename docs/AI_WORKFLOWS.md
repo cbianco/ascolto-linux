@@ -139,8 +139,10 @@ validation remain independent of speech recognition.
 `load_turns` accepts the native `start_s/end_s` and Linux `start_sec/end_sec`
 JSONL records. It ignores metadata, uses stable exported database utterance IDs, and falls back
 to physical-line source IDs for unchanged legacy/cloud artifacts.
-Times must be finite and ordered; MIC is ME, SYS uses existing SPEAKER_N, REMOTE
-or UNKNOWN labels. `load_turns(..., allow_empty=True)` permits an empty local
+Times must be finite and ordered; capture labels stay on their channel (MIC is
+ME, SYS uses SPEAKER_N, REMOTE or UNKNOWN). A speaker renamed in the call detail
+is exported by that name on either channel: one line of at most 64 characters,
+no control characters, no surrounding spaces. `load_turns(..., allow_empty=True)` permits an empty local
 transcript for full-audio recovery.
 
 Full transcription is the default cloud scope. A macOS source is the original
