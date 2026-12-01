@@ -638,6 +638,59 @@ bool ascolto_live_plan_window(const ascolto_live_turns_t *turns, ascolto_channel
     return true;
 }
 
+bool ascolto_live_plan_catchup(const ascolto_live_turns_t *turns, ascolto_channel_t channel,
+                               uint32_t attempted_through, double max_s, double final_before_s,
+                               ascolto_live_window_t *out, uint32_t *last_ordinal) {
+    if (!turns || !out || !last_ordinal) return false;
+    const ascolto_live_turn_t *first = NULL, *newest = NULL;
+    for (int index = 0; index < turns->count; index++) {
+        const ascolto_live_turn_t *turn = &turns->turns[index];
+        if (turn->channel != channel) continue;
+        if (!newest || turn->ordinal > newest->ordinal) newest = turn;
+        if (turn->ordinal > attempted_through && (!first || turn->ordinal < first->ordinal))
+            first = turn;
+    }
+    if (!first || !newest) return false;
+
+    /* Backlog larger than one window: start at the earliest unattempted turn
+       and stop at the last whole turn inside max_s, so the next call continues
+       exactly where this one ends. */
+    if (max_s > 0 && newest->end_s - first->start_s > max_s) {
+        double limit = first->start_s + max_s;
+        const ascolto_live_turn_t *last = first;
+        bool inside = false;
+        for (int index = 0; index < turns->count; index++) {
+            const ascolto_live_turn_t *turn = &turns->turns[index];
+            if (turn->channel != channel || turn->ordinal < first->ordinal) continue;
+            if (turn->end_s > limit) continue;
+            if (!inside || turn->ordinal > last->ordinal) {
+                last = turn;
+                inside = true;
+            }
+        }
+        out->start_s = first->start_s;
+        out->end_s = inside ? last->end_s : limit;
+        *last_ordinal = last->ordinal;
+        return true;
+    }
+
+    /* Normal sliding window: enough context before the first unattempted turn
+       to decode its beginning, but never past the final watermark. */
+    double limit = newest->end_s - max_s;
+    double minimum = limit > final_before_s ? limit : final_before_s;
+    double start = first->start_s;
+    for (int index = 0; index < turns->count; index++) {
+        const ascolto_live_turn_t *turn = &turns->turns[index];
+        if (turn->channel != channel) continue;
+        if (turn->start_s >= minimum && turn->start_s < start) start = turn->start_s;
+    }
+    if (start > first->start_s) start = first->start_s;
+    out->start_s = start;
+    out->end_s = newest->end_s;
+    *last_ordinal = newest->ordinal;
+    return true;
+}
+
 /* Appends one word to a turn's text without splitting a character and without
    overrunning the buffer. */
 static void append_word_text(char *destination, size_t capacity, size_t *used,

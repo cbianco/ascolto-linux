@@ -16,13 +16,6 @@ struct live_channel {
     bool mic;
 };
 
-/* One slot per channel: a newer request replaces an older unprocessed one. */
-struct live_refine_request {
-    bool pending;
-    double start_s;
-    double end_s;
-};
-
 struct ascolto_live_runtime {
     ascolto_live_app_t *app;
     /* One pipeline per channel: the caller's microphone and the others' system
@@ -60,8 +53,16 @@ struct ascolto_live_runtime {
     pthread_t refine_thread;
     bool refine_started;
     bool refine_stopping;
+    /* Stop first freezes new windows while capture flushes its last captions,
+       then drains one last window per dirty channel after the one in flight. */
+    bool refine_stop_pending;
     int next_channel;
-    struct live_refine_request request[2];
+    /* A caption only marks its channel dirty; the window is planned when the
+       thread takes it, so a newer caption never discards a pending window. */
+    bool dirty[2];
+    /* Highest ordinal covered by a completed attempt, per channel. Ordinals
+       grow in timeline order, so the next unattempted turn is the one after. */
+    uint32_t attempted_through[2];
     /* Start of the first turn that may still be refined, per channel: a turn
        before this watermark is final and never changes again. */
     double final_before_s[2];
@@ -71,8 +72,7 @@ static int channel_index(ascolto_channel_t channel) {
     return channel == ASCOLTO_CHANNEL_MIC ? ASCOLTO_CHANNEL_MIC : ASCOLTO_CHANNEL_SYS;
 }
 
-static void schedule_refinement(ascolto_live_runtime_t *runtime, ascolto_channel_t channel,
-                                uint32_t ordinal);
+static void schedule_refinement(ascolto_live_runtime_t *runtime, ascolto_channel_t channel);
 static void *refine_main(void *argument);
 static void runtime_free(ascolto_live_runtime_t *runtime);
 
@@ -321,38 +321,87 @@ static void caption_cb(void *context, double start_s, double end_s,
                                      language, translated_ok);
     if (ordinal) {
         ascolto_channel_t index = channel->mic ? ASCOLTO_CHANNEL_MIC : ASCOLTO_CHANNEL_SYS;
-        schedule_refinement(runtime, index, ordinal);
+        schedule_refinement(runtime, index);
     }
 }
 
-/* Schedules the re-decode of this channel's recent audio. Turns that start
- * before the window become final here: no later window can reach them. */
-static void schedule_refinement(ascolto_live_runtime_t *runtime, ascolto_channel_t channel,
-                                uint32_t ordinal) {
-    if (!runtime->has_refiner || ordinal == 0 || !runtime->refine_started) return;
+/* Marks the channel dirty. Planning happens at dequeue, from the turns that
+ * exist then, so a coalesced request still covers the audio it promised. */
+static void schedule_refinement(ascolto_live_runtime_t *runtime, ascolto_channel_t channel) {
+    if (!runtime->has_refiner || !runtime->refine_started) return;
     int index = channel_index(channel);
-    ascolto_live_window_t window = {0, 0};
+    pthread_mutex_lock(&runtime->refine_lock);
+    runtime->dirty[index] = true;
+    pthread_cond_signal(&runtime->refine_condition);
+    pthread_mutex_unlock(&runtime->refine_lock);
+}
+
+/* Plans the next window at dequeue and finalises only attempted turns: a turn
+ * that starts before this later window is done, an unattempted one never is. */
+static bool plan_next_window(ascolto_live_runtime_t *runtime, ascolto_channel_t channel,
+                             ascolto_live_window_t *window, uint32_t *last_ordinal) {
+    int index = channel_index(channel);
     pthread_mutex_lock(&runtime->app->live_lock);
-    bool planned = ascolto_live_plan_window(&runtime->app->live_turns, channel, ordinal,
-                                             ASCOLTO_LIVE_REFINE_WINDOW_S,
-                                             runtime->final_before_s[index], &window);
-    if (planned && window.start_s > runtime->final_before_s[index])
-        runtime->final_before_s[index] = window.start_s;
-    /* A turn starting before the watermark is outside every later window: its
-       text is settled, even if the last refinement already replaced it. */
-    for (int position = 0; position < runtime->app->live_turns.count; position++) {
-        ascolto_live_turn_t *turn = &runtime->app->live_turns.turns[position];
-        if ((int)turn->channel == index && turn->start_s < runtime->final_before_s[index])
-            turn->settled = true;
+    bool planned = ascolto_live_plan_catchup(
+        &runtime->app->live_turns, channel, runtime->attempted_through[index],
+        ASCOLTO_LIVE_REFINE_WINDOW_S, runtime->final_before_s[index], window, last_ordinal);
+    if (planned) {
+        if (window->start_s > runtime->final_before_s[index])
+            runtime->final_before_s[index] = window->start_s;
+        for (int position = 0; position < runtime->app->live_turns.count; position++) {
+            ascolto_live_turn_t *turn = &runtime->app->live_turns.turns[position];
+            if ((int)turn->channel == index &&
+                turn->ordinal <= runtime->attempted_through[index] &&
+                turn->start_s < window->start_s)
+                turn->settled = true;
+        }
     }
     pthread_mutex_unlock(&runtime->app->live_lock);
-    if (!planned) return;
+    return planned;
+}
 
+/* Stop drain: one last normal window ending at the newest turn, even when older
+ * turns were never attempted. They are settled by the stop itself. */
+static bool plan_stop_window(ascolto_live_runtime_t *runtime, ascolto_channel_t channel,
+                             ascolto_live_window_t *window, uint32_t *last_ordinal) {
+    int index = channel_index(channel);
+    pthread_mutex_lock(&runtime->app->live_lock);
+    uint32_t newest = 0;
+    for (int position = 0; position < runtime->app->live_turns.count; position++) {
+        ascolto_live_turn_t *turn = &runtime->app->live_turns.turns[position];
+        if ((int)turn->channel == index && turn->ordinal > newest) newest = turn->ordinal;
+    }
+    bool planned = newest && ascolto_live_plan_window(
+        &runtime->app->live_turns, channel, newest, ASCOLTO_LIVE_REFINE_WINDOW_S,
+        runtime->final_before_s[index], window);
+    if (planned) {
+        if (window->start_s > runtime->final_before_s[index])
+            runtime->final_before_s[index] = window->start_s;
+        *last_ordinal = newest;
+    }
+    pthread_mutex_unlock(&runtime->app->live_lock);
+    return planned;
+}
+
+/* Coverage is by planned window, whatever the model returned: ok, empty and
+ * failed all count as attempted. A catch-up backlog keeps the channel dirty,
+ * except during the stop drain, which gets one last window and must exit. */
+static void finish_attempt(ascolto_live_runtime_t *runtime, ascolto_channel_t channel,
+                           uint32_t last_ordinal, bool may_requeue) {
+    int index = channel_index(channel);
+    pthread_mutex_lock(&runtime->app->live_lock);
+    if (last_ordinal > runtime->attempted_through[index])
+        runtime->attempted_through[index] = last_ordinal;
+    bool more = false;
+    for (int position = 0; position < runtime->app->live_turns.count; position++) {
+        const ascolto_live_turn_t *turn = &runtime->app->live_turns.turns[position];
+        if ((int)turn->channel == index && turn->ordinal > runtime->attempted_through[index])
+            more = true;
+    }
+    pthread_mutex_unlock(&runtime->app->live_lock);
+    if (!more || !may_requeue) return;
     pthread_mutex_lock(&runtime->refine_lock);
-    runtime->request[index].start_s = window.start_s;
-    runtime->request[index].end_s = window.end_s;
-    runtime->request[index].pending = true; /* the newest request wins */
-    pthread_cond_signal(&runtime->refine_condition);
+    runtime->dirty[index] = true;
     pthread_mutex_unlock(&runtime->refine_lock);
 }
 
@@ -416,29 +465,45 @@ static void refine_window(ascolto_live_runtime_t *runtime, ascolto_channel_t cha
                   text.language[0] ? text.language : language, "ok", replaced, replaced_count);
 }
 
+/* Takes one dirty channel, alternating so a catch-up backlog cannot starve the
+ * other. Once stopping, each still-dirty channel gets at most one last window. */
+static bool take_channel(ascolto_live_runtime_t *runtime, ascolto_channel_t *channel,
+                         bool *draining) {
+    pthread_mutex_lock(&runtime->refine_lock);
+    while (!runtime->refine_stopping &&
+           (runtime->refine_stop_pending || (!runtime->dirty[0] && !runtime->dirty[1])))
+        pthread_cond_wait(&runtime->refine_condition, &runtime->refine_lock);
+    if (!runtime->dirty[0] && !runtime->dirty[1]) {
+        pthread_mutex_unlock(&runtime->refine_lock);
+        return false;
+    }
+    ascolto_channel_t preferred =
+        runtime->next_channel == ASCOLTO_CHANNEL_MIC ? ASCOLTO_CHANNEL_MIC : ASCOLTO_CHANNEL_SYS;
+    ascolto_channel_t other =
+        preferred == ASCOLTO_CHANNEL_MIC ? ASCOLTO_CHANNEL_SYS : ASCOLTO_CHANNEL_MIC;
+    ascolto_channel_t selected = runtime->dirty[channel_index(preferred)] ? preferred : other;
+    runtime->dirty[channel_index(selected)] = false;
+    runtime->next_channel = other;
+    if (channel) *channel = selected;
+    if (draining) *draining = runtime->refine_stopping;
+    pthread_mutex_unlock(&runtime->refine_lock);
+    return true;
+}
+
 /* One refinement thread per runtime, alternating channels so neither starves. */
 static void *refine_main(void *argument) {
     ascolto_live_runtime_t *runtime = argument;
     for (;;) {
-        pthread_mutex_lock(&runtime->refine_lock);
-        while (!runtime->refine_stopping && !runtime->request[0].pending &&
-               !runtime->request[1].pending)
-            pthread_cond_wait(&runtime->refine_condition, &runtime->refine_lock);
-        /* Stopping finishes the request in flight and drops what is pending. */
-        if (runtime->refine_stopping) {
-            pthread_mutex_unlock(&runtime->refine_lock);
-            break;
-        }
-        ascolto_channel_t preferred =
-            runtime->next_channel == ASCOLTO_CHANNEL_MIC ? ASCOLTO_CHANNEL_MIC : ASCOLTO_CHANNEL_SYS;
-        ascolto_channel_t other =
-            preferred == ASCOLTO_CHANNEL_MIC ? ASCOLTO_CHANNEL_SYS : ASCOLTO_CHANNEL_MIC;
-        ascolto_channel_t channel = runtime->request[preferred].pending ? preferred : other;
-        struct live_refine_request request = runtime->request[channel];
-        runtime->request[channel].pending = false;
-        runtime->next_channel = other;
-        pthread_mutex_unlock(&runtime->refine_lock);
-        refine_window(runtime, channel, request.start_s, request.end_s);
+        ascolto_channel_t channel = ASCOLTO_CHANNEL_SYS;
+        bool draining = false;
+        if (!take_channel(runtime, &channel, &draining)) break;
+        ascolto_live_window_t window = {0, 0};
+        uint32_t last_ordinal = 0;
+        bool planned = draining ? plan_stop_window(runtime, channel, &window, &last_ordinal)
+                                : plan_next_window(runtime, channel, &window, &last_ordinal);
+        if (!planned) continue;
+        refine_window(runtime, channel, window.start_s, window.end_s);
+        finish_attempt(runtime, channel, last_ordinal, !draining);
     }
     return NULL;
 }
@@ -605,14 +670,22 @@ void ascolto_live_runtime_feed(ascolto_live_runtime_t *runtime, ascolto_channel_
 
 void ascolto_live_runtime_stop(ascolto_live_runtime_t *runtime) {
     if (!runtime) return;
+    /* Freeze new windows before the workers stop: their flush may add the last
+       captions, and only the drain below may still decode after those. */
+    if (runtime->refine_started) {
+        pthread_mutex_lock(&runtime->refine_lock);
+        runtime->refine_stop_pending = true;
+        pthread_cond_signal(&runtime->refine_condition);
+        pthread_mutex_unlock(&runtime->refine_lock);
+    }
     ascolto_live_worker_stop(runtime->worker);
     ascolto_live_worker_destroy(runtime->worker);
     if (runtime->mic_worker) {
         ascolto_live_worker_stop(runtime->mic_worker);
         ascolto_live_worker_destroy(runtime->mic_worker);
     }
-    /* The refinement thread finishes the request in flight and drops what is
-       pending; only then are its artifacts and history freed. */
+    /* The refinement thread finishes what is in flight, then runs at most one
+       more window per still-dirty channel; only then are its artifacts freed. */
     if (runtime->refine_started) {
         pthread_mutex_lock(&runtime->refine_lock);
         runtime->refine_stopping = true;

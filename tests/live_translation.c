@@ -672,6 +672,66 @@ static void test_plan_window(void) {
     CHECK(window.start_s == 39 && window.end_s == 40);
 }
 
+/* The coalescing queue plans from the earliest unattempted turn and catches up
+ * in contiguous windows when the backlog is longer than one window. */
+static void test_plan_catchup(void) {
+    ascolto_live_turns_t turns = {0};
+    ascolto_live_window_t window = {0};
+    uint32_t last = 0;
+
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 0, 5, "en", "One.", NULL) == 1);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 10, 12, "en", "Two.", NULL) == 2);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 20, 22, "en", "Three.", NULL) == 3);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 28, 30, "en", "Four.", NULL) == 4);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_MIC, 1, 3, "it", "Mia.", NULL) == 1);
+
+    /* Normal: the window ends at the newest turn and reaches back for context. */
+    CHECK(ascolto_live_plan_catchup(&turns, ASCOLTO_CHANNEL_SYS, 0, 30, 0, &window, &last));
+    CHECK(window.start_s == 0 && window.end_s == 30 && last == 4);
+    /* A narrower window includes an attempted turn as context. */
+    CHECK(ascolto_live_plan_catchup(&turns, ASCOLTO_CHANNEL_SYS, 2, 10, 0, &window, &last));
+    CHECK(window.start_s == 20 && window.end_s == 30 && last == 4);
+    /* The final watermark wins when it is later than the context limit. */
+    CHECK(ascolto_live_plan_catchup(&turns, ASCOLTO_CHANNEL_SYS, 3, 30, 21, &window, &last));
+    CHECK(window.start_s == 28 && window.end_s == 30 && last == 4);
+
+    /* Catch-up: contiguous windows of at most max_s from the earliest backlog. */
+    ascolto_live_turns_reset(&turns);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 0, 5, "en", "One.", NULL) == 1);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 10, 15, "en", "Two.", NULL) == 2);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 20, 25, "en", "Three.", NULL) == 3);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 30, 35, "en", "Four.", NULL) == 4);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 40, 45, "en", "Five.", NULL) == 5);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_MIC, 1, 3, "it", "Mia.", NULL) == 1);
+
+    CHECK(ascolto_live_plan_catchup(&turns, ASCOLTO_CHANNEL_SYS, 0, 20, 0, &window, &last));
+    CHECK(window.start_s == 0 && window.end_s == 15 && last == 2);
+    CHECK(ascolto_live_plan_catchup(&turns, ASCOLTO_CHANNEL_SYS, 2, 20, 0, &window, &last));
+    CHECK(window.start_s == 20 && window.end_s == 35 && last == 4);
+    CHECK(ascolto_live_plan_catchup(&turns, ASCOLTO_CHANNEL_SYS, 4, 20, 0, &window, &last));
+    CHECK(window.start_s == 30 && window.end_s == 45 && last == 5);
+
+    /* The other channel is planned independently. */
+    CHECK(ascolto_live_plan_catchup(&turns, ASCOLTO_CHANNEL_MIC, 0, 20, 0, &window, &last));
+    CHECK(window.start_s == 1 && window.end_s == 3 && last == 1);
+
+    /* Nothing left to attempt, an empty channel or a missing output do nothing. */
+    CHECK(!ascolto_live_plan_catchup(&turns, ASCOLTO_CHANNEL_SYS, 5, 20, 0, &window, &last));
+    ascolto_live_turns_reset(&turns);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_MIC, 0, 1, "it", "Solo.", NULL) == 1);
+    CHECK(!ascolto_live_plan_catchup(&turns, ASCOLTO_CHANNEL_SYS, 0, 20, 0, &window, &last));
+    CHECK(!ascolto_live_plan_catchup(NULL, ASCOLTO_CHANNEL_MIC, 0, 20, 0, &window, &last));
+    CHECK(!ascolto_live_plan_catchup(&turns, ASCOLTO_CHANNEL_MIC, 0, 20, 0, NULL, &last));
+    CHECK(!ascolto_live_plan_catchup(&turns, ASCOLTO_CHANNEL_MIC, 0, 20, 0, &window, NULL));
+
+    /* A single turn longer than the window is clipped and attempted once. */
+    ascolto_live_turns_reset(&turns);
+    CHECK(ascolto_live_turns_append(&turns, ASCOLTO_CHANNEL_SYS, 0, 40, "en", "Long.", NULL) == 1);
+    CHECK(ascolto_live_plan_catchup(&turns, ASCOLTO_CHANNEL_SYS, 0, 20, 0, &window, &last));
+    CHECK(window.start_s == 0 && window.end_s == 20 && last == 1);
+    CHECK(!ascolto_live_plan_catchup(&turns, ASCOLTO_CHANNEL_SYS, 1, 20, 0, &window, &last));
+}
+
 /* New words land on the turn whose range holds their midpoint. */
 static void test_assign_words(void) {
     ascolto_live_turns_t turns = {0};
@@ -787,6 +847,7 @@ int main(void) {
     test_turn_store_truncates_utf8();
     test_turn_store_replace();
     test_plan_window();
+    test_plan_catchup();
     test_assign_words();
     test_audio_ring();
     printf("Live translation checks: %d\n", checks);

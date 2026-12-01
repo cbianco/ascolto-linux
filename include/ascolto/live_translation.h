@@ -194,6 +194,18 @@ bool ascolto_live_plan_window(const ascolto_live_turns_t *turns, ascolto_channel
                               uint32_t ordinal, double max_s, double final_before_s,
                               ascolto_live_window_t *out);
 
+/* Plans the next catch-up window for the refinement queue. `attempted_through`
+   is the highest ordinal of the channel covered by a completed attempt, so the
+   first turn after it is the earliest one still to re-decode. A backlog longer
+   than max_s returns a contiguous catch-up window starting at that turn and
+   `last_ordinal` names the last turn the window covers; otherwise the window
+   ends at the newest turn and slides back at most max_s, never past the final
+   watermark and never later than the first unattempted turn. Returns false when
+   there is nothing left to attempt. */
+bool ascolto_live_plan_catchup(const ascolto_live_turns_t *turns, ascolto_channel_t channel,
+                               uint32_t attempted_through, double max_s, double final_before_s,
+                               ascolto_live_window_t *out, uint32_t *last_ordinal);
+
 typedef struct {
     uint32_t ordinal;
     char text[ASCOLTO_LIVE_TURN_TEXT_MAX];

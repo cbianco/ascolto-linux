@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static int failures;
@@ -55,6 +56,7 @@ static void verify_keyword_merge(void) {
 typedef struct {
     int calls;
     int delay_us;
+    int stall_first_us;
     bool fail;
     double last_start_s;
     int last_count;
@@ -73,7 +75,9 @@ static int fake_refine(void *context, const float *pcm, int count, double window
     fake->calls++;
     fake->last_start_s = window_start_s;
     fake->last_count = count;
-    if (fake->delay_us > 0) usleep((useconds_t)fake->delay_us);
+    int delay_us = fake->delay_us;
+    if (fake->calls == 1 && fake->stall_first_us > delay_us) delay_us = fake->stall_first_us;
+    if (delay_us > 0) usleep((useconds_t)delay_us);
     if (fake->fail) return -1;
     int written = 0;
     size_t used = 0;
@@ -174,15 +178,37 @@ static void refine_session_feed(refine_session_t *session, const ascolto_audio_b
     }
 }
 
-static void refine_session_close(refine_session_t *session, ascolto_live_turns_t *turns,
-                                 char **jsonl, char **md) {
+/* Leaves speech in the live queue so the worker flush, and therefore the last
+ * draft, happens during stop instead of before it. */
+static void refine_session_feed_burst(refine_session_t *session,
+                                      const ascolto_audio_buffer_t *audio, int samples) {
+    float silence[320] = {0};
+    if (samples > audio->num_samples) samples = audio->num_samples;
+    for (int position = 0; position < samples; position += 320) {
+        int count = samples - position;
+        if (count > 320) count = 320;
+        ascolto_live_runtime_feed(session->runtime, ASCOLTO_CHANNEL_SYS,
+                                  audio->samples + position, count);
+        ascolto_live_runtime_feed(session->runtime, ASCOLTO_CHANNEL_MIC, silence, count);
+    }
+}
+
+/* Returns how long the stop took, for the stop-drain bound. */
+static double refine_session_close(refine_session_t *session, ascolto_live_turns_t *turns,
+                                   char **jsonl, char **md) {
+    struct timespec started, ended;
+    clock_gettime(CLOCK_MONOTONIC, &started);
     ascolto_live_runtime_stop(session->runtime);
     session->runtime = NULL;
+    clock_gettime(CLOCK_MONOTONIC, &ended);
+    double elapsed = (double)(ended.tv_sec - started.tv_sec) +
+                     (double)(ended.tv_nsec - started.tv_nsec) / 1e9;
     ascolto_live_app_copy_live_state(&session->app, turns, NULL, 0, NULL, NULL);
     if (jsonl) *jsonl = read_file(session->jsonl_path);
     if (md) *md = read_file(session->md_path);
     pthread_mutex_destroy(&session->app.asr_lock);
     pthread_mutex_destroy(&session->app.live_lock);
+    return elapsed;
 }
 
 static bool turns_all_settled(const ascolto_live_turns_t *turns) {
@@ -285,6 +311,121 @@ static void check_refined_events(const char *jsonl, const ascolto_live_turns_t *
     check(listed_something, "a refined event lists the turns it replaced");
     check(drafts_first, "every corrected turn has an earlier draft event");
     check(final_stable, "a final turn is never named by a later window");
+}
+
+static int count_channel_events(const char *jsonl, const char *event, const char *channel) {
+    char line[8192];
+    size_t offset = 0;
+    int count = 0;
+    while (jsonl && next_line(jsonl, &offset, line, sizeof(line)))
+        if (strstr(line, event) && strstr(line, channel)) count++;
+    return count;
+}
+
+static int collect_channel_windows(const char *jsonl, const char *channel,
+                                   ascolto_live_window_t *out, int cap) {
+    char line[8192];
+    size_t offset = 0;
+    int count = 0;
+    while (jsonl && next_line(jsonl, &offset, line, sizeof(line))) {
+        if (!strstr(line, "\"event\":\"refined\"") || !strstr(line, channel)) continue;
+        const char *start = strstr(line, "\"window_start_s\":");
+        const char *end = strstr(line, "\"window_end_s\":");
+        if (!start || !end) continue;
+        if (out && count < cap) {
+            out[count].start_s = strtod(start + strlen("\"window_start_s\":"), NULL);
+            out[count].end_s = strtod(end + strlen("\"window_end_s\":"), NULL);
+        }
+        count++;
+    }
+    return count;
+}
+
+/* Coverage and backlog order come from the append-only JSONL itself: every
+ * draft is inside some window, and catch-up windows are contiguous. */
+static void check_slow_backlog(const char *jsonl, const ascolto_live_turns_t *turns) {
+    enum { WINDOWS = 128 };
+    ascolto_live_window_t windows[WINDOWS];
+    const char *sys = "\"channel\":\"SYS\"";
+    int window_count = collect_channel_windows(jsonl, sys, windows, WINDOWS);
+    int sys_turns = 0, uncovered = 0;
+    for (int position = 0; turns && position < turns->count; position++) {
+        const ascolto_live_turn_t *turn = &turns->turns[position];
+        if (turn->channel != ASCOLTO_CHANNEL_SYS) continue;
+        sys_turns++;
+        bool covered = false;
+        for (int index = 0; index < window_count && index < WINDOWS; index++)
+            if (windows[index].start_s <= turn->start_s + 0.001 &&
+                turn->end_s <= windows[index].end_s + 0.001)
+                covered = true;
+        if (!covered) uncovered++;
+    }
+    check(sys_turns > 0 && uncovered == 0, "every SYS turn is covered by a refinement window");
+
+    char line[8192];
+    size_t offset = 0;
+    double newest_end = 0, previous_catchup_end = -1;
+    bool have_catchup = false, contiguous = true, bounded = true;
+    int catchups = 0, refined_seen = 0;
+    while (jsonl && next_line(jsonl, &offset, line, sizeof(line))) {
+        if (strstr(line, "\"event\":\"live_translation\"") && strstr(line, sys)) {
+            const char *end = strstr(line, "\"end_s\":");
+            if (!end) continue;
+            double value = strtod(end + strlen("\"end_s\":"), NULL);
+            if (value > newest_end) newest_end = value;
+        } else if (strstr(line, "\"event\":\"refined\"") && strstr(line, sys)) {
+            const char *start = strstr(line, "\"window_start_s\":");
+            const char *end = strstr(line, "\"window_end_s\":");
+            if (!start || !end) continue;
+            double window_start = strtod(start + strlen("\"window_start_s\":"), NULL);
+            double window_end = strtod(end + strlen("\"window_end_s\":"), NULL);
+            /* The first window has no older backlog to catch up: drafts that
+               arrive during its decode can make it look like one. */
+            bool first = refined_seen == 0;
+            refined_seen++;
+            bool catchup = !first && newest_end > 0 &&
+                           window_end < newest_end - 0.001;
+            if (catchup) {
+                if (have_catchup && window_start > previous_catchup_end + 0.01)
+                    contiguous = false;
+                previous_catchup_end = window_end;
+                have_catchup = true;
+                catchups++;
+            } else if (!first && newest_end > 0 &&
+                       window_end < newest_end - (ASCOLTO_LIVE_REFINE_WINDOW_S + 5.0)) {
+                bounded = false;
+            }
+        }
+    }
+    check(contiguous, "catch-up windows are contiguous");
+    check(bounded, "a normal window stays within one window of the newest draft");
+    check(catchups > 0, "a slow refiner exercises catch-up windows");
+}
+
+static void check_stop_drain_events(const char *jsonl) {
+    int last_draft[2] = {-1, -1};
+    int line_index = 0;
+    char line[8192];
+    size_t offset = 0;
+    while (jsonl && next_line(jsonl, &offset, line, sizeof(line))) {
+        int channel = strstr(line, "\"channel\":\"MIC\"") ? 0 : 1;
+        if (strstr(line, "\"event\":\"live_translation\"")) last_draft[channel] = line_index;
+        line_index++;
+    }
+    int after[2] = {0, 0};
+    offset = 0;
+    line_index = 0;
+    while (jsonl && next_line(jsonl, &offset, line, sizeof(line))) {
+        if (strstr(line, "\"event\":\"refined\"")) {
+            int channel = strstr(line, "\"channel\":\"MIC\"") ? 0 : 1;
+            if (last_draft[channel] >= 0 && line_index > last_draft[channel]) after[channel]++;
+        }
+        line_index++;
+    }
+    /* The last draft is flushed by the stop: after it only the window already
+       in flight and one drain window per channel may complete. */
+    check(after[0] <= 2 && after[1] <= 2,
+          "stop drains at most one window per channel after its last draft");
 }
 
 static void test_refinement_with_fake(ascolto_whistle_t *whistle,
@@ -414,6 +555,74 @@ static void test_refinement_with_fake(ascolto_whistle_t *whistle,
     check(turns_all_settled(&baseline_turns), "without a refiner every turn is settled");
     check(delayed_drafts == baseline_drafts,
           "a slow refinement never costs a caption");
+}
+
+/* A slow refiner on more than a minute of speech: captions coalesce, catch-up
+ * covers every backlog turn, and the drain does not delay stop. */
+static void test_coalescing_queue(ascolto_whistle_t *whistle,
+                                  const ascolto_audio_buffer_t *audio) {
+    fake_refiner_t slow = {0};
+    slow.delay_us = 1500 * 1000;
+    /* Hold the first window long enough to build a real backlog. */
+    slow.stall_first_us = 10 * 1000 * 1000;
+    ascolto_live_refiner_t refiner = { fake_refine, &slow, "slow-refiner" };
+    refine_session_t session;
+    ascolto_live_turns_t turns = {0};
+    char *jsonl = NULL, *md = NULL;
+    if (!refine_session_open(&session, whistle, &refiner)) {
+        check(0, "coalescing runtime starts");
+        return;
+    }
+    const int repeats = 15; /* english_sample plus a quiet second per repeat */
+    refine_session_feed(&session, audio, repeats, false);
+    /* No new captions now: let the catch-up finish before stop. */
+    usleep(6 * 1000 * 1000);
+    refine_session_close(&session, &turns, &jsonl, &md);
+
+    check(jsonl != NULL, "coalescing run writes its JSONL");
+    if (!jsonl) return;
+    int drafts = count_channel_events(jsonl, "\"event\":\"live_translation\"",
+                                      "\"channel\":\"SYS\"");
+    check(drafts > 0, "the long run produces SYS drafts");
+    check(slow.calls < drafts, "a slow refiner coalesces several pauses into one window");
+    check_slow_backlog(jsonl, &turns);
+    free(jsonl);
+    free(md);
+}
+
+/* Stop with refinement still behind: at most one window per channel runs after
+ * its last draft and the join is bounded by the model delay. */
+static void test_stop_drain(ascolto_whistle_t *whistle,
+                            const ascolto_audio_buffer_t *audio) {
+    fake_refiner_t slow = {0};
+    slow.delay_us = 1500 * 1000;
+    ascolto_live_refiner_t refiner = { fake_refine, &slow, "slow-refiner" };
+    refine_session_t session;
+    ascolto_live_turns_t turns = {0};
+    char *jsonl = NULL, *md = NULL;
+    if (!refine_session_open(&session, whistle, &refiner)) {
+        check(0, "stop-drain runtime starts");
+        return;
+    }
+    refine_session_feed(&session, audio, 6, false);
+    /* Queue the last speech without waiting: its draft arrives during stop. */
+    refine_session_feed_burst(&session, audio, (int)(1.9 * ASCOLTO_SAMPLE_RATE));
+    double stop_s = refine_session_close(&session, &turns, &jsonl, &md);
+
+    check(stop_s <= 1.5 * 3.0 + 2.0, "stop joins the refinement within the bounded drain");
+    /* The last phrase is flushed by the stop itself, while a window is still in
+       flight: the drain must still correct it. */
+    const ascolto_live_turn_t *last_sys = NULL;
+    for (int index = 0; index < turns.count; index++)
+        if (turns.turns[index].channel == ASCOLTO_CHANNEL_SYS &&
+            (!last_sys || turns.turns[index].ordinal > last_sys->ordinal))
+            last_sys = &turns.turns[index];
+    check(last_sys && last_sys->state == ASCOLTO_LIVE_TURN_REFINED,
+          "the last phrase before stop is corrected by the drain");
+    check(jsonl != NULL, "stop-drain run writes its JSONL");
+    if (jsonl) check_stop_drain_events(jsonl);
+    free(jsonl);
+    free(md);
 }
 
 /* Opt-in smoke check against the installed turbo model and the real config
@@ -551,6 +760,8 @@ int main(void) {
 
     /* The same runtime with a fake refinement model in front of it. */
     test_refinement_with_fake(&whistle, &audio);
+    test_coalescing_queue(&whistle, &audio);
+    test_stop_drain(&whistle, &audio);
     test_real_turbo(&whistle, &audio);
     ascolto_audio_free(&audio);
 
