@@ -38,7 +38,7 @@ typedef struct {
     bool live_correction;           /* Refine live captions a few seconds later with Whisper turbo */
     char language[16];              /* "auto", "it", "en", "de", "fr", "es", "nl", "pl" */
     uint32_t mic_device_id;         /* 0 = system default input device */
-    uint32_t sys_device_id;         /* 0 = auto loopback/virtual device */
+    uint32_t sys_device_id;         /* macOS: always 0; SYS comes from the process tap */
     float diarizer_threshold;       /* Default 0.60 (0.72 high, 0.60 balanced, 0.48 conservative) */
     char output_dir[512];           /* Default ~/Documents/Ascolto */
     char config_path[512];          /* Default ~/.config/ascolto/config.json */

@@ -344,7 +344,7 @@ static void verifyAdvancedSettings(AscoltoSettingsWindow *controller, NSString *
 
 static void verifyTranscriptionSettings(AscoltoSettingsWindow *controller, NSString *directory,
                                        ascolto_local_models_snapshot_t *modelsPtr,
-                                       void (^setMenuFixtures)(NSMenu*, NSMenu*, NSMenu*, NSMenu*)) {
+                                       void (^setMenuFixtures)(NSMenu*, NSMenu*, NSMenu*)) {
     NSMenu *(^makeMenu)(NSString*, NSString*) = ^NSMenu*(NSString *title, NSString *itemTitle) {
         NSMenu *m = [[NSMenu alloc] initWithTitle:title];
         NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:itemTitle action:nil keyEquivalent:@""];
@@ -353,8 +353,7 @@ static void verifyTranscriptionSettings(AscoltoSettingsWindow *controller, NSStr
     if (setMenuFixtures) {
         setMenuFixtures(makeMenu(@"Language", @"Automatica"),
                         makeMenu(@"Speakers", @"Automatico"),
-                        makeMenu(@"Microphone", @"Predefinito di sistema"),
-                        makeMenu(@"Call audio", @"Predefinito di sistema"));
+                        makeMenu(@"Microphone", @"Predefinito di sistema"));
     }
 
     controller.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
@@ -371,9 +370,11 @@ static void verifyTranscriptionSettings(AscoltoSettingsWindow *controller, NSStr
     NSCAssert(containsLabel(page, @"Modello in uso") && containsLabel(page, @"Lingua delle call") &&
               containsLabel(page, @"Riconoscimento parlanti"),
               @"Transcription card holds model, language and speaker recognition");
-    NSCAssert(containsLabel(page, @"Microfono") && containsLabel(page, @"Audio della call") &&
+    NSCAssert(containsLabel(page, @"Microfono") &&
               containsLabel(page, @"Conserva l’audio dopo la trascrizione"),
-              @"Audio card holds microphone, call audio and audio retention");
+              @"Audio card holds microphone and audio retention");
+    NSCAssert(!containsLabel(page, @"Audio della call") && !viewWithIdentifier(page, @"sysMenu"),
+              @"macOS records call audio from the system tap; there is no call audio device picker");
 
     NSButton *changeBtn = (NSButton *)viewWithIdentifier(page, @"changeTranscriptionModel");
     NSCAssert(changeBtn != nil && changeBtn.action == NSSelectorFromString(@"openModelSheet:"),
@@ -487,7 +488,7 @@ static void verifyTranscriptionSettings(AscoltoSettingsWindow *controller, NSStr
     snprintf(modelsPtr->selected, sizeof(modelsPtr->selected), "whistle");
     modelsPtr->models[0].selected = YES;
     modelsPtr->models[3].selected = NO;
-    if (setMenuFixtures) setMenuFixtures(nil, nil, nil, nil);
+    if (setMenuFixtures) setMenuFixtures(nil, nil, nil);
     setenv("ASCOLTO_UI_LANGUAGE", "en", 1);
 }
 
@@ -1105,7 +1106,6 @@ int main(int argc, const char **argv) {
         __block NSMenu* languageMenuFixture = nil;
         __block NSMenu* speakersMenuFixture = nil;
         __block NSMenu* micMenuFixture = nil;
-        __block NSMenu* sysMenuFixture = nil;
         AscoltoSettingsWindow *controller = [[AscoltoSettingsWindow alloc] initWithOptions:^NSDictionary* {
             return @{@"localModelsFixture":[NSData dataWithBytes:&localModels length:sizeof(localModels)], @"config": @"/tmp/ascolto-settings-preview/config.json", @"output": @"~/Documents/Ascolto", @"automatic": @YES, @"saveAudio": @YES, @"liveCorrection": @YES, @"cloudRecap": @NO, @"tts": @NO, @"busy": @NO,
                      @"microphonePermission": @(microphonePermission), @"audioCapturePermission": @(audioPermission),
@@ -1135,8 +1135,7 @@ int main(int argc, const char **argv) {
                      },
                      @"languageMenu": languageMenuFixture ?: menu(@"Language"),
                      @"speakersMenu": speakersMenuFixture ?: menu(@"Speakers"),
-                     @"micMenu": micMenuFixture ?: menu(@"Microphone"),
-                     @"sysMenu": sysMenuFixture ?: menu(@"Call audio")};
+                     @"micMenu": micMenuFixture ?: menu(@"Microphone")};
         } target:target];
         NSCAssert([[controller valueForKey:@"category"] isEqual:@"Call"], @"The shared window opens on Call, not on Home");
         NSDictionary *profile = @{@"connected": @YES, @"model": @"fixture-model", @"models": @[@{@"id": @"fixture-model", @"name": @"Available model from provider"}], @"transcription_models":@[@{@"id":@"fixture-stt",@"name":@"Dedicated STT model from OpenRouter"}]};
@@ -1313,8 +1312,8 @@ int main(int argc, const char **argv) {
             microphonePermission = mic; audioPermission = audio;
             accessibilityPermission = ax; calendarPermission = calendar;
         });
-        verifyTranscriptionSettings(controller, directory, &localModels, ^(NSMenu* l, NSMenu* s, NSMenu* m, NSMenu* sys) {
-            languageMenuFixture = l; speakersMenuFixture = s; micMenuFixture = m; sysMenuFixture = sys;
+        verifyTranscriptionSettings(controller, directory, &localModels, ^(NSMenu* l, NSMenu* s, NSMenu* m) {
+            languageMenuFixture = l; speakersMenuFixture = s; micMenuFixture = m;
         });
         verifyAdvancedSettings(controller, directory,
             ^(NSDictionary *queue) { localQueueFixture = queue; },

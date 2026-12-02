@@ -35,7 +35,8 @@ null and unavailable word timing/probabilities are absent.
 The small `native_settings` table retains legacy values and the explicit
 OpenCode Go acknowledgment. `ascolto_db_setting_get/set()` allowlist app columns;
 `oauth_host_id` is generated once and read-only. Native devices retain their
-platform identifiers. Config adapters use explicit conversions and key/value
+platform identifiers, except macOS `sys_device_ref`, which is always `default`:
+`SYS` comes from the process tap and a legacy stored device ID is reset at load. Config adapters use explicit conversions and key/value
 lists; settings and Linux keywords commit in the caller's transaction.
 
 At recording start, `ascolto_storage_session()` commits the session and pending

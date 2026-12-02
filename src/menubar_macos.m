@@ -495,19 +495,6 @@ static NSString* menu_text(const char* text) {
         if (snapshot.config.mic_device_id == devs[i].device_id) di.state = NSControlStateValueOn;
         [micSub addItem:di];
     }
-    NSMenu* sysSub = [[NSMenu alloc] initWithTitle:@"Audio di sistema"];
-    NSMenuItem* autoSysItem = [self itemWithTitle:@"Automatic" action:@selector(onSelectSysDevice:) key:@""];
-    autoSysItem.tag = 0;
-    if (snapshot.config.sys_device_id == 0) autoSysItem.state = NSControlStateValueOn;
-    [sysSub addItem:autoSysItem];
-    [sysSub addItem:[NSMenuItem separatorItem]];
-    for (int i = 0; i < n_devs; i++) {
-        if (!devs[i].is_input) continue;
-        NSMenuItem* di = [self itemWithTitle:[NSString stringWithUTF8String:devs[i].device_name] action:@selector(onSelectSysDevice:) key:@""];
-        di.tag = (NSInteger)devs[i].device_id;
-        if (snapshot.config.sys_device_id == devs[i].device_id) di.state = NSControlStateValueOn;
-        [sysSub addItem:di];
-    }
     NSMenu* diarSub = [[NSMenu alloc] initWithTitle:@"Riconoscimento degli interlocutori"];
     struct { float val; const char* label; } presets[] = {
         {0.72f, "High sensitivity"}, {0.60f, "Balanced · recommended"}, {0.48f, "Conservative"}
@@ -518,7 +505,7 @@ static NSString* menu_text(const char* text) {
         if (fabsf(snapshot.config.diarizer_threshold - presets[i].val) < 0.04f) pi.state = NSControlStateValueOn;
         [diarSub addItem:pi];
     }
-    _settingsMenus = @{@"languageMenu": langMenu, @"micMenu": micSub, @"sysMenu": sysSub, @"speakersMenu": diarSub};
+    _settingsMenus = @{@"languageMenu": langMenu, @"micMenu": micSub, @"speakersMenu": diarSub};
 }
 
 - (void)onActivity:(id)sender { (void)sender; [self prepareSettings]; [_settingsWindow showActivity]; }
@@ -906,16 +893,7 @@ static NSString* menu_text(const char* text) {
     [self performSessionAction:^(ascolto_live_app_t* app) {
         ascolto_live_snapshot_t snapshot;
         ascolto_live_app_read_snapshot(app, &snapshot);
-        ascolto_live_app_set_devices(app, mic_id, snapshot.config.sys_device_id);
-    }];
-}
-
-- (void)onSelectSysDevice:(NSMenuItem*)sender {
-    uint32_t sys_id = (uint32_t)sender.tag;
-    [self performSessionAction:^(ascolto_live_app_t* app) {
-        ascolto_live_snapshot_t snapshot;
-        ascolto_live_app_read_snapshot(app, &snapshot);
-        ascolto_live_app_set_devices(app, snapshot.config.mic_device_id, sys_id);
+        ascolto_live_app_set_devices(app, mic_id, 0);
     }];
 }
 

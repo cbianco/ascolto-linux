@@ -2,6 +2,7 @@
 
 import json
 import os
+import sqlite3
 from pathlib import Path
 import re
 import subprocess
@@ -12,18 +13,25 @@ root = Path(__file__).resolve().parent.parent
 app = root / "bin/Ascolto.app/Contents/MacOS/Ascolto"
 
 with tempfile.TemporaryDirectory(prefix="ascolto-capture-") as directory:
-    for name, delay, inventory_delay, permission_delay, rounds, tap_subdevice in (
-        ("real-microphone", None, None, None, 3, None),
-        ("slow-device", "5000", None, None, 1, None),
-        ("slow-device-inventory", None, "5000", None, 1, None),
-        ("pending-permission", None, None, "10000", 1, None),
-        ("input-subdevice-tap", None, None, None, 1, "BuiltInMicrophoneDevice"),
+    # A stored legacy call audio device (any non-zero AudioDeviceID, here an
+    # arbitrary input id) once made SYS record an input instead of the tap.
+    for name, delay, inventory_delay, permission_delay, rounds, tap_subdevice, stored_sys in (
+        ("real-microphone", None, None, None, 3, None, None),
+        ("slow-device", "5000", None, None, 1, None, None),
+        ("slow-device-inventory", None, "5000", None, 1, None, None),
+        ("pending-permission", None, None, "10000", 1, None, None),
+        ("input-subdevice-tap", None, None, None, 1, "BuiltInMicrophoneDevice", None),
+        ("stored-input-as-system", None, None, None, 1, None, 90),
     ):
         case_directory = Path(directory) / name
         case_directory.mkdir()
         config = case_directory / "config.json"
-        config.write_text(json.dumps({"auto_trigger_mic": False, "save_audio": False,
-                                      "output_dir": directory, "language": "it"}))
+        settings = {"auto_trigger_mic": False, "save_audio": False,
+                    "output_dir": directory, "language": "it"}
+        if stored_sys:
+            settings["sys_device_id"] = stored_sys
+        config.write_text(json.dumps(settings))
+        plays_system_sound = bool(tap_subdevice or stored_sys)
         environment = os.environ.copy()
         environment.pop("ASCOLTO_CAPTURE_TEST_START_DELAY_MS", None)
         environment.pop("ASCOLTO_DEVICE_TEST_DELAY_MS", None)
@@ -42,7 +50,7 @@ with tempfile.TemporaryDirectory(prefix="ascolto-capture-") as directory:
             process = subprocess.Popen([str(app), "--config", str(config), "--capture-smoke-test"],
                                        cwd=root, env=environment, stdout=log, stderr=subprocess.STDOUT)
             player = None
-            if tap_subdevice:
+            if plays_system_sound:
                 # Play system audio inside the smoke-test capture window.
                 player = subprocess.Popen(
                     ["sh", "-c", "sleep 2; afplay /System/Library/Sounds/Submarine.aiff; "
@@ -94,3 +102,15 @@ with tempfile.TemporaryDirectory(prefix="ascolto-capture-") as directory:
                 raise SystemExit(f"System tap recorded no system audio: {peaks}")
             print(f"[{name}] system tap peak max={max(peaks):.5f}")
             print(f"[{name}] {layout[-1]}")
+        if stored_sys:
+            diagnostics = (case_directory / "diagnostics.log").read_text()
+            if "sys tap layout" not in diagnostics:
+                raise SystemExit("A stored call audio device bypassed the system tap")
+            peaks = [float(value) for value in re.findall(r"sys tap peak=([0-9.]+)", diagnostics)]
+            if not peaks or max(peaks) < 0.05:
+                raise SystemExit(f"System tap recorded no system audio: {peaks}")
+            with sqlite3.connect(case_directory / "ascolto.sqlite3") as database:
+                stored = database.execute("SELECT sys_device_ref FROM app_settings").fetchone()[0]
+            if stored != "default":
+                raise SystemExit(f"Stored call audio device was not reset: {stored}")
+            print(f"[{name}] system tap peak max={max(peaks):.5f}, sys_device_ref={stored}")

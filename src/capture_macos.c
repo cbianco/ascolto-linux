@@ -66,7 +66,6 @@ typedef struct {
 struct ascolto_macos_capture_s {
     ascolto_live_app_t* app;
     aq_stream_t mic_stream;
-    aq_stream_t sys_aq_stream;
     ca_sys_tap_t sys_tap;
 
     pthread_mutex_t stream_lock;
@@ -721,7 +720,6 @@ static void* capture_monitor_thread_fn(void* arg) {
             pthread_mutex_lock(&app->lock);
             ascolto_app_state_t st = app->state;
             uint32_t cfg_mic = app->config.mic_device_id;
-            uint32_t cfg_sys = app->config.sys_device_id;
             uint64_t generation = app->session_generation;
             pthread_mutex_unlock(&app->lock);
 
@@ -743,7 +741,7 @@ static void* capture_monitor_thread_fn(void* arg) {
             pthread_mutex_unlock(&app->lock);
             if (st == ASCOLTO_STATE_RECORDING && permissions_ready && generation == observed_generation &&
                 generation != cap->suspended_generation && !cap->stop_requested) {
-                if (!cap->mic_stream.running && !cap->sys_tap.running && !cap->sys_aq_stream.running) ring_reset(cap);
+                if (!cap->mic_stream.running && !cap->sys_tap.running) ring_reset(cap);
                 AVAuthorizationStatus authorization = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
                 /* Both producers share host timestamps; MIC can start before the SYS tap. */
                 if (authorization == AVAuthorizationStatusAuthorized && !cap->mic_stream.running) {
@@ -751,19 +749,13 @@ static void* capture_monitor_thread_fn(void* arg) {
                     int rc = start_aq_stream(&cap->mic_stream, app, cap, ASCOLTO_CHANNEL_MIC, (AudioDeviceID)cfg_mic);
                     fprintf(stderr, "[capture] Microphone start result: %d\n", rc);
                 }
-                if (cfg_sys == 0) {
-                    if (!cap->sys_tap.running) {
-                        start_ca_sys_tap(&cap->sys_tap, app, cap);
-                    }
-                } else {
-                    if (!cap->sys_aq_stream.running) {
-                        start_aq_stream(&cap->sys_aq_stream, app, cap, ASCOLTO_CHANNEL_SYS, (AudioDeviceID)cfg_sys);
-                    }
+                /* SYS always comes from the process tap (docs/MACOS.md rule 1). */
+                if (!cap->sys_tap.running) {
+                    start_ca_sys_tap(&cap->sys_tap, app, cap);
                 }
             } else if (st != ASCOLTO_STATE_RECORDING && st != ASCOLTO_STATE_STOPPING) {
-                bool was_running = (cap->mic_stream.running || cap->sys_aq_stream.running || cap->sys_tap.running);
+                bool was_running = (cap->mic_stream.running || cap->sys_tap.running);
                 if (cap->mic_stream.running) stop_aq_stream(&cap->mic_stream);
-                if (cap->sys_aq_stream.running) stop_aq_stream(&cap->sys_aq_stream);
                 if (cap->sys_tap.running) stop_ca_sys_tap(&cap->sys_tap);
                 if (was_running) ring_reset(cap);
             }
@@ -774,7 +766,6 @@ static void* capture_monitor_thread_fn(void* arg) {
 
         pthread_mutex_lock(&cap->stream_lock);
         stop_aq_stream(&cap->mic_stream);
-        stop_aq_stream(&cap->sys_aq_stream);
         stop_ca_sys_tap(&cap->sys_tap);
         pthread_mutex_unlock(&cap->stream_lock);
     }
@@ -867,7 +858,6 @@ void ascolto_macos_capture_finish_session(ascolto_macos_capture_t* cap, uint64_t
     }
     cap->suspended_generation = generation;
     stop_aq_stream(&cap->mic_stream);
-    stop_aq_stream(&cap->sys_aq_stream);
     stop_ca_sys_tap(&cap->sys_tap);
     pthread_mutex_unlock(&cap->stream_lock);
     pthread_mutex_lock(&cap->ring_lock);

@@ -54,7 +54,6 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"Resume local transcription": @"Riprendi trascrizione locale",
             @"Auto-detect picks the language of each turn. Language packs are managed by macOS.": @"L’auto-detect sceglie la lingua di ogni turno. I pacchetti lingua sono gestiti da macOS.",
             @"Live panel": @"Pannello live",
-            @"Call audio": @"Audio della call",
             @"Keeps a stereo copy of each call. The transcript stays even without audio.": @"Salva una copia stereo di ogni call. Il testo resta anche senza audio.",
             @"Keep call audio after transcription": @"Conserva l’audio dopo la trascrizione",
             @"Keep audio after transcription": @"Conserva l’audio dopo la trascrizione",

@@ -784,16 +784,6 @@ static NSString* live_correction_note(const ascolto_local_models_snapshot_t* sna
     y = [self transcriptionRow:ASTR(@"Microphone") note:nil detail:NULL control:micPopup in:card2 y:y];
     [self rowRuleIn:card2 y:y];
 
-    NSPopUpButton* sysPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 196, 28) pullsDown:NO];
-    sysPopup.menu = [values[@"sysMenu"] copy];
-    sysPopup.menu.delegate = self;
-    sysPopup.identifier = @"sysMenu";
-    sysPopup.accessibilityLabel = ASTR(@"Call audio");
-    for (NSMenuItem* item in sysPopup.itemArray) if (item.state == NSControlStateValueOn) [sysPopup selectItem:item];
-    [_nativePopups addObject:sysPopup];
-    y = [self transcriptionRow:ASTR(@"Call audio") note:nil detail:NULL control:sysPopup in:card2 y:y];
-    [self rowRuleIn:card2 y:y];
-
     NSSwitch* saveAudio = [[NSSwitch alloc] initWithFrame:NSZeroRect];
     saveAudio.state = [values[@"saveAudio"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
     saveAudio.target = _actionTarget;
