@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <AVFoundation/AVFoundation.h>
 #include "ascolto/macos_control.h"
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -172,6 +173,20 @@ int main(void) {
         NSArray *arguments = encoded ? [NSJSONSerialization JSONObjectWithData:encoded options:0 error:NULL] : nil;
         if (![arguments containsObject:[NSString stringWithUTF8String:archive_path]] || ![arguments containsObject:@"--tts"] ||
             access(archive_path, R_OK) || !access(mic_path, F_OK) || !access(sys_path, F_OK)) failures++;
+        /* Each side of the call is also kept as its own playable mono file. */
+        NSString *folder = [[NSString stringWithUTF8String:archive_path] stringByDeletingLastPathComponent];
+        for (NSString *name in @[@"microphone.m4a", @"call.m4a"]) {
+            NSString *path = [folder stringByAppendingPathComponent:name];
+            AVAudioFile *channel = [[AVAudioFile alloc] initForReading:[NSURL fileURLWithPath:path] error:NULL];
+            struct stat info;
+            if (!channel || channel.fileFormat.channelCount != 1 || channel.length < 14000 ||
+                stat(path.fileSystemRepresentation, &info) || (info.st_mode & 0777) != 0600) {
+                fprintf(stderr, "missing or invalid separate channel archive %s\n", name.UTF8String);
+                failures++;
+            }
+        }
+        if (!access([[folder stringByAppendingPathComponent:@"microphone.m4a.partial.m4a"] fileSystemRepresentation], F_OK) ||
+            !access([[folder stringByAppendingPathComponent:@"call.m4a.partial.m4a"] fileSystemRepresentation], F_OK)) failures++;
         unsetenv("ASCOLTO_TEST_RECAP_ARGS");
         ascolto_live_app_free(app);
         free(app);
