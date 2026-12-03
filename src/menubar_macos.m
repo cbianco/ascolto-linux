@@ -13,6 +13,7 @@
 #import "strings.h"
 #import "onboarding.h"
 #import "ready_notifier.h"
+#import "macos/image_capture.h"
 #include "ascolto/ai_settings.h"
 #include "ascolto/deferred.h"
 
@@ -71,6 +72,7 @@ static NSString* menu_text(const char* text) {
 @property (nonatomic, strong) AscoltoSettingsWindow* settingsWindow;
 /* Says when a call recorded in this run is transcribed and its audio kept. */
 @property (nonatomic, strong) AscoltoReadyNotifier* readyNotifier;
+@property (nonatomic, strong) AscoltoImageCapture* imageCapture;
 @property (nonatomic, assign) int64_t readyRecordingSession;
 @property (nonatomic, strong) AscoltoLivePanel* livePanel;
 @property (nonatomic, strong) AscoltoOnboardingController* onboarding;
@@ -193,6 +195,35 @@ static NSString* menu_text(const char* text) {
             [self.readyNotifier watchSession:queue.session_id];
     }
     [self.readyNotifier poll];
+    [self observeImages:snapshot];
+}
+
+/* Screenshots and clipboard images made during the call join its transcript. */
+- (void)observeImages:(const ascolto_live_snapshot_t*)snapshot {
+    if (!self.imageCapture) {
+        NSString* config = menu_text(snapshot->config.config_path);
+        if (!config.length) return;
+        self.imageCapture = [[AscoltoImageCapture alloc] initWithConfigPath:config];
+        self.imageCapture.added = ^(int64_t sessionID, AscoltoCapturedImage* image, BOOL notify) {
+            if (!notify) return;
+            AscoltoLoadCallReadiness(config, sessionID, ^(NSString* state, NSString* title) {
+                (void)state;
+                AscoltoPostImageNotification(sessionID, title, image.source, nil, image.date);
+            });
+        };
+    }
+    BOOL active = snapshot->state == ASCOLTO_STATE_RECORDING || snapshot->state == ASCOLTO_STATE_PAUSED;
+    BOOL paused = snapshot->session_paused || snapshot->state == ASCOLTO_STATE_PAUSED;
+    NSDate* started = nil;
+    if (active && snapshot->session_start_s > 0) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        double elapsed = MAX(0.0, (double)now.tv_sec + (double)now.tv_nsec / 1e9 - snapshot->session_start_s);
+        started = [NSDate dateWithTimeIntervalSinceNow:-elapsed];
+    }
+    [self.imageCapture updateSession:active ? snapshot->database_session : 0 started:started paused:paused
+                         screenshots:snapshot->config.image_screenshots clipboard:snapshot->config.image_clipboard
+                              notify:snapshot->config.image_notifications];
 }
 
 - (void)refreshDeviceInventory {
@@ -573,6 +604,9 @@ static NSString* menu_text(const char* text) {
             values[@"automatic"] = @(snapshot.config.auto_trigger_mic);
             values[@"saveAudio"] = @(snapshot.config.save_audio);
             values[@"liveCorrection"] = @(snapshot.config.live_correction);
+            values[@"imageScreenshots"] = @(snapshot.config.image_screenshots);
+            values[@"imageClipboard"] = @(snapshot.config.image_clipboard);
+            values[@"imageNotifications"] = @(snapshot.config.image_notifications);
             values[@"cloudRecap"] = @(snapshot.config.cloud_recap);
             values[@"tts"] = @(snapshot.config.recap_tts);
             values[@"busy"] = @(owner.sessionTransitionPending || owner.terminationPending);
@@ -872,6 +906,19 @@ static NSString* menu_text(const char* text) {
         ascolto_live_app_set_save_audio(app, !snapshot.config.save_audio);
     }];
 }
+
+- (void)toggleImageOption:(ascolto_image_option_t)option {
+    [self performSessionAction:^(ascolto_live_app_t* app) {
+        ascolto_live_snapshot_t snapshot;
+        ascolto_live_app_read_snapshot(app, &snapshot);
+        bool current = option == ASCOLTO_IMAGE_SCREENSHOTS ? snapshot.config.image_screenshots
+            : option == ASCOLTO_IMAGE_CLIPBOARD ? snapshot.config.image_clipboard : snapshot.config.image_notifications;
+        ascolto_live_app_set_image_option(app, option, !current);
+    }];
+}
+- (void)onToggleImageScreenshots:(id)sender { (void)sender; [self toggleImageOption:ASCOLTO_IMAGE_SCREENSHOTS]; }
+- (void)onToggleImageClipboard:(id)sender { (void)sender; [self toggleImageOption:ASCOLTO_IMAGE_CLIPBOARD]; }
+- (void)onToggleImageNotifications:(id)sender { (void)sender; [self toggleImageOption:ASCOLTO_IMAGE_NOTIFICATIONS]; }
 
 - (void)onToggleLiveCorrection:(id)sender {
     (void)sender;

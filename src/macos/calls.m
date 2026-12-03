@@ -4,12 +4,24 @@
 #import "history.h"
 #import "player.h"
 #import "live_panel.h"
+#import "image_capture.h"
+#import <Quartz/Quartz.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include "ascolto.h"
 #include "ascolto/ai_settings.h"
 #include "ascolto/retranscribe.h"
 
+/* The transcript tab's drop handling, implemented by the controller. */
+@protocol AscoltoTranscriptDrop <NSObject>
+- (NSDragOperation)transcriptDraggingUpdated:(id<NSDraggingInfo>)info;
+- (void)transcriptDraggingExited;
+- (BOOL)transcriptPerformDrag:(id<NSDraggingInfo>)info;
+@end
+
 /* Top-left origin so the list starts at the top of the scroll area. */
 @interface AscoltoCallsDocument : NSView
+/* The transcript tab receives image drops through its document. */
+@property (nonatomic, weak) id<AscoltoTranscriptDrop> dropTarget;
 @end
 /* A borderless button that reads as a link: the pointer becomes a hand. */
 @interface AscoltoFileLink : NSButton
@@ -23,7 +35,19 @@
 
 @implementation AscoltoCallsDocument
 - (BOOL)isFlipped { return YES; }
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)info { return [self draggingUpdated:info]; }
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)info {
+    return self.dropTarget ? [self.dropTarget transcriptDraggingUpdated:info] : NSDragOperationNone;
+}
+- (void)draggingExited:(id<NSDraggingInfo>)info {
+    (void)info;
+    [self.dropTarget transcriptDraggingExited];
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)info {
+    return [self.dropTarget transcriptPerformDrag:info];
+}
 @end
+
 
 @interface AscoltoCallsBackground : NSView
 @end
@@ -623,6 +647,9 @@ static NSString* ascolto_summary_heading(NSString* heading) {
  * its accent bar; VoiceOver hears the same state instead of a colour. */
 @interface AscoltoTurnView : AscoltoFillView
 @property (nonatomic, strong) AscoltoFillView* accentBar;
+/* The words, replaced by an editor while the turn is corrected. */
+@property (nonatomic, weak) NSTextField* bodyField;
+@property (nonatomic, copy) NSMenu* (^contextMenu)(void);
 @property (nonatomic, assign) NSInteger turnIndex;
 @property (nonatomic, assign) int64_t startMS;
 @property (nonatomic, assign, getter=isCurrent) BOOL current;
@@ -636,7 +663,13 @@ static NSString* ascolto_summary_heading(NSString* heading) {
     self.accentBar.hidden = !current;
     self.accessibilityValue = current ? ASTR(@"Playing now") : nil;
 }
+- (NSMenu*)menuForEvent:(NSEvent*)event {
+    NSMenu* menu = self.contextMenu ? self.contextMenu() : nil;
+    return menu ?: [super menuForEvent:event];
+}
 @end
+
+#include "calls_media_views.inc"
 
 /* Timeline: speaker segments above the track, elapsed progress and the thumb.
  * Clicking or dragging seeks, like the control it looks like. */
@@ -1002,7 +1035,20 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 
 @end
 
-@interface AscoltoCallsViewController () <NSTextFieldDelegate, NSGestureRecognizerDelegate>
+@interface AscoltoCallsViewController () <NSTextFieldDelegate, NSTextViewDelegate, NSGestureRecognizerDelegate, QLPreviewPanelDataSource, AscoltoTranscriptDrop>
+@property (nonatomic, strong) NSStackView* transcriptStack;
+@property (nonatomic, strong) NSURL* previewURL;
+@property (nonatomic, strong) NSView* confirmationOverlay;
+@property (nonatomic, copy) void (^confirmationHandler)(void);
+@property (nonatomic, strong) NSView* dropPlaceholder;
+@property (nonatomic, weak) NSView* dropPlaceholderRow;
+@property (nonatomic, strong) id pasteMonitor;
+@property (nonatomic, strong) NSTextView* turnEditor;
+@property (nonatomic, assign) NSInteger editingTurnIndex;
+@property (nonatomic, copy) NSArray<AscoltoTurnEdit*>* historySteps;
+@property (nonatomic, strong) AscoltoCallTurn* historyTurn;
+@property (nonatomic, strong) NSPopover* historyPopover;
+@property (nonatomic, assign) NSInteger speakerTurnIndex;
 @property (nonatomic, strong) NSView* listPage;
 @property (nonatomic, strong) NSStackView* listStack;
 @property (nonatomic, strong) NSTextField* search;
@@ -1135,6 +1181,9 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     self.view = [[AscoltoCallsBackground alloc] initWithFrame:NSMakeRect(0, 0, 800, 700)];
     [self buildInterface];
     [self buildFormatters];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(callImagesChanged:)
+                                               name:AscoltoCallImagesChangedNotification object:nil];
+    [self installPasteMonitor];
     return self;
 }
 
@@ -1975,6 +2024,14 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         [stack addArrangedSubview:headingRow];
         [stack.widthAnchor constraintEqualToAnchor:headingRow.widthAnchor].active = YES;
         NSView* previous = headingRow;
+        if (owner.detail.recapStale && !owner.summaryRunning) {
+            NSTextField* stale = [AscoltoTheme label:ASTR(@"The transcript was corrected after this summary.")
+                                                font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
+            stale.identifier = @"recapStale";
+            [stack setCustomSpacing:8 afterView:previous];
+            [stack addArrangedSubview:stale];
+            previous = stale;
+        }
         if (owner.summaryRunning) {
             NSProgressIndicator* progress = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0, 0, 16, 16)];
             progress.style = NSProgressIndicatorStyleSpinning;
@@ -2059,9 +2116,13 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
             [rule.heightAnchor constraintEqualToConstant:1].active = YES;
             previous = rule;
         }
+        self.transcriptStack = stack;
+        /* Images sit between the turns at their offset, like chat messages. */
+        NSUInteger nextImage = 0;
         if (turns.count) {
             for (NSUInteger index = 0; index < rows.count; index++) {
                 AscoltoTurnView* row = rows[index];
+                previous = [self appendImagesUpTo:row.startMS from:&nextImage toStack:stack after:previous editable:YES];
                 /* The board puts the first turn close under the header rule. */
                 if (previous) [stack setCustomSpacing:index ? 6 : 10 afterView:previous];
                 [stack addArrangedSubview:row];
@@ -2075,6 +2136,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
             if (previous) [stack setCustomSpacing:18 afterView:previous];
             previous = [self detailLabel:text toStack:stack font:[AscoltoTheme bodyFont] color:AscoltoTheme.ink];
         }
+        previous = [self appendImagesUpTo:INT64_MAX from:&nextImage toStack:stack after:previous editable:YES];
         [self appendCloudTranscriptToStack:stack after:previous];
     }];
     card.identifier = @"transcriptTab";
@@ -2085,6 +2147,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         clip.postsBoundsChangedNotifications = YES;
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(transcriptClipChanged:)
                                                    name:NSViewBoundsDidChangeNotification object:clip];
+        [self acceptImageDropsIn:self.transcriptScroll];
     }
     [self highlightCurrentTurn];
     return card;
@@ -2108,6 +2171,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(transcriptClipChanged:)
                                                    name:NSViewBoundsDidChangeNotification object:clip];
     }
+    if (self.transcriptScroll) [self acceptImageDropsIn:self.transcriptScroll];
     self.liveTranscriptSignature = [self liveTranscriptSignatureFor:[self liveTurnsFromSnapshot]];
     return card;
 }
@@ -2124,7 +2188,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 /* A turn corrected in place keeps its ID, so the identity covers the text of
  * every turn: a changed phrase redraws the rows, an unchanged one does not. */
 - (NSString*)liveTranscriptSignatureFor:(NSArray<AscoltoLiveTurn*>*)liveTurns {
-    NSMutableString* signature = [NSMutableString string];
+    NSMutableString* signature = [NSMutableString stringWithFormat:@"images:%lu\n", (unsigned long)self.detail.images.count];
     for (AscoltoLiveTurn* turn in liveTurns)
         [signature appendFormat:@"%ld:%lu|%d:%d|%@|%@\n", (long)turn.channel,
                                    (unsigned long)turn.ordinal, turn.refined, turn.settled,
@@ -2157,20 +2221,27 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         NSTextField* note = [self detailLabel:ASTR(@"The live transcript appears here as people speak.")
                                         toStack:stack font:[AscoltoTheme bodyFont] color:AscoltoTheme.muted];
         note.identifier = @"liveTranscriptNote";
+        self.transcriptStack = stack;
+        NSUInteger nextImage = 0;
+        [self appendImagesUpTo:INT64_MAX from:&nextImage toStack:stack after:note editable:YES];
         return;
     }
     NSDictionary<NSString*, NSNumber*>* slots = [self speakerSlotsForTurns:turns];
     NSView* previous = nil;
+    NSUInteger nextImage = 0;
+    self.transcriptStack = stack;
     for (NSUInteger index = 0; index < turns.count; index++) {
         NSString* label = turns[index].speakerLabel ?: @"";
         NSInteger slot = slots[label] ? slots[label].integerValue : 0;
         AscoltoTurnView* row = [self transcriptTurn:turns[index] slot:slot index:(NSInteger)index live:YES];
         row.identifier = [NSString stringWithFormat:@"liveTurnRow:%lu", (unsigned long)index];
+        previous = [self appendImagesUpTo:turns[index].startMS from:&nextImage toStack:stack after:previous editable:YES];
         if (previous) [stack setCustomSpacing:index ? 6 : 10 afterView:previous];
         [stack addArrangedSubview:row];
         [stack.widthAnchor constraintEqualToAnchor:row.widthAnchor].active = YES;
         previous = row;
     }
+    [self appendImagesUpTo:INT64_MAX from:&nextImage toStack:stack after:previous editable:YES];
 }
 
 /* Only changed live turns redraw the rows: the header and its actions stay. */
@@ -2544,6 +2615,14 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
                                       font:[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular]
                                      color:AscoltoTheme.muted];
     time.translatesAutoresizingMaskIntoConstraints = NO;
+    /* A corrected turn says so beside its time; hovering says who and when. */
+    NSTextField* mark = nil;
+    if (!live && turn.corrected) {
+        mark = [AscoltoTheme label:ASTR(@"corrected") font:[NSFont systemFontOfSize:11 weight:NSFontWeightMedium] color:AscoltoTheme.muted];
+        mark.identifier = [NSString stringWithFormat:@"turnCorrected:%ld", (long)index];
+        mark.toolTip = [self lastEditText:turn];
+        mark.translatesAutoresizingMaskIntoConstraints = NO;
+    }
     /* Italiano reads the translation; a turn the live translation never reached
      * keeps its original words instead of going blank. */
     NSString* translation = turn.translation;
@@ -2554,11 +2633,19 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
        place keeps the label colour. */
     BOOL sourceBody = !(self.translationMode == 2 && translation.length);
     NSColor* bodyColor = live && turn.draft && sourceBody ? NSColor.controlAccentColor : AscoltoTheme.ink;
+    /* A translation of words corrected since reads dimmed, with the reason. */
+    BOOL staleTranslation = turn.translationStale && translation.length;
+    if (staleTranslation && !sourceBody) bodyColor = [AscoltoTheme.muted colorWithAlphaComponent:0.7];
     NSTextField* body = [AscoltoTheme label:bodyText font:[AscoltoTheme bodyFont] color:bodyColor];
+    body.identifier = [NSString stringWithFormat:@"turnBody:%ld", (long)index];
     body.maximumNumberOfLines = 0;
     body.selectable = YES;
     body.translatesAutoresizingMaskIntoConstraints = NO;
+    if (staleTranslation && !sourceBody) body.toolTip = ASTR(@"Translated from the text before the correction");
+    if (live) body.toolTip = ASTR(@"You can correct the transcript when the call ends");
+    row.bodyField = body;
     for (NSView* view in @[avatar, speaker, time, body]) [row addSubview:view];
+    if (mark) [row addSubview:mark];
     NSMutableArray<NSLayoutConstraint*>* constraints = [NSMutableArray arrayWithArray:@[
         [accent.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:1],
         [accent.topAnchor constraintEqualToAnchor:row.topAnchor constant:6],
@@ -2570,14 +2657,21 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         [speaker.centerYAnchor constraintEqualToAnchor:avatar.centerYAnchor],
         [time.leadingAnchor constraintEqualToAnchor:speaker.trailingAnchor constant:10],
         [time.centerYAnchor constraintEqualToAnchor:speaker.centerYAnchor],
-        [time.trailingAnchor constraintLessThanOrEqualToAnchor:row.trailingAnchor constant:-14],
+        [(mark ?: time).trailingAnchor constraintLessThanOrEqualToAnchor:row.trailingAnchor constant:-14],
         [body.leadingAnchor constraintEqualToAnchor:speaker.leadingAnchor],
         [body.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-14],
         [body.topAnchor constraintEqualToAnchor:avatar.bottomAnchor constant:4],
     ]];
+    if (mark) {
+        [constraints addObjectsFromArray:@[
+            [mark.leadingAnchor constraintEqualToAnchor:time.trailingAnchor constant:8],
+            [mark.centerYAnchor constraintEqualToAnchor:time.centerYAnchor],
+        ]];
+    }
     if (twoLanguages) {
         NSTextField* italian = [AscoltoTheme label:translation font:[NSFont systemFontOfSize:13 weight:NSFontWeightRegular]
-                                              color:AscoltoTheme.muted];
+                                              color:staleTranslation ? [AscoltoTheme.muted colorWithAlphaComponent:0.55] : AscoltoTheme.muted];
+        if (staleTranslation) italian.toolTip = ASTR(@"Translated from the text before the correction");
         italian.identifier = [NSString stringWithFormat:@"turnTranslation:%ld", (long)index];
         italian.maximumNumberOfLines = 0;
         italian.selectable = YES;
@@ -2596,6 +2690,20 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     NSClickGestureRecognizer* click = [[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(turnClicked:)];
     click.delegate = self;
     [row addGestureRecognizer:click];
+    if (!live && turn.utteranceID) {
+        /* A double-click on the words corrects them; the single click waits
+           for it, so editing never starts playback. */
+        NSClickGestureRecognizer* twice = [[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(turnDoubleClicked:)];
+        twice.numberOfClicksRequired = 2;
+        twice.delegate = self;
+        [row addGestureRecognizer:twice];
+        __weak AscoltoCallsViewController* weakSelf = self;
+        __weak AscoltoTurnView* weakRow = row;
+        row.contextMenu = ^NSMenu* {
+            AscoltoTurnView* strongRow = weakRow;
+            return strongRow ? [weakSelf contextMenuForTurnRow:strongRow] : nil;
+        };
+    }
     return row;
 }
 
@@ -2986,8 +3094,15 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 /* A button inside a turn (the speaker name) keeps its own click: the row's
  * recognizer would otherwise also fire on it, seek, play and close the editor
  * the button just opened. The words still seek. */
+- (BOOL)gestureRecognizer:(NSGestureRecognizer*)recognizer shouldRequireFailureOfGestureRecognizer:(NSGestureRecognizer*)other {
+    return [recognizer isKindOfClass:NSClickGestureRecognizer.class] && [other isKindOfClass:NSClickGestureRecognizer.class] &&
+           ((NSClickGestureRecognizer*)recognizer).numberOfClicksRequired == 1 &&
+           ((NSClickGestureRecognizer*)other).numberOfClicksRequired == 2 && recognizer.view == other.view;
+}
+
 - (BOOL)gestureRecognizer:(NSGestureRecognizer*)recognizer shouldAttemptToRecognizeWithEvent:(NSEvent*)event {
     NSView* row = recognizer.view;
+    if (self.turnEditor && [self.turnEditor isDescendantOf:row]) return NO;
     if (![row isKindOfClass:AscoltoTurnView.class] || !row.superview) return YES;
     NSPoint point = [row.superview convertPoint:event.locationInWindow fromView:nil];
     for (NSView* hit = [row hitTest:point]; hit && hit != row; hit = hit.superview)
@@ -3612,6 +3727,57 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     if (index < 0 || index >= (NSInteger)self.detail.turns.count) return;
     AscoltoCallTurn* turn = self.detail.turns[(NSUInteger)index];
     [self beginSpeakerRenameForLabel:turn.speakerLabel channel:turn.channel from:sender];
+    self.speakerTurnIndex = [self turnsEditable] && turn.utteranceID ? index : -1;
+    if (self.speakerTurnIndex >= 0) [self addTurnMoveSectionForTurn:turn];
+}
+
+/* Opened from one turn, the editor also moves just that turn: to another
+ * speaker of its channel or to a new one. */
+- (void)addTurnMoveSectionForTurn:(AscoltoCallTurn*)turn {
+    AscoltoFillView* card = (AscoltoFillView*)self.speakerEditor;
+    if (!card) return;
+    NSTextField* label = [AscoltoTheme label:ASTR(@"Only this turn →")
+        font:[NSFont systemFontOfSize:11 weight:NSFontWeightRegular] color:AscoltoTheme.muted];
+    label.identifier = @"speakerMoveLabel";
+    NSMutableArray<NSView*>* pills = [NSMutableArray array];
+    NSMutableArray<NSString*>* labels = [[self otherSpeakersForTurn:turn] mutableCopy];
+    [labels addObject:@""];
+    for (NSString* other in labels) {
+        NSString* title = other.length ? AscoltoSpeakerName(other) : ASTR(@"New speaker");
+        AscoltoButton* pill = [AscoltoButton title:title style:AscoltoButtonStylePlain target:self action:@selector(moveTurnToSpeaker:)];
+        pill.identifier = [@"turnMove:" stringByAppendingString:other];
+        pill.tag = self.speakerTurnIndex;
+        pill.layer.cornerRadius = 13;
+        [pill.heightAnchor constraintEqualToConstant:26].active = YES;
+        [pills addObject:pill];
+        if (pills.count >= 4) break;
+    }
+    NSStackView* row = [NSStackView stackViewWithViews:pills];
+    row.identifier = @"speakerMoveRow";
+    row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    row.spacing = 6;
+    NSStackView* section = [NSStackView stackViewWithViews:@[label, row]];
+    section.orientation = NSUserInterfaceLayoutOrientationVertical;
+    section.alignment = NSLayoutAttributeLeading;
+    section.spacing = 6;
+    section.translatesAutoresizingMaskIntoConstraints = NO;
+    /* The card grows downward from its top edge to make room. */
+    NSRect frame = card.frame;
+    frame.size.height += 52;
+    frame.origin.y -= 52;
+    if (frame.origin.y < 4) frame.origin.y = 4;
+    card.frame = frame;
+    for (NSView* view in card.subviews) {
+        if (view.translatesAutoresizingMaskIntoConstraints) continue;
+    }
+    [card addSubview:section];
+    NSView* hint = nil;
+    for (NSView* view in card.subviews) if ([view.identifier isEqual:@"speakerRenameHint"]) hint = view;
+    [NSLayoutConstraint activateConstraints:@[
+        [section.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:12],
+        [section.trailingAnchor constraintLessThanOrEqualToAnchor:card.trailingAnchor constant:-12],
+        [section.topAnchor constraintEqualToAnchor:(hint ?: card).bottomAnchor constant:hint ? 10 : 12],
+    ]];
 }
 
 - (void)beginParticipantRename:(NSButton*)sender {
@@ -4636,6 +4802,14 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     body.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightRegular];
     body.textColor = AscoltoTheme.muted;
     body.stringValue = ASTR(@"The new transcription joins the queue. The previous one and the original audio are kept. This choice does not change the model for future calls.");
+    /* Corrections stay with the version they were made on. */
+    NSInteger corrections = self.selected.sessionID == sessionID ? self.detail.correctionCount : 0;
+    if (corrections > 0) {
+        body.identifier = @"retranscribeBody";
+        body.stringValue = [NSString stringWithFormat:@"%@ %@", body.stringValue,
+            [NSString stringWithFormat:ASTR(@"Your %ld corrections stay in the current version; the new one starts from the model's text."), (long)corrections]];
+        body.frame = NSMakeRect(28, 52, 432, 70);
+    }
     body.cell.wraps = YES;
     body.cell.usesSingleLineMode = NO;
     [content addSubview:body];
@@ -5177,5 +5351,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     if (panel) [panel.sheetParent endSheet:panel];
     self.importSummarySheet = nil;
 }
+
+#include "calls_transcript_edits.inc"
 
 @end

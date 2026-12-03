@@ -608,6 +608,17 @@ void ascolto_live_app_set_live_correction(ascolto_live_app_t* app, bool enabled)
     pthread_mutex_unlock(&app->lock);
 }
 
+void ascolto_live_app_set_image_option(ascolto_live_app_t* app, ascolto_image_option_t option, bool enabled) {
+    if (!app) return;
+    pthread_mutex_lock(&app->lock);
+    ascolto_config_t previous = app->config;
+    if (option == ASCOLTO_IMAGE_SCREENSHOTS) app->config.image_screenshots = enabled;
+    else if (option == ASCOLTO_IMAGE_CLIPBOARD) app->config.image_clipboard = enabled;
+    else app->config.image_notifications = enabled;
+    save_preferences_unlocked(app, &previous);
+    pthread_mutex_unlock(&app->lock);
+}
+
 void ascolto_live_app_copy_live_state(ascolto_live_app_t* app, ascolto_live_turns_t* turns,
                                       char* status, size_t status_cap, bool* active,
                                       bool* language_missing) {

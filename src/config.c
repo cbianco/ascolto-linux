@@ -26,6 +26,9 @@ void ascolto_config_init_defaults(ascolto_config_t *cfg) {
   cfg->save_audio = true;
   cfg->live_translation = false;
   cfg->live_correction = true;
+  cfg->image_screenshots = true;
+  cfg->image_clipboard = true;
+  cfg->image_notifications = true;
   snprintf(cfg->recap_python, sizeof(cfg->recap_python), "python3");
   snprintf(cfg->language, sizeof(cfg->language), "auto");
   cfg->mic_device_id = 0;
@@ -75,6 +78,12 @@ int ascolto_config_load(ascolto_config_t *cfg, const char *override) {
   if (!ascolto_storage_get(db, "live_correction", value, sizeof(value))) {
     cfg->live_correction = atoi(value) != 0;
   }
+  if (!ascolto_storage_get(db, "image_screenshots", value, sizeof(value)))
+    cfg->image_screenshots = atoi(value) != 0;
+  if (!ascolto_storage_get(db, "image_clipboard", value, sizeof(value)))
+    cfg->image_clipboard = atoi(value) != 0;
+  if (!ascolto_storage_get(db, "image_notifications", value, sizeof(value)))
+    cfg->image_notifications = atoi(value) != 0;
   /* UI v2 removed the legacy cloud switches. Loading a configuration written
    * by an earlier build retires both preferences, so no upload can continue
    * with no switch left to stop it; spoken recap is not carried over. Other
@@ -130,6 +139,9 @@ int ascolto_config_save(const ascolto_config_t *cfg, const char *override) {
       {"save_audio", cfg->save_audio ? "1" : "0"},
       {"live_translation", cfg->live_translation ? "1" : "0"},
       {"live_correction", cfg->live_correction ? "1" : "0"},
+      {"image_screenshots", cfg->image_screenshots ? "1" : "0"},
+      {"image_clipboard", cfg->image_clipboard ? "1" : "0"},
+      {"image_notifications", cfg->image_notifications ? "1" : "0"},
       {"cloud_recap", cfg->cloud_recap ? "1" : "0"},
       {"recap_tts", cfg->recap_tts ? "1" : "0"},
       {"transcription_language", cfg->language},

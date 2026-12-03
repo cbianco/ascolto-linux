@@ -50,7 +50,38 @@
 /* A live turn whose source text is still a changeable draft: rendered in the
  * accent colour until it settles or is refined. */
 @property (nonatomic, assign) BOOL draft;
+/* The archive row, for manual corrections; 0 for cloud and live turns. */
+@property (nonatomic, assign) int64_t utteranceID;
+/* The text or speaker differs from what the model produced. */
+@property (nonatomic, assign) BOOL corrected;
+/* The text was corrected, so a live translation describes the old words. */
+@property (nonatomic, assign) BOOL translationStale;
+/* Latest correction: "user" or a model id, and when; nil without one. */
+@property (nonatomic, copy) NSString* lastEditAuthor;
+@property (nonatomic, strong) NSDate* lastEditDate;
 @end
+
+/* One image of the call (screenshot, clipboard or dropped), at its offset on
+ * the recording timeline. */
+@interface AscoltoCallImage : NSObject
+@property (nonatomic, assign) int64_t imageID;
+@property (nonatomic, copy) NSString* path;
+@property (nonatomic, assign) int64_t offsetMS;
+@property (nonatomic, copy) NSString* source;
+@end
+
+/* One step of a turn's correction history, oldest first. The first step is
+ * the model's own value, authored by the version's model. */
+@interface AscoltoTurnEdit : NSObject
+@property (nonatomic, copy) NSString* field;
+@property (nonatomic, copy) NSString* value;
+@property (nonatomic, copy) NSString* author;
+@property (nonatomic, strong) NSDate* date;
+@end
+
+/* A turn's history, read off the UI thread. */
+void AscoltoLoadTurnHistory(NSString* configPath, int64_t utteranceID, NSString* modelID,
+                            void (^completion)(NSArray<AscoltoTurnEdit*>* edits));
 
 /* Runs the query on a private serial queue and calls back on the main queue. */
 void AscoltoLoadRecentCalls(NSString* configPath, NSInteger limit, void (^completion)(NSArray<AscoltoCallRecord*>* calls));
@@ -123,6 +154,13 @@ void AscoltoLoadRecentCalls(NSString* configPath, NSInteger limit, void (^comple
    the archive happens there, never on the main thread while rendering. */
 @property (nonatomic, copy) NSDictionary<NSString*, NSString*>* readableArtifacts;
 @property (nonatomic, copy) NSString* cloudResultModel;
+/* Images of the call whose copy still exists, in offset order. They belong to
+ * the call, so every transcript version shows them. */
+@property (nonatomic, copy) NSArray<AscoltoCallImage*>* images;
+/* Turns of the shown version the user corrected. */
+@property (nonatomic, assign) NSInteger correctionCount;
+/* A correction of the shown version is newer than the summary. */
+@property (nonatomic, assign) BOOL recapStale;
 @end
 
 void AscoltoLoadCallDetail(NSString* configPath, int64_t sessionID, void (^completion)(AscoltoCallDetail* detail));
@@ -155,3 +193,19 @@ NSString* AscoltoSpeakerName(NSString* label);
 void AscoltoRenameSpeaker(NSString* configPath, int64_t sessionID, NSString* channel,
                           NSString* label, NSString* name,
                           void (^completion)(BOOL saved));
+
+/* Manual corrections, off the UI thread, recorded with author "user". An empty
+ * text is refused. A nil or empty label moves the turn to a new speaker on its
+ * channel, whose label comes back in createdLabel. */
+void AscoltoCorrectTurnText(NSString* configPath, int64_t utteranceID, NSString* text,
+                            void (^completion)(BOOL saved));
+void AscoltoMoveTurnSpeaker(NSString* configPath, int64_t utteranceID, NSString* label,
+                            void (^completion)(BOOL saved, NSString* createdLabel));
+
+/* Call images, off the UI thread. Add copies the file into the call's
+ * Screenshots/ folder; captured is nil when unknown. */
+void AscoltoAddCallImage(NSString* configPath, int64_t sessionID, NSString* path, int64_t offsetMS,
+                         NSString* source, NSDate* captured, void (^completion)(int64_t imageID));
+void AscoltoMoveCallImage(NSString* configPath, int64_t imageID, int64_t offsetMS,
+                          void (^completion)(BOOL saved));
+void AscoltoRemoveCallImage(NSString* configPath, int64_t imageID, void (^completion)(BOOL removed));

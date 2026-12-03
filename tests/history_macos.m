@@ -11,6 +11,8 @@
 #import "../src/macos/live_panel.h"
 #import "../src/macos/onboarding.h"
 #import "../src/macos/ready_notifier.h"
+#import "../src/macos/image_capture.h"
+#include <objc/message.h>
 #include <AudioToolbox/AudioToolbox.h>
 #include <ImageIO/ImageIO.h>
 #include <assert.h>
@@ -197,7 +199,9 @@ static void insert_utterance(sqlite3 *db, int64_t session, int64_t speaker,
 static int scalar(sqlite3 *db, const char *query) {
   sqlite3_stmt *statement = NULL;
   assert(sqlite3_prepare_v2(db, query, -1, &statement, NULL) == SQLITE_OK);
-  assert(sqlite3_step(statement) == SQLITE_ROW);
+  int step = sqlite3_step(statement);
+  if (step != SQLITE_ROW) fprintf(stderr, "scalar failed (%d %s): %s\n", step, sqlite3_errmsg(db), query);
+  assert(step == SQLITE_ROW);
   int value = sqlite3_column_int(statement, 0);
   sqlite3_finalize(statement);
   return value;
@@ -900,6 +904,306 @@ static void test_detail_file_links(void) {
   assert([opened isEqual:transcript]);
   window.contentViewController = nil;
   printf("Detail file links passed\n");
+}
+
+static void write_png(NSString *path, NSColor *colour) {
+  NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:320 pixelsHigh:200
+      bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace
+      bytesPerRow:0 bitsPerPixel:0];
+  [NSGraphicsContext saveGraphicsState];
+  NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:bitmap];
+  [colour setFill];
+  NSRectFill(NSMakeRect(0, 0, 320, 200));
+  [NSGraphicsContext restoreGraphicsState];
+  assert([[bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES]);
+}
+
+static void save_preview(NSWindow *window, NSString *name) {
+  NSView *content = window.contentView;
+  [content layoutSubtreeIfNeeded];
+  NSBitmapImageRep *bitmap = [content bitmapImageRepForCachingDisplayInRect:content.bounds];
+  [content cacheDisplayInRect:content.bounds toBitmapImageRep:bitmap];
+  NSData *png = [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+  [NSFileManager.defaultManager createDirectoryAtPath:@"build/history-previews" withIntermediateDirectories:YES
+                                           attributes:nil error:NULL];
+  assert([png writeToFile:[@"build/history-previews" stringByAppendingPathComponent:name] atomically:YES]);
+}
+
+static int64_t db_value(const char *directory, NSString *query) {
+  sqlite3 *db = open_database(directory);
+  sqlite3_busy_timeout(db, 2000);
+  int64_t value = scalar(db, query.UTF8String);
+  sqlite3_close(db);
+  return value;
+}
+
+static void wait_for(BOOL (^condition)(void)) {
+  NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:5];
+  while (!condition() && limit.timeIntervalSinceNow > 0) pump_run_loop(0.05);
+  assert(condition());
+}
+
+/* A fake image source the capture drives like Spotlight or the clipboard. */
+@interface FakeImageSource : NSObject <AscoltoImageSource>
+@property (nonatomic, assign) BOOL running;
+@end
+@implementation FakeImageSource
+@synthesize found = _found;
+- (void)start { self.running = YES; }
+- (void)stop { self.running = NO; }
+- (void)emit:(NSDate *)date name:(NSString *)name {
+  AscoltoCapturedImage *image = [AscoltoCapturedImage new];
+  image.path = name;
+  image.date = date;
+  image.source = @"screenshot";
+  if (self.found) self.found(image);
+}
+@end
+
+/* Automatic capture adds only images made inside the call and outside its
+ * pauses, keeps screenshots for the tail after the end, and honours the
+ * switches read at call start. */
+static void test_image_capture_window(void) {
+  AscoltoImageCapture *capture = [[AscoltoImageCapture alloc] initWithConfigPath:@"/nonexistent/config.json"];
+  FakeImageSource *shots = [FakeImageSource new];
+  FakeImageSource *clips = [FakeImageSource new];
+  capture.screenshots = shots;
+  capture.clipboard = clips;
+  capture.tail = 0.3;
+  NSMutableArray<NSString *> *added = [NSMutableArray array];
+  NSMutableArray<NSNumber *> *offsets = [NSMutableArray array];
+  __block NSInteger notified = 0;
+  capture.add = ^(int64_t session, AscoltoCapturedImage *image, int64_t offset, void (^done)(BOOL)) {
+    assert(session == 7);
+    [added addObject:image.path];
+    [offsets addObject:@(offset)];
+    done(YES);
+  };
+  capture.added = ^(int64_t session, AscoltoCapturedImage *image, BOOL notify) {
+    (void)session; (void)image;
+    if (notify) notified++;
+  };
+  NSDate *start = [NSDate dateWithTimeIntervalSinceNow:-60];
+  [capture updateSession:7 started:start paused:NO screenshots:YES clipboard:YES notify:YES];
+  assert(shots.running && clips.running);
+  [shots emit:[start dateByAddingTimeInterval:-5] name:@"before"];
+  [shots emit:[start dateByAddingTimeInterval:30] name:@"inside"];
+  [capture updateSession:7 started:start paused:YES screenshots:YES clipboard:YES notify:YES];
+  [shots emit:[NSDate date] name:@"paused"];
+  pump_run_loop(0.05);
+  [capture updateSession:7 started:start paused:NO screenshots:YES clipboard:YES notify:YES];
+  [clips emit:[NSDate date] name:@"after-pause"];
+  [capture updateSession:0 started:nil paused:NO screenshots:YES clipboard:YES notify:YES];
+  /* The clipboard stops with the call, screenshots wait for the tail. */
+  assert(shots.running && !clips.running);
+  [shots emit:[NSDate dateWithTimeIntervalSinceNow:-0.5] name:@"late-indexed"];
+  [shots emit:[NSDate dateWithTimeIntervalSinceNow:5] name:@"after-end"];
+  pump_run_loop(0.5);
+  assert(!shots.running);
+  assert(([added isEqual:@[@"inside", @"after-pause", @"late-indexed"]]));
+  assert(llabs(offsets[0].longLongValue - 30000) < 5);
+  assert(notified == 3);
+  /* Switches off: nothing runs, and notifications follow their own switch. */
+  [capture updateSession:8 started:[NSDate date] paused:NO screenshots:NO clipboard:NO notify:NO];
+  assert(!shots.running && !clips.running);
+  [capture updateSession:0 started:nil paused:NO screenshots:NO clipboard:NO notify:NO];
+  printf("Image capture: only images inside the call and outside pauses, a tail for late screenshots, switches read at start PASS\n");
+}
+
+/* Images join the transcript between turns, open in Quick Look, are removed
+ * after a confirmation, dropped from the Finder, pasted and moved; turns are
+ * corrected in place, moved to another speaker and restored from history. */
+static void test_images_and_corrections(void) {
+  [NSApplication sharedApplication];
+  char directoryBuffer[] = "/tmp/ascolto-images-ui-XXXXXX";
+  assert(mkdtemp(directoryBuffer));
+  const char *directory = directoryBuffer;
+  char config[600];
+  snprintf(config, sizeof(config), "%s/config.json", directory);
+  ascolto_db_t *store = NULL;
+  assert(!ascolto_storage_open(config, &store));
+  ascolto_db_close(store);
+  NSString *root = @(directory);
+  NSString *folder = [root stringByAppendingPathComponent:@"call"];
+  assert([NSFileManager.defaultManager createDirectoryAtPath:[folder stringByAppendingPathComponent:@"Data"]
+                                 withIntermediateDirectories:YES attributes:nil error:NULL]);
+  NSString *md = [folder stringByAppendingPathComponent:@"transcript.md"];
+  NSString *jsonl = [folder stringByAppendingPathComponent:@"Data/transcript.jsonl"];
+  write_text(md.fileSystemRepresentation, "# Call transcript\n");
+  write_text(jsonl.fileSystemRepresentation, "{}\n");
+  NSString *original = [root stringByAppendingPathComponent:@"Screenshot one.png"];
+  write_png(original, NSColor.systemTealColor);
+  NSString *later = [root stringByAppendingPathComponent:@"Whiteboard.png"];
+  write_png(later, NSColor.systemOrangeColor);
+  NSString *movie = [root stringByAppendingPathComponent:@"Clip.mov"];
+  write_text(movie.fileSystemRepresentation, "not a movie");
+
+  sqlite3 *db = open_database(directory);
+  int64_t now = ascolto_db_now_ms();
+  int64_t started = now - 3600000;
+  int64_t call = insert_session(db, "Images review", started, started + 600000, NULL);
+  set_job(db, call, "completed", 100, 100);
+  int64_t one = insert_speaker(db, call, "SPEAKER_1");
+  insert_speaker(db, call, "SPEAKER_2");
+  insert_utterance(db, call, one, 10000, 15000, "Here is the dashbord");
+  insert_utterance(db, call, one, 60000, 65000, "And the second slide");
+  insert_artifact(db, call, "transcript_md", md.fileSystemRepresentation, "ready");
+  insert_artifact(db, call, "transcript_jsonl", jsonl.fileSystemRepresentation, "ready");
+  /* A summary written before any correction. */
+  NSString *recap = [folder stringByAppendingPathComponent:@"recap.md"];
+  write_text(recap.fileSystemRepresentation, "## Summary\nShort.\n");
+  insert_artifact(db, call, "recap_md", recap.fileSystemRepresentation, "ready");
+  sqlite3_close(db);
+  NSString *configPath = @(config);
+  int64_t first = 0;
+  assert(!ascolto_storage_image_add(config, call, original.fileSystemRepresentation, 30000, "screenshot", 0, &first));
+
+  AscoltoCallsViewController *calls = [AscoltoCallsViewController new];
+  calls.snapshot = ^NSDictionary * { return @{@"configPath": configPath}; };
+  __block NSString *previewed = nil;
+  calls.previewImageHandler = ^(NSString *path) { previewed = path; };
+  NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1080, 720)
+      styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+  window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+  window.contentViewController = calls;
+  [calls reload];
+  pump_run_loop(0.4);
+  [calls openSession:call];
+  pump_run_loop(0.4);
+  NSView *container = [calls valueForKey:@"detailContainer"];
+  click_tab(container, @"detailTabTranscript");
+  pump_run_loop(0.4);
+
+  /* The screenshot sits between the two turns. */
+  NSStackView *stack = [calls valueForKey:@"transcriptStack"];
+  assert(stack);
+  NSMutableArray<NSString *> *order = [NSMutableArray array];
+  for (NSView *view in stack.arrangedSubviews)
+    if ([view.identifier hasPrefix:@"turnRow:"] || [view.identifier hasPrefix:@"imageRow:"]) [order addObject:view.identifier];
+  NSString *imageID = [NSString stringWithFormat:@"imageRow:%lld", (long long)first];
+  assert(([order isEqual:@[@"turnRow:0", imageID, @"turnRow:1"]]));
+  NSView *imageRow = view_with_identifier(container, imageID);
+  pump_run_loop(0.4);
+  save_preview(window, @"call-detail-transcript-image.png");
+  ((void (*)(id, SEL))objc_msgSend)(imageRow, NSSelectorFromString(@"openImage"));
+  assert([previewed hasSuffix:@"Screenshots/Screenshot one.png"]);
+
+  /* Remove asks first; Cancel keeps it, Rimuovi deletes only the copy. */
+  NSButton *remove = (NSButton *)view_with_identifier(container, [NSString stringWithFormat:@"imageRemove:%lld", (long long)first]);
+  [remove performClick:nil];
+  NSView *host = window.contentView;
+  assert(view_with_identifier(host, @"imageRemoveConfirmation"));
+  save_preview(window, @"call-detail-image-remove.png");
+  [(NSButton *)view_with_identifier(host, @"imageRemoveConfirmationCancel") performClick:nil];
+  assert(!view_with_identifier(host, @"imageRemoveConfirmation"));
+  assert(db_value(directory, @"SELECT count(*) FROM call_images") == 1);
+  [(NSButton *)view_with_identifier(container, [NSString stringWithFormat:@"imageRemove:%lld", (long long)first]) performClick:nil];
+  [(NSButton *)view_with_identifier(host, @"imageRemoveConfirmationConfirm") performClick:nil];
+  wait_for(^BOOL { return db_value(directory, @"SELECT count(*) FROM call_images") == 0; });
+  assert([NSFileManager.defaultManager fileExistsAtPath:original]);
+  assert(![NSFileManager.defaultManager fileExistsAtPath:[folder stringByAppendingPathComponent:@"Screenshots/Screenshot one.png"]]);
+
+  /* A Finder drop: an image taken during the call goes to its own time, one
+     from outside the call to the drop point, and a video is refused. */
+  NSDate *during = [NSDate dateWithTimeIntervalSince1970:(started + 62000) / 1000.0];
+  [NSFileManager.defaultManager setAttributes:@{NSFileCreationDate: during} ofItemAtPath:original error:NULL];
+  [NSFileManager.defaultManager setAttributes:@{NSFileCreationDate: [NSDate dateWithTimeIntervalSince1970:1000]}
+                                 ofItemAtPath:later error:NULL];
+  NSArray<NSURL *> *urls = @[[NSURL fileURLWithPath:original], [NSURL fileURLWithPath:later], [NSURL fileURLWithPath:movie]];
+  BOOL (*add)(id, SEL, id, int64_t, id) = (BOOL (*)(id, SEL, id, int64_t, id))objc_msgSend;
+  assert(add(calls, NSSelectorFromString(@"addImageFiles:dropOffset:source:"), urls, 10000, @"dropped"));
+  wait_for(^BOOL { return db_value(directory, @"SELECT count(*) FROM call_images") == 2; });
+  pump_run_loop(0.4);
+  int64_t whiteboard = db_value(directory, @"SELECT id FROM call_images WHERE path LIKE '%Whiteboard.png'");
+  assert(db_value(directory, [NSString stringWithFormat:@"SELECT offset_ms FROM call_images WHERE id=%lld", (long long)whiteboard]) == 10000);
+  int64_t dropped = db_value(directory, @"SELECT offset_ms FROM call_images WHERE path LIKE '%Screenshot one%'");
+  /* Spotlight may not have indexed the fixture: its file date still counts. */
+  assert(dropped == 62000);
+  assert(view_has_text(container, @"Video e altri file non si possono aggiungere, solo immagini."));
+
+  /* Moving an image puts it before the turn it was dropped on. */
+  ((void (*)(id, SEL, int64_t, int64_t))objc_msgSend)(calls, NSSelectorFromString(@"moveImage:to:"), whiteboard, 60000);
+  wait_for(^BOOL { return db_value(directory, [NSString stringWithFormat:@"SELECT offset_ms FROM call_images WHERE id=%lld", (long long)whiteboard]) == 60000; });
+  pump_run_loop(0.4);
+  stack = [calls valueForKey:@"transcriptStack"];
+  NSView *secondTurn = view_with_identifier(stack, @"turnRow:1");
+  ((void (*)(id, SEL, id))objc_msgSend)(calls, NSSelectorFromString(@"showDropPlaceholderBefore:"), secondTurn);
+  assert(view_with_identifier(stack, @"imageDropPlaceholder"));
+  save_preview(window, @"call-detail-image-drop-placeholder.png");
+  ((void (*)(id, SEL))objc_msgSend)(calls, NSSelectorFromString(@"endTranscriptDrop"));
+  assert(!view_with_identifier(stack, @"imageDropPlaceholder"));
+
+  /* ⌘V pastes the clipboard image; with no copy time and no player it goes
+     to the start. */
+  NSPasteboard *pasteboard = [NSPasteboard pasteboardWithUniqueName];
+  [pasteboard clearContents];
+  [pasteboard setData:[NSData dataWithContentsOfFile:later] forType:NSPasteboardTypePNG];
+  assert([calls pasteImageFromPasteboard:pasteboard]);
+  wait_for(^BOOL { return db_value(directory, @"SELECT count(*) FROM call_images WHERE source='pasted'") == 1; });
+  [pasteboard releaseGlobally];
+  NSString *markdown = [NSString stringWithContentsOfFile:md encoding:NSUTF8StringEncoding error:NULL];
+  assert([markdown containsString:@"](<Screenshots/Whiteboard.png>)"]);
+
+  /* Correcting a turn: double-click opens the editor, Return saves. */
+  pump_run_loop(0.4);
+  ((void (*)(id, SEL, NSInteger, NSPoint))objc_msgSend)(calls, NSSelectorFromString(@"beginEditingTurnAtIndex:atPoint:"), 0, NSZeroPoint);
+  NSTextView *editor = [calls valueForKey:@"turnEditor"];
+  assert(editor && [editor.string isEqual:@"Here is the dashbord"]);
+  save_preview(window, @"call-detail-turn-editing.png");
+  editor.string = @"Here is the dashboard";
+  [editor doCommandBySelector:@selector(insertNewline:)];
+  assert(![calls valueForKey:@"turnEditor"]);
+  wait_for(^BOOL { return db_value(directory, @"SELECT count(*) FROM utterances WHERE text='Here is the dashboard'") == 1; });
+  pump_run_loop(0.5);
+  assert(view_with_identifier(container, @"turnCorrected:0"));
+  NSTextField *mark = (NSTextField *)view_with_identifier(container, @"turnCorrected:0");
+  assert([mark.stringValue isEqual:@"corretto"] && [mark.toolTip hasPrefix:@"Ultima modifica: Tu"]);
+  save_preview(window, @"call-detail-turn-corrected.png");
+  /* Escape leaves the archive alone. */
+  ((void (*)(id, SEL, NSInteger, NSPoint))objc_msgSend)(calls, NSSelectorFromString(@"beginEditingTurnAtIndex:atPoint:"), 1, NSZeroPoint);
+  editor = [calls valueForKey:@"turnEditor"];
+  editor.string = @"Discarded";
+  [editor doCommandBySelector:@selector(cancelOperation:)];
+  pump_run_loop(0.3);
+  assert(db_value(directory, @"SELECT count(*) FROM utterances WHERE text='Discarded'") == 0);
+
+  /* The context menu offers Correggi, Sposta a parlante, Cronologia and
+     Ripristina originale; a new speaker separates the turn. */
+  NSView *row = view_with_identifier(container, @"turnRow:0");
+  NSMenu *menu = [row menuForEvent:[NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:NSZeroPoint
+      modifierFlags:0 timestamp:0 windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]];
+  NSArray *titles = [menu.itemArray valueForKey:@"title"];
+  assert([titles containsObject:@"Correggi"] && [titles containsObject:@"Sposta a parlante"] &&
+         [titles containsObject:@"Cronologia…"] && [titles containsObject:@"Ripristina originale"]);
+  NSMenu *speakers = [menu itemWithTitle:@"Sposta a parlante"].submenu;
+  assert([speakers itemWithTitle:@"Parlante 2"] && [speakers itemWithTitle:@"Nuovo parlante"]);
+  NSMenuItem *fresh = [speakers itemWithTitle:@"Nuovo parlante"];
+  [NSApp sendAction:fresh.action to:fresh.target from:fresh];
+  wait_for(^BOOL { return db_value(directory, [NSString stringWithFormat:@"SELECT count(*) FROM speakers WHERE session_id=%lld", (long long)call]) == 3; });
+  assert(db_value(directory, @"SELECT count(*) FROM utterance_edits WHERE field='speaker' AND after_value='SPEAKER_3'") == 1);
+
+  /* History lists the model's text first; Ripristina originale restores text
+     and speaker as new steps. */
+  __block NSArray<AscoltoTurnEdit *> *history = nil;
+  int64_t turn = db_value(directory, @"SELECT id FROM utterances WHERE start_ms=10000");
+  AscoltoLoadTurnHistory(configPath, turn, @"whistle", ^(NSArray<AscoltoTurnEdit *> *edits) { history = edits; });
+  wait_for(^BOOL { return history != nil; });
+  assert(history.count == 4 && [history[0].value isEqual:@"Here is the dashbord"] && [history[0].author isEqual:@"whistle"]);
+  pump_run_loop(0.4);
+  row = view_with_identifier(container, @"turnRow:0");
+  menu = [row menuForEvent:[NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:NSZeroPoint
+      modifierFlags:0 timestamp:0 windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]];
+  NSMenuItem *restore = [menu itemWithTitle:@"Ripristina originale"];
+  [NSApp sendAction:restore.action to:restore.target from:restore];
+  wait_for(^BOOL { return db_value(directory, @"SELECT count(*) FROM utterance_edits") == 4; });
+  assert(db_value(directory, @"SELECT count(*) FROM utterances WHERE text='Here is the dashbord'") == 1);
+
+  /* The summary says it predates the corrections. */
+  click_tab(container, @"detailTabSummary");
+  pump_run_loop(0.3);
+  assert(view_with_identifier(container, @"recapStale"));
+  window.contentViewController = nil;
+  printf("Images and corrections: thumbnails between turns, Quick Look, confirmed removal, Finder drop by time, move, paste, in-place correction, speaker move, history restore and stale summary PASS; build/history-previews/call-detail-{transcript-image,image-remove,image-drop-placeholder,turn-editing,turn-corrected}.png written\n");
 }
 
 static void write_detail_preview(AscoltoSettingsWindow *mainWindow, NSWindow *window,
@@ -3058,7 +3362,7 @@ static BOOL row_recognizer_attempts(AscoltoCallsViewController *calls, NSWindow 
                                     NSView *target) {
   NSView *row = target;
   while (row && ![row isKindOfClass:NSClassFromString(@"AscoltoTurnView")]) row = row.superview;
-  assert(row && row.gestureRecognizers.count == 1);
+  assert(row && row.gestureRecognizers.count >= 1);
   NSGestureRecognizer *recognizer = row.gestureRecognizers.firstObject;
   assert(recognizer.delegate == (id)calls);
   NSPoint point = [target convertPoint:NSMakePoint(NSMidX(target.bounds), NSMidY(target.bounds)) toView:nil];
@@ -3136,15 +3440,24 @@ static void verify_speaker_rename(AscoltoSettingsWindow *mainWindow,
   assert(columnLabels.count == 4);
   assert([columnColours[[columnLabels indexOfObject:@"Luca"]] isEqual:colours[0]]);
   assert(speaker_utterance_rows(directory, session, @"Luca") == 2);
-  /* The generated transcript is republished from the renamed rows: the durable
-     export request moved with the edit, in the same transaction. */
+  /* The generated transcript is republished from the renamed rows at once:
+     the Markdown names the new speaker and no export request is left. */
   {
     sqlite3 *db = open_database(directory);
     sqlite3_busy_timeout(db, 2000);
     char query[200];
-    snprintf(query, sizeof(query), "SELECT revision FROM export_outbox WHERE session_id=%lld",
+    snprintf(query, sizeof(query), "SELECT count(*) FROM export_outbox WHERE session_id=%lld",
              (long long)session);
-    assert(scalar(db, query) > 0);
+    assert(scalar(db, query) == 0);
+    sqlite3_stmt *statement = NULL;
+    snprintf(query, sizeof(query), "SELECT path FROM artifacts WHERE session_id=%lld AND kind='transcript_md'",
+             (long long)session);
+    assert(sqlite3_prepare_v2(db, query, -1, &statement, NULL) == SQLITE_OK);
+    assert(sqlite3_step(statement) == SQLITE_ROW);
+    NSString *markdown = [NSString stringWithContentsOfFile:@((const char *)sqlite3_column_text(statement, 0))
+                                                   encoding:NSUTF8StringEncoding error:NULL];
+    sqlite3_finalize(statement);
+    assert([markdown containsString:@"Luca"]);
     sqlite3_close(db);
   }
 
@@ -4945,6 +5258,8 @@ int main(int argc, const char **argv) {
     test_call_readiness();
     test_transcript_versions();
     test_detail_file_links();
+    test_images_and_corrections();
+    test_image_capture_window();
     puts("Transcript versions: a retranscribed call opens on its newest completed "
          "version and the menu switches back to the first transcription PASS");
     puts("Call readiness: the card reads In attesa di trascrizione, Trascrizione 42% and "

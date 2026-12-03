@@ -32,6 +32,12 @@ static sqlite3* open_history_database(NSString* config) {
     return db;
 }
 
+@implementation AscoltoCallImage
+@end
+
+@implementation AscoltoTurnEdit
+@end
+
 @implementation AscoltoCallTurn
 @end
 
@@ -510,7 +516,11 @@ static void load_detail(NSString* config, int64_t sessionID, int64_t wantedVersi
         detail.speakerChannels = channels;
         NSMutableArray<AscoltoCallTurn*>* turns = [NSMutableArray array];
         if (sqlite3_prepare_v2(db,
-            "SELECT coalesce(sp.label,u.channel),u.start_ms,u.end_ms,u.text,u.channel"
+            "SELECT coalesce(sp.label,u.channel),u.start_ms,u.end_ms,u.text,u.channel,u.id,"
+            " (SELECT e.before_value FROM utterance_edits e WHERE e.utterance_id=u.id AND e.field='text' ORDER BY e.id LIMIT 1),"
+            " (SELECT e.before_value FROM utterance_edits e WHERE e.utterance_id=u.id AND e.field='speaker' ORDER BY e.id LIMIT 1),"
+            " (SELECT e.author FROM utterance_edits e WHERE e.utterance_id=u.id ORDER BY e.id DESC LIMIT 1),"
+            " (SELECT e.at_ms FROM utterance_edits e WHERE e.utterance_id=u.id ORDER BY e.id DESC LIMIT 1)"
             " FROM utterances u LEFT JOIN speakers sp ON sp.id=u.speaker_id"
             " WHERE u.session_id=?1 ORDER BY u.start_ms,u.id", -1, &statement, NULL) == SQLITE_OK) {
             sqlite3_bind_int64(statement, 1, (sqlite3_int64)detail.shownSessionID);
@@ -525,6 +535,15 @@ static void load_detail(NSString* config, int64_t sessionID, int64_t wantedVersi
                 turn.text = text;
                 NSString* channel = column(statement, 4) ?: @"";
                 turn.others = [channel caseInsensitiveCompare:@"SYS"] == NSOrderedSame;
+                turn.utteranceID = sqlite3_column_int64(statement, 5);
+                NSString* originalText = column(statement, 6);
+                NSString* originalSpeaker = column(statement, 7);
+                turn.translationStale = originalText && ![originalText isEqual:column(statement, 3)];
+                turn.corrected = turn.translationStale || (originalSpeaker && ![originalSpeaker isEqual:turn.speakerLabel]);
+                turn.lastEditAuthor = column(statement, 8);
+                if (sqlite3_column_type(statement, 9) != SQLITE_NULL)
+                    turn.lastEditDate = [NSDate dateWithTimeIntervalSince1970:sqlite3_column_int64(statement, 9) / 1000.0];
+                if (turn.corrected) detail.correctionCount++;
                 [turns addObject:turn];
             }
             sqlite3_finalize(statement);
@@ -548,6 +567,32 @@ static void load_detail(NSString* config, int64_t sessionID, int64_t wantedVersi
             sqlite3_finalize(statement);
         }
         detail.artifacts = artifacts;
+        NSMutableArray<AscoltoCallImage*>* images = [NSMutableArray array];
+        if (sqlite3_prepare_v2(db, "SELECT id,path,offset_ms,source FROM call_images WHERE session_id=?1"
+            " ORDER BY offset_ms,id", -1, &statement, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(statement, 1, (sqlite3_int64)sessionID);
+            while (sqlite3_step(statement) == SQLITE_ROW) {
+                NSString* path = column(statement, 1);
+                if (!path.length || ![NSFileManager.defaultManager isReadableFileAtPath:path]) continue;
+                AscoltoCallImage* image = [AscoltoCallImage new];
+                image.imageID = sqlite3_column_int64(statement, 0);
+                image.path = path;
+                image.offsetMS = sqlite3_column_int64(statement, 2);
+                image.source = column(statement, 3) ?: @"";
+                [images addObject:image];
+            }
+            sqlite3_finalize(statement);
+        }
+        detail.images = images;
+        /* The summary predates the newest correction of the shown version. */
+        if (sqlite3_prepare_v2(db, "SELECT (SELECT max(at_ms) FROM utterance_edits WHERE session_id=?2 AND author='user')"
+            " > (SELECT max(created_at_ms) FROM artifacts WHERE session_id=?1 AND kind='recap_md' AND state='ready')",
+            -1, &statement, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(statement, 1, (sqlite3_int64)sessionID);
+            sqlite3_bind_int64(statement, 2, (sqlite3_int64)detail.shownSessionID);
+            if (sqlite3_step(statement) == SQLITE_ROW) detail.recapStale = sqlite3_column_int(statement, 0) == 1;
+            sqlite3_finalize(statement);
+        }
         /* A completed cloud transcription registers its files on this same
          * session; render them under the canonical turns. */
         NSString* cloudJSONL = artifacts[@"cloud_jsonl"];
@@ -866,5 +911,101 @@ void AscoltoDeleteCall(NSString* configPath, int64_t sessionID,
         }
         NSArray<NSString*>* moved = trashed.copy;
         dispatch_async(dispatch_get_main_queue(), ^{ completion(deleted, moved); });
+    });
+}
+
+void AscoltoCorrectTurnText(NSString* configPath, int64_t utteranceID, NSString* text,
+                            void (^completion)(BOOL saved)) {
+    NSString* config = [configPath copy];
+    NSString* value = [(text ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    dispatch_async(history_queue(), ^{
+        BOOL saved = config.length && utteranceID > 0 && value.length &&
+            ascolto_storage_utterance_text(config.UTF8String, utteranceID, value.UTF8String, "user") == 0;
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(saved); });
+    });
+}
+
+void AscoltoMoveTurnSpeaker(NSString* configPath, int64_t utteranceID, NSString* label,
+                            void (^completion)(BOOL saved, NSString* createdLabel)) {
+    NSString* config = [configPath copy];
+    NSString* target = [label copy];
+    dispatch_async(history_queue(), ^{
+        char created[256] = "";
+        BOOL saved = config.length && utteranceID > 0 &&
+            ascolto_storage_utterance_speaker(config.UTF8String, utteranceID,
+                target.length ? target.UTF8String : NULL, "user", created, sizeof(created)) == 0;
+        NSString* createdLabel = created[0] ? @(created) : nil;
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(saved, createdLabel); });
+    });
+}
+
+void AscoltoLoadTurnHistory(NSString* configPath, int64_t utteranceID, NSString* modelID,
+                            void (^completion)(NSArray<AscoltoTurnEdit*>* edits)) {
+    NSString* config = [configPath copy];
+    NSString* model = modelID.length ? [modelID copy] : @"model";
+    dispatch_async(history_queue(), ^{
+        NSMutableArray<AscoltoTurnEdit*>* edits = [NSMutableArray array];
+        sqlite3* db = open_history_database(config);
+        sqlite3_stmt* statement = NULL;
+        if (db && sqlite3_prepare_v2(db, "SELECT field,before_value,after_value,author,at_ms FROM utterance_edits"
+            " WHERE utterance_id=?1 ORDER BY id", -1, &statement, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(statement, 1, (sqlite3_int64)utteranceID);
+            NSMutableSet<NSString*>* seen = [NSMutableSet set];
+            while (sqlite3_step(statement) == SQLITE_ROW) {
+                NSString* field = column(statement, 0) ?: @"text";
+                /* The first change of each field starts from the model's value. */
+                if (![seen containsObject:field]) {
+                    [seen addObject:field];
+                    AscoltoTurnEdit* base = [AscoltoTurnEdit new];
+                    base.field = field;
+                    base.value = column(statement, 1) ?: @"";
+                    base.author = model;
+                    [edits addObject:base];
+                }
+                AscoltoTurnEdit* edit = [AscoltoTurnEdit new];
+                edit.field = field;
+                edit.value = column(statement, 2) ?: @"";
+                edit.author = column(statement, 3) ?: @"user";
+                edit.date = [NSDate dateWithTimeIntervalSince1970:sqlite3_column_int64(statement, 4) / 1000.0];
+                [edits addObject:edit];
+            }
+            sqlite3_finalize(statement);
+        }
+        if (db) sqlite3_close(db);
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(edits); });
+    });
+}
+
+void AscoltoAddCallImage(NSString* configPath, int64_t sessionID, NSString* path, int64_t offsetMS,
+                         NSString* source, NSDate* captured, void (^completion)(int64_t imageID)) {
+    NSString* config = [configPath copy];
+    NSString* file = [path copy];
+    NSString* kind = source.length ? [source copy] : @"dropped";
+    int64_t capturedMS = captured ? (int64_t)(captured.timeIntervalSince1970 * 1000.0) : 0;
+    dispatch_async(history_queue(), ^{
+        int64_t image = 0;
+        if (config.length && sessionID > 0 && file.length)
+            ascolto_storage_image_add(config.UTF8String, sessionID, file.fileSystemRepresentation,
+                                      offsetMS, kind.UTF8String, capturedMS, &image);
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(image); });
+    });
+}
+
+void AscoltoMoveCallImage(NSString* configPath, int64_t imageID, int64_t offsetMS,
+                          void (^completion)(BOOL saved)) {
+    NSString* config = [configPath copy];
+    dispatch_async(history_queue(), ^{
+        BOOL saved = config.length && imageID > 0 &&
+            ascolto_storage_image_move(config.UTF8String, imageID, offsetMS) == 0;
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(saved); });
+    });
+}
+
+void AscoltoRemoveCallImage(NSString* configPath, int64_t imageID, void (^completion)(BOOL removed)) {
+    NSString* config = [configPath copy];
+    dispatch_async(history_queue(), ^{
+        BOOL removed = config.length && imageID > 0 &&
+            ascolto_storage_image_remove(config.UTF8String, imageID) == 0;
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(removed); });
     });
 }

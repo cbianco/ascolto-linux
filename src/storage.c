@@ -268,13 +268,17 @@ static int load_call_images(sqlite3 *sql, int64_t session, const char *md,
                             call_image_t **out, size_t *count) {
   *out = NULL;
   *count = 0;
-  char folder[4096];
-  snprintf(folder, sizeof(folder), "%s", md);
-  char *slash = strrchr(folder, '/');
-  if (slash)
-    slash[1] = 0;
-  else
-    folder[0] = 0;
+  /* Compared after resolving links: /tmp and /private/tmp are one folder. */
+  char folder[4096] = "", parent[4096];
+  snprintf(parent, sizeof(parent), "%s", md);
+  char *slash = strrchr(parent, '/');
+  if (slash) {
+    *slash = 0;
+    if (realpath(*parent ? parent : "/", folder))
+      strncat(folder, "/", sizeof(folder) - strlen(folder) - 1);
+    else
+      folder[0] = 0;
+  }
   size_t folder_length = strlen(folder);
   sqlite3_stmt *query = NULL;
   int rc = sqlite3_prepare_v2(sql,
@@ -297,6 +301,9 @@ static int load_call_images(sqlite3 *sql, int64_t session, const char *md,
       *out = grown;
     }
     const char *path = (const char *)sqlite3_column_text(query, 1);
+    char resolved[4096];
+    if (realpath(path, resolved))
+      path = resolved;
     call_image_t *image = &(*out)[(*count)++];
     image->offset_ms = sqlite3_column_int64(query, 0);
     if (folder_length && !strncmp(path, folder, folder_length))

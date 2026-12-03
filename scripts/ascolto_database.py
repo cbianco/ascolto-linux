@@ -537,8 +537,8 @@ class Database:
             pipewire = session['capture_backend'] == 'pipewire'
             images = [dict(image) for image in self.connection.execute('SELECT offset_ms,path FROM call_images WHERE session_id=? ORDER BY offset_ms,id', (session_id,))]
             def image_line(image):
-                link = image['path']
-                folder = str(targets[0].parent) + '/'
+                link = str(Path(image['path']).resolve())
+                folder = str(targets[0].parent.resolve()) + '/'
                 if link.startswith(folder):
                     link = link[len(folder):]
                 seconds = image['offset_ms'] // 1000

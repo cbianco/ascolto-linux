@@ -796,6 +796,30 @@ static NSString* live_correction_note(const ascolto_local_models_snapshot_t* sna
     y = [self transcriptionRow:ASTR(@"Keep call audio after transcription") note:ASTR(@"About 21 MB/hour") detail:NULL control:saveAudio in:card2 y:y];
 
     top = [self closeCard:card2 at:y];
+
+    /* Images join the call's transcript at the moment they were taken. */
+    NSTextField* imagesLabel = [self text:ASTR(@"Images") in:root x:PageMargin y:top + 24 width:PageWidth size:12 weight:NSFontWeightMedium color:AscoltoTheme.muted];
+    top = NSMaxY(imagesLabel.frame) + 8;
+    NSView* card3 = [self card:root x:PageMargin y:top width:PageWidth];
+    y = 0;
+    NSArray<NSArray<NSString*>*>* imageRows = @[
+        @[@"imageScreenshots", @"Add screenshots taken during the call", @"They appear in the transcript at the moment you took them.", @"onToggleImageScreenshots:"],
+        @[@"imageClipboard", @"Add images copied during the call", @"Includes screenshots copied to the clipboard.", @"onToggleImageClipboard:"],
+        @[@"imageNotifications", @"Notify when an image is added", @"", @"onToggleImageNotifications:"],
+    ];
+    for (NSUInteger index = 0; index < imageRows.count; index++) {
+        NSArray<NSString*>* row = imageRows[index];
+        NSSwitch* toggle = [[NSSwitch alloc] initWithFrame:NSZeroRect];
+        toggle.state = [values[row[0]] ?: @YES boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+        toggle.target = _actionTarget;
+        toggle.action = NSSelectorFromString(row[3]);
+        toggle.identifier = row[0];
+        toggle.accessibilityLabel = ASTR(row[1]);
+        [toggle sizeToFit];
+        if (index) [self rowRuleIn:card3 y:y];
+        y = [self transcriptionRow:ASTR(row[1]) note:row[2].length ? ASTR(row[2]) : nil detail:NULL control:toggle in:card3 y:y];
+    }
+    top = [self closeCard:card3 at:y];
     [self endPage:root bottom:MAX(top + 20, 620)];
 }
 

@@ -23,6 +23,11 @@
  * summary without spawning Python. */
 @property (nonatomic, copy) void (^importFolderHandler)(NSString* folderPath, NSString* configPath,
                                                       void (^completion)(NSDictionary* summary, NSString* errorMessage));
+/* Optional override of Quick Look for a transcript image, for tests. */
+@property (nonatomic, copy) void (^previewImageHandler)(NSString* path);
+/* ⌘V in the call's transcript: adds the clipboard image; NO when nothing was
+ * added (no transcript open, or no image on the pasteboard). */
+- (BOOL)pasteImageFromPasteboard:(NSPasteboard*)pasteboard;
 - (void)reload;
 /* Opens one call's detail, now or as soon as the list has loaded it. */
 - (void)openSession:(int64_t)sessionID;
