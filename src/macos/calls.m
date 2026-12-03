@@ -2371,6 +2371,27 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     return speaker;
 }
 
+/* A participant in the Details column opens the same editor as the
+ * transcript's speaker name: the stored speaker exists once the post-call
+ * transcription has created it, so the name can be fixed without first
+ * finding one of the person's turns. */
+- (NSButton*)participantButtonForLabel:(NSString*)label index:(NSInteger)index name:(NSString*)name {
+    NSButton* button = [NSButton buttonWithTitle:name target:self action:@selector(beginParticipantRename:)];
+    button.tag = index;
+    button.bordered = NO;
+    button.focusRingType = NSFocusRingTypeNone;
+    button.identifier = [@"participantSpeaker:" stringByAppendingString:label ?: @""];
+    button.toolTip = ASTR(@"Rename");
+    button.accessibilityLabel = name;
+    button.accessibilityHelp = ASTR(@"Rename speaker");
+    button.attributedTitle = [[NSAttributedString alloc] initWithString:name attributes:@{
+        NSFontAttributeName: [AscoltoTheme mediumFontOfSize:13],
+        NSForegroundColorAttributeName: AscoltoTheme.ink,
+    }];
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    return button;
+}
+
 /* A turn: avatar, name and time on one line, the words underneath. The row owns
  * a little padding so the playing turn's fill has room, and a click seeks. Two
  * languages add the translation under the original; a single-language view stays
@@ -3005,7 +3026,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
             NSString* name = AscoltoSpeakerName(labels[index]);
             NSView* avatar = [self avatarForName:name index:(NSInteger)index];
             avatar.identifier = [@"detailAvatar:" stringByAppendingString:labels[index]];
-            NSTextField* nameLabel = [AscoltoTheme label:name font:[AscoltoTheme mediumFontOfSize:13] color:AscoltoTheme.ink];
+            NSView* nameLabel = [self participantButtonForLabel:labels[index] index:(NSInteger)index name:name];
             NSStackView* row = [NSStackView stackViewWithViews:@[avatar, nameLabel]];
             row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
             row.alignment = NSLayoutAttributeCenterY;
@@ -3429,12 +3450,25 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     NSInteger index = sender.tag;
     if (index < 0 || index >= (NSInteger)self.detail.turns.count) return;
     AscoltoCallTurn* turn = self.detail.turns[(NSUInteger)index];
-    if (!turn.speakerLabel.length || !turn.channel.length) return;
+    [self beginSpeakerRenameForLabel:turn.speakerLabel channel:turn.channel from:sender];
+}
+
+- (void)beginParticipantRename:(NSButton*)sender {
+    if (self.renaming || !self.detail || !self.detailContainer) return;
+    NSInteger index = sender.tag;
+    NSArray<NSString*>* labels = self.detail.speakerLabels ?: @[];
+    NSArray<NSString*>* channels = self.detail.speakerChannels ?: @[];
+    if (index < 0 || index >= (NSInteger)labels.count || index >= (NSInteger)channels.count) return;
+    [self beginSpeakerRenameForLabel:labels[(NSUInteger)index] channel:channels[(NSUInteger)index] from:sender];
+}
+
+- (void)beginSpeakerRenameForLabel:(NSString*)label channel:(NSString*)channel from:(NSButton*)anchor {
+    if (!label.length || !channel.length) return;
     [self dismissSpeakerEditor];
-    self.speakerLabel = turn.speakerLabel;
-    self.speakerChannel = turn.channel;
+    self.speakerLabel = label;
+    self.speakerChannel = channel;
     [self clearActionMessage];
-    [self showSpeakerEditorFrom:sender];
+    [self showSpeakerEditorFrom:anchor];
 }
 
 - (void)showSpeakerEditorFrom:(NSButton*)anchor {

@@ -2921,6 +2921,25 @@ static void verify_speaker_rename(AscoltoSettingsWindow *mainWindow,
   pump_run_loop(0.6);
   assert(view_has_text(detail, @"Sara"));
 
+  /* The Details column's participants open the same editor, so a speaker can
+   * be named without first finding one of their turns. */
+  NSButton *participant = (NSButton *)view_with_identifier(detail, @"participantSpeaker:SPEAKER_2");
+  assert(participant && participant.toolTip.length && participant.accessibilityLabel.length);
+  [participant performClick:nil];
+  pump_run_loop(0.1);
+  field = (NSTextField *)view_with_identifier(detail, @"speakerRenameField");
+  assert(field && [field.stringValue isEqual:@"Parlante 2"]);
+  assert(view_with_identifier(detail, @"speakerSuggestion:Elena"));
+  write_detail_preview(mainWindow, window, @"call-detail-participant-rename.png", previews);
+  type_speaker_name(calls, window, @"Elena");
+  press_speaker_key(calls, window, @"\r", 36);
+  wait_for_speaker_rows(directory, session, @"Elena", 1);
+  assert(speaker_label_rows(directory, session, @"SPEAKER_2") == 0);
+  assert(speaker_utterance_rows(directory, session, @"Elena") == 3);
+  pump_run_loop(0.6);
+  assert(view_with_identifier(detail, @"participantSpeaker:Elena"));
+  assert(speaker_button(detail, @"Elena"));
+
   /* The archive is the only source: closing and reopening the call, and a
    * fresh history read, both see the merged speakers and all five turns.
    * Back is a real click: it sits where the transparent title bar is, and a
@@ -2942,7 +2961,7 @@ static void verify_speaker_rename(AscoltoSettingsWindow *mainWindow,
   [labels removeAllObjects];
   [colours removeAllObjects];
   collect_avatars(detail, @"turnAvatar:", labels, colours);
-  assert(([labels isEqual:@[@"SPEAKER_2", @"ME", @"SPEAKER_2", @"Sara", @"SPEAKER_2"]]));
+  assert(([labels isEqual:@[@"Elena", @"ME", @"Elena", @"Sara", @"Elena"]]));
   assert([colours[0] isEqual:colours[2]] && [colours[0] isEqual:colours[4]]);
   assert(colours.count == 5);
   __block AscoltoCallDetail *persisted = nil;
@@ -2955,7 +2974,7 @@ static void verify_speaker_rename(AscoltoSettingsWindow *mainWindow,
   deadline = [NSDate dateWithTimeIntervalSinceNow:5];
   while (!loaded && deadline.timeIntervalSinceNow > 0) pump_run_loop(0.05);
   assert(loaded && persisted.turns.count == 5);
-  assert(([persisted.speakerLabels isEqual:@[@"ME", @"SPEAKER_2", @"Sara"]]));
+  assert(([persisted.speakerLabels isEqual:@[@"ME", @"Elena", @"Sara"]]));
   assert(([persisted.speakerChannels isEqual:@[@"SYS", @"SYS", @"SYS"]]));
   assert(([persisted.attendees isEqual:@[@"Luca", @"Sara", @"Elena"]]));
   [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
@@ -5053,9 +5072,11 @@ int main(int argc, const char **argv) {
          "diagnostics-copied}.png written");
     puts("Speaker rename: a clicked name opens the calendar's suggestions, "
          "Return renames it on every turn and in Dettagli with one shared "
-         "colour, and giving another speaker's name merges them while all five "
-         "utterances stay; the archive keeps both changes across a reopen PASS; "
-         "build/history-previews/call-detail-speaker-{rename,merged}.png written");
+         "colour, a participant in Dettagli opens the same editor, and giving "
+         "another speaker's name merges them while all five utterances stay; "
+         "the archive keeps every change across a reopen PASS; "
+         "build/history-previews/call-detail-{speaker-rename,speaker-merged,"
+         "participant-rename}.png written");
     puts("Cloud retranscription: Ritrascrivi nel cloud appears only with cloud "
          "transcription enabled and kept audio, its confirmation names the "
          "audio, the provider and the model, Annulla sends nothing, and a "
