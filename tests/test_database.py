@@ -57,7 +57,7 @@ class DatabaseTests(unittest.TestCase):
             source.execute("INSERT INTO sessions(id,started_at_ms,state,capture_backend) VALUES(17,1000,'completed','test')")
             source.execute("INSERT INTO utterances(session_id,channel,start_ms,end_ms,text) VALUES(17,'MIC',0,10,'Keep original')")
         with storage.Database(path) as migrated:
-            self.assertEqual(migrated.connection.execute('PRAGMA user_version').fetchone()[0], 2)
+            self.assertEqual(migrated.connection.execute('PRAGMA user_version').fetchone()[0], 3)
             self.assertEqual(migrated.connection.execute('SELECT text FROM utterances').fetchone()[0], 'Keep original')
             self.assertEqual(migrated.connection.execute('SELECT version FROM schema_migrations ORDER BY version').fetchall()[0][0], 1)
             self.assertEqual(migrated.connection.execute('SELECT count(*) FROM native_transcription_jobs').fetchone()[0], 0)
@@ -70,6 +70,23 @@ class DatabaseTests(unittest.TestCase):
         with storage.Database(path):
             pass
         self.assertEqual(len([p for p in self.root.glob(path.name + '.schema-v1-backup-*') if not p.name.endswith(('-wal', '-shm'))]), 1)
+
+    def test_version_two_migration_adds_images_and_corrections(self):
+        path = self.root / "version-two.sqlite3"
+        schema = Path(storage.__file__).with_name('database_schema.sql').read_text()
+        with sqlite3.connect(path) as source:
+            source.executescript(schema.split('-- Call images and transcript corrections schema version 3.')[0])
+            source.execute('INSERT INTO schema_migrations VALUES(2,0)')
+            source.execute(f'PRAGMA application_id={storage.APPLICATION_ID}')
+            source.execute('PRAGMA user_version=2')
+            source.execute("INSERT INTO sessions(id,started_at_ms,state,capture_backend) VALUES(5,1000,'completed','test')")
+        with storage.Database(path) as migrated:
+            connection = migrated.connection
+            self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 3)
+            self.assertEqual([row[0] for row in connection.execute('SELECT version FROM schema_migrations ORDER BY version')], [2, 3])
+            self.assertEqual(connection.execute('SELECT count(*) FROM call_images').fetchone()[0], 0)
+            self.assertEqual(connection.execute('SELECT count(*) FROM utterance_edits').fetchone()[0], 0)
+        self.assertEqual(len([p for p in self.root.glob(path.name + '.schema-v2-backup-*') if not p.name.endswith(('-wal', '-shm'))]), 1)
 
     def test_failed_version_one_migration_rolls_back_schema(self):
         path = self.root / "migration-failure.sqlite3"
@@ -87,7 +104,7 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(source.execute('PRAGMA user_version').fetchone()[0], 1)
             self.assertEqual(source.execute("SELECT count(*) FROM sqlite_master WHERE name='native_transcription_jobs'").fetchone()[0], 0)
         with storage.Database(path) as recovered:
-            self.assertEqual(recovered.connection.execute('PRAGMA user_version').fetchone()[0], 2)
+            self.assertEqual(recovered.connection.execute('PRAGMA user_version').fetchone()[0], 3)
 
     def test_native_schema_is_current(self):
         subprocess.run([sys.executable, str(Path(storage.__file__).with_name('generate_database_schema.py')), '--check'], check=True)
@@ -311,6 +328,32 @@ class DatabaseTests(unittest.TestCase):
         thread.join()
         self.assertEqual(failures, [])
         self.assertEqual(self.db.settings()['output_dir'], "l'ultimo")
+
+    def test_images_and_corrections_round_trip_through_the_folder(self):
+        session = self.session()
+        self.db.append_utterance(session, 'SYS', 1000, 2000, 'Fixed text', 'SPEAKER_1')
+        self.db.append_utterance(session, 'SYS', 5000, 6000, 'Later', 'SPEAKER_1')
+        shots = self.root / 'Screenshots'
+        shots.mkdir()
+        (shots / 'Shot one.png').write_bytes(b'png')
+        turn = self.scalar("SELECT id FROM utterances WHERE text='Fixed text'")
+        with self.db.transaction():
+            self.db.connection.execute("INSERT INTO call_images(session_id,path,offset_ms,source,created_at_ms) VALUES(?,?,3000,'screenshot',1)", (session, str((shots / 'Shot one.png').resolve())))
+            self.db.connection.execute("INSERT INTO utterance_edits(utterance_id,session_id,field,before_value,after_value,author,at_ms) VALUES(?,?,'text','Fixd text','Fixed text','user',7)", (turn, session))
+            self.db.connection.execute('INSERT INTO export_outbox(session_id,updated_at_ms) VALUES(?,1) ON CONFLICT(session_id) DO UPDATE SET revision=revision+1', (session,))
+        md, jsonl = self.root / '2026-10-15_10-20-30_call.md', self.root / '2026-10-15_10-20-30_call.jsonl'
+        self.assertTrue(self.db.publish_exports(session, md, jsonl))
+        text = md.read_text()
+        self.assertLess(text.index('Fixed text'), text.index('![00:00:03](<Screenshots/Shot one.png>)'))
+        self.assertLess(text.index('Shot one.png'), text.index('Later'))
+        history = (self.root / 'transcript-edits.jsonl').read_text()
+        self.assertIn('"before":"Fixd text"', history)
+        with storage.Database(self.root / 'imported.sqlite3') as imported:
+            imported_session = imported.import_session(jsonl, 'UTC')
+            connection = imported.connection
+            self.assertEqual(connection.execute('SELECT offset_ms FROM call_images WHERE session_id=?', (imported_session,)).fetchone()[0], 3000)
+            self.assertEqual(connection.execute('SELECT before_value,author FROM utterance_edits').fetchone()[:], ('Fixd text', 'user'))
+            self.assertEqual(connection.execute('SELECT u.text FROM utterance_edits e JOIN utterances u ON u.id=e.utterance_id').fetchone()[0], 'Fixed text')
 
     def test_export_crash_recovery_and_no_audio_changes(self):
         session = self.session()

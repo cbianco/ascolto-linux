@@ -181,3 +181,24 @@ CREATE TABLE native_transcription_segments(
  end_ms INTEGER NOT NULL CHECK(typeof(end_ms)='integer' AND end_ms>=start_ms),
  checkpoint_version INTEGER NOT NULL CHECK(checkpoint_version>0),
  checkpoint BLOB NOT NULL CHECK(typeof(checkpoint)='blob'), PRIMARY KEY(job_id,ordinal));
+
+-- Call images and transcript corrections schema version 3. Keep this marker for migration.
+-- Images belong to the call session, never to a retranscription version; the file is the call's own copy.
+CREATE TABLE call_images(
+ id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+ path TEXT NOT NULL UNIQUE CHECK(substr(path,1,1)='/'),
+ offset_ms INTEGER NOT NULL CHECK(typeof(offset_ms)='integer' AND offset_ms>=0),
+ source TEXT NOT NULL CHECK(source IN ('screenshot','clipboard','dropped','pasted')),
+ captured_at_ms INTEGER CHECK(captured_at_ms IS NULL OR (typeof(captured_at_ms)='integer' AND captured_at_ms>=0)),
+ created_at_ms INTEGER NOT NULL CHECK(typeof(created_at_ms)='integer' AND created_at_ms>=0));
+CREATE INDEX call_images_session ON call_images(session_id,offset_ms,id);
+-- Append-only history of manual turn corrections; the utterance row keeps the current value.
+CREATE TABLE utterance_edits(
+ id INTEGER PRIMARY KEY, utterance_id INTEGER NOT NULL REFERENCES utterances(id) ON DELETE CASCADE,
+ session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+ field TEXT NOT NULL CHECK(field IN ('text','speaker')),
+ before_value TEXT NOT NULL, after_value TEXT NOT NULL,
+ author TEXT NOT NULL CHECK(length(author)>0),
+ at_ms INTEGER NOT NULL CHECK(typeof(at_ms)='integer' AND at_ms>=0));
+CREATE INDEX utterance_edits_utterance ON utterance_edits(utterance_id,id);
+CREATE INDEX utterance_edits_session ON utterance_edits(session_id,id);

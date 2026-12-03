@@ -258,6 +258,121 @@ static int close_export(FILE *file, const char *temporary, const char *target) {
     unlink(temporary);
   return result;
 }
+typedef struct {
+  int64_t offset_ms;
+  char link[1100];
+} call_image_t;
+/* Paths inside the transcript's folder become relative links, so the folder
+ * can move; anything else keeps its absolute path. */
+static int load_call_images(sqlite3 *sql, int64_t session, const char *md,
+                            call_image_t **out, size_t *count) {
+  *out = NULL;
+  *count = 0;
+  char folder[4096];
+  snprintf(folder, sizeof(folder), "%s", md);
+  char *slash = strrchr(folder, '/');
+  if (slash)
+    slash[1] = 0;
+  else
+    folder[0] = 0;
+  size_t folder_length = strlen(folder);
+  sqlite3_stmt *query = NULL;
+  int rc = sqlite3_prepare_v2(sql,
+                              "SELECT offset_ms,path FROM call_images WHERE "
+                              "session_id=? ORDER BY offset_ms,id",
+                              -1, &query, NULL);
+  if (rc)
+    return rc;
+  sqlite3_bind_int64(query, 1, session);
+  size_t capacity = 0;
+  int step;
+  while ((step = sqlite3_step(query)) == SQLITE_ROW) {
+    if (*count == capacity) {
+      capacity = capacity ? capacity * 2 : 8;
+      call_image_t *grown = realloc(*out, capacity * sizeof(**out));
+      if (!grown) {
+        rc = SQLITE_NOMEM;
+        break;
+      }
+      *out = grown;
+    }
+    const char *path = (const char *)sqlite3_column_text(query, 1);
+    call_image_t *image = &(*out)[(*count)++];
+    image->offset_ms = sqlite3_column_int64(query, 0);
+    if (folder_length && !strncmp(path, folder, folder_length))
+      path += folder_length;
+    snprintf(image->link, sizeof(image->link), "%s", path);
+  }
+  if (!rc && step != SQLITE_DONE)
+    rc = sqlite3_errcode(sql);
+  sqlite3_finalize(query);
+  if (rc) {
+    free(*out);
+    *out = NULL;
+    *count = 0;
+  }
+  return rc;
+}
+static void write_image_line(FILE *markdown, const call_image_t *image,
+                             bool linux_format) {
+  int64_t seconds = image->offset_ms / 1000;
+  fprintf(markdown, "%s![%02d:%02d:%02d](<%s>)\n%s", linux_format ? "" : "- ",
+          (int)(seconds / 3600), (int)(seconds / 60 % 60), (int)(seconds % 60),
+          image->link, linux_format ? "\n" : "");
+}
+/* transcript-edits.jsonl beside the transcript carries the correction history
+ * with the call folder. Turns are named by their offsets, which survive an
+ * import, never by database ids. Without corrections the file is removed. */
+static int write_edit_history(sqlite3 *sql, int64_t session, const char *md) {
+  char path[4200], temporary[4300];
+  snprintf(path, sizeof(path), "%s", md);
+  char *slash = strrchr(path, '/');
+  if (!slash)
+    return 0;
+  snprintf(slash + 1, sizeof(path) - (size_t)(slash + 1 - path),
+           "transcript-edits.jsonl");
+  sqlite3_stmt *query = NULL;
+  int rc = sqlite3_prepare_v2(
+      sql,
+      "SELECT json_object('event','edit','start_ms',u.start_ms,'end_ms',"
+      "u.end_ms,'channel',u.channel,'field',e.field,'before',e.before_value,"
+      "'after',e.after_value,'author',e.author,'at_ms',e.at_ms) FROM "
+      "utterance_edits e JOIN utterances u ON u.id=e.utterance_id WHERE "
+      "e.session_id=? ORDER BY e.id",
+      -1, &query, NULL);
+  if (rc)
+    return rc;
+  sqlite3_bind_int64(query, 1, session);
+  FILE *file = NULL;
+  int step;
+  while ((step = sqlite3_step(query)) == SQLITE_ROW) {
+    if (!file) {
+      snprintf(temporary, sizeof(temporary), "%s.XXXXXX", path);
+      int fd = mkstemp(temporary);
+      if (fd < 0 || !(file = fdopen(fd, "w"))) {
+        if (fd >= 0)
+          close(fd);
+        rc = SQLITE_IOERR;
+        break;
+      }
+    }
+    fprintf(file, "%s\n", sqlite3_column_text(query, 0));
+  }
+  if (!rc && step != SQLITE_DONE)
+    rc = sqlite3_errcode(sql);
+  sqlite3_finalize(query);
+  if (file) {
+    if (rc || ferror(file)) {
+      fclose(file);
+      unlink(temporary);
+      return rc ? rc : SQLITE_IOERR;
+    }
+    return close_export(file, temporary, path) ? SQLITE_IOERR : 0;
+  }
+  if (!rc)
+    unlink(path);
+  return rc;
+}
 static int query_step(sqlite3_stmt *query, bool allow_done) {
   int step = sqlite3_step(query);
   return step == SQLITE_ROW || (allow_done && step == SQLITE_DONE) ? step
@@ -394,6 +509,11 @@ int ascolto_storage_publish(ascolto_db_t *db, int64_t session) {
   }
   sqlite3_finalize(query);
   query = NULL;
+  /* Call images sit between the turns at their offset, as relative links. */
+  call_image_t *images = NULL;
+  size_t image_count = 0, image_next = 0;
+  if (!rc)
+    rc = load_call_images(sql, session, md, &images, &image_count);
   if (!rc)
     rc = sqlite3_prepare_v2(
         sql,
@@ -414,6 +534,9 @@ int ascolto_storage_publish(ascolto_db_t *db, int64_t session) {
     while ((step = query_step(query, true)) == SQLITE_ROW) {
       int start = sqlite3_column_int(query, 0) / 1000,
           end = sqlite3_column_int(query, 1) / 1000;
+      while (image_next < image_count &&
+             images[image_next].offset_ms <= sqlite3_column_int64(query, 0))
+        write_image_line(markdown, &images[image_next++], linux_format);
       if (linux_format)
         fprintf(markdown, "**[%02d:%02d - %02d:%02d] [%s]**: %s\n\n",
                 start / 60, start % 60, end / 60, end % 60,
@@ -431,6 +554,9 @@ int ascolto_storage_publish(ascolto_db_t *db, int64_t session) {
   }
   sqlite3_finalize(query);
   query = NULL;
+  while (!rc && image_next < image_count)
+    write_image_line(markdown, &images[image_next++], linux_format);
+  free(images);
   if (!rc)
     rc = sqlite3_prepare_v2(
         sql,
@@ -463,6 +589,8 @@ int ascolto_storage_publish(ascolto_db_t *db, int64_t session) {
     rc = artifact(db, session, "transcript_md", md, "ready");
   if (!rc)
     rc = artifact(db, session, "transcript_jsonl", jsonl, "ready");
+  if (!rc)
+    rc = write_edit_history(sql, session, md);
   if (!rc)
     rc = ascolto_db_export_ack(db, session, revision);
   if (!rc)
@@ -537,6 +665,7 @@ static int64_t speaker_row(sqlite3 *db, int64_t session, const char *channel,
   return id;
 }
 
+static int finish_write(ascolto_db_t *db, int64_t session, int rc);
 int ascolto_storage_speaker_rename(const char *config, int64_t session,
                                     const char *channel, const char *label,
                                     const char *new_label,
@@ -605,16 +734,415 @@ int ascolto_storage_speaker_rename(const char *config, int64_t session,
   }
   /* The rename belongs to the call's durable output as much as to the rows: the
      Markdown, JSONL and later recap input must be republished from it. */
+  return finish_write(db, session, rc);
+}
+
+/* Ends a write: commits, then republishes the call's exports. A publish
+ * failure keeps the durable outbox request for the next publisher. */
+static int finish_write(ascolto_db_t *db, int64_t session, int rc) {
   if (!rc)
     rc = ascolto_db_export_queue(db, session);
   if (!rc)
     rc = ascolto_db_commit(db);
   else
     ascolto_db_rollback(db);
+  if (!rc)
+    ascolto_storage_publish(db, session);
   ascolto_db_close(db);
   return rc;
 }
-
+static int64_t scalar_int(sqlite3 *sql, const char *text, int64_t value) {
+  sqlite3_stmt *query = NULL;
+  int64_t result = 0;
+  if (!sqlite3_prepare_v2(sql, text, -1, &query, NULL)) {
+    sqlite3_bind_int64(query, 1, value);
+    if (sqlite3_step(query) == SQLITE_ROW)
+      result = sqlite3_column_int64(query, 0);
+  }
+  sqlite3_finalize(query);
+  return result;
+}
+static int copy_file(const char *from, const char *to) {
+  int in = open(from, O_RDONLY);
+  if (in < 0)
+    return -1;
+  int out = open(to, O_WRONLY | O_CREAT | O_EXCL, 0600);
+  if (out < 0) {
+    close(in);
+    return -1;
+  }
+  char buffer[65536];
+  ssize_t n;
+  int result = 0;
+  while ((n = read(in, buffer, sizeof(buffer))) != 0) {
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      result = -1;
+      break;
+    }
+    for (ssize_t done = 0; done < n;) {
+      ssize_t w = write(out, buffer + done, (size_t)(n - done));
+      if (w < 0) {
+        if (errno == EINTR)
+          continue;
+        result = -1;
+        break;
+      }
+      done += w;
+    }
+    if (result)
+      break;
+  }
+  if (!result && fsync(out))
+    result = -1;
+  close(in);
+  if (close(out))
+    result = -1;
+  if (result)
+    unlink(to);
+  return result;
+}
+int ascolto_storage_image_add(const char *config, int64_t session,
+                              const char *source_path, int64_t offset_ms,
+                              const char *source, int64_t captured_at_ms,
+                              int64_t *image) {
+  if (image)
+    *image = 0;
+  if (!session || !source_path || !*source_path || !source || !*source)
+    return SQLITE_MISUSE;
+  ascolto_db_t *db = NULL;
+  int rc = ascolto_storage_open(config, &db);
+  if (rc)
+    return rc;
+  sqlite3 *sql = ascolto_db_sqlite(db);
+  char folder[4096] = "";
+  sqlite3_stmt *query = NULL;
+  if (!sqlite3_prepare_v2(sql,
+                          "SELECT path FROM artifacts WHERE session_id=? AND "
+                          "kind='transcript_md'",
+                          -1, &query, NULL)) {
+    sqlite3_bind_int64(query, 1, session);
+    if (sqlite3_step(query) == SQLITE_ROW)
+      snprintf(folder, sizeof(folder), "%s",
+               (const char *)sqlite3_column_text(query, 0));
+  }
+  sqlite3_finalize(query);
+  char *slash = strrchr(folder, '/');
+  if (!slash) {
+    ascolto_db_close(db);
+    return SQLITE_NOTFOUND;
+  }
+  snprintf(slash, sizeof(folder) - (size_t)(slash - folder), "/Screenshots");
+  if (ascolto_mkdir_p(folder)) {
+    ascolto_db_close(db);
+    return SQLITE_CANTOPEN;
+  }
+  const char *name = strrchr(source_path, '/');
+  name = name ? name + 1 : source_path;
+  char stem[1024], extension[64] = "";
+  snprintf(stem, sizeof(stem), "%s", *name ? name : "image");
+  char *dot = strrchr(stem, '.');
+  if (dot && dot != stem && strlen(dot) < sizeof(extension)) {
+    snprintf(extension, sizeof(extension), "%s", dot);
+    *dot = 0;
+  }
+  char target[4096 + 1200];
+  int copied = -1;
+  for (int attempt = 1; attempt < 1000 && copied; attempt++) {
+    if (attempt == 1)
+      snprintf(target, sizeof(target), "%s/%s%s", folder, stem, extension);
+    else
+      snprintf(target, sizeof(target), "%s/%s %d%s", folder, stem, attempt,
+               extension);
+    copied = copy_file(source_path, target);
+    if (copied && errno != EEXIST)
+      break;
+  }
+  if (copied) {
+    ascolto_db_close(db);
+    return SQLITE_CANTOPEN;
+  }
+  rc = ascolto_db_begin(db);
+  if (!rc)
+    rc = sqlite3_prepare_v2(
+        sql,
+        "INSERT INTO call_images(session_id,path,offset_ms,source,"
+        "captured_at_ms,created_at_ms) VALUES(?,?,?,?,?,?)",
+        -1, &query, NULL);
+  if (!rc) {
+    sqlite3_bind_int64(query, 1, session);
+    sqlite3_bind_text(query, 2, target, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(query, 3, offset_ms > 0 ? offset_ms : 0);
+    sqlite3_bind_text(query, 4, source, -1, SQLITE_TRANSIENT);
+    if (captured_at_ms > 0)
+      sqlite3_bind_int64(query, 5, captured_at_ms);
+    else
+      sqlite3_bind_null(query, 5);
+    sqlite3_bind_int64(query, 6, ascolto_db_now_ms());
+    if (sqlite3_step(query) != SQLITE_DONE)
+      rc = sqlite3_errcode(sql);
+    else if (image)
+      *image = sqlite3_last_insert_rowid(sql);
+  }
+  sqlite3_finalize(query);
+  if (rc) {
+    unlink(target);
+    if (image)
+      *image = 0;
+  }
+  return finish_write(db, session, rc);
+}
+int ascolto_storage_image_move(const char *config, int64_t image,
+                               int64_t offset_ms) {
+  if (!image)
+    return SQLITE_MISUSE;
+  ascolto_db_t *db = NULL;
+  int rc = ascolto_storage_open(config, &db);
+  if (rc)
+    return rc;
+  sqlite3 *sql = ascolto_db_sqlite(db);
+  int64_t session =
+      scalar_int(sql, "SELECT session_id FROM call_images WHERE id=?", image);
+  if (!session) {
+    ascolto_db_close(db);
+    return SQLITE_NOTFOUND;
+  }
+  rc = ascolto_db_begin(db);
+  sqlite3_stmt *query = NULL;
+  if (!rc)
+    rc = sqlite3_prepare_v2(sql, "UPDATE call_images SET offset_ms=? WHERE id=?",
+                            -1, &query, NULL);
+  if (!rc) {
+    sqlite3_bind_int64(query, 1, offset_ms > 0 ? offset_ms : 0);
+    sqlite3_bind_int64(query, 2, image);
+    if (sqlite3_step(query) != SQLITE_DONE)
+      rc = sqlite3_errcode(sql);
+  }
+  sqlite3_finalize(query);
+  return finish_write(db, session, rc);
+}
+int ascolto_storage_image_remove(const char *config, int64_t image) {
+  if (!image)
+    return SQLITE_MISUSE;
+  ascolto_db_t *db = NULL;
+  int rc = ascolto_storage_open(config, &db);
+  if (rc)
+    return rc;
+  sqlite3 *sql = ascolto_db_sqlite(db);
+  char path[4096] = "";
+  int64_t session = 0;
+  sqlite3_stmt *query = NULL;
+  if (!sqlite3_prepare_v2(sql,
+                          "SELECT session_id,path FROM call_images WHERE id=?",
+                          -1, &query, NULL)) {
+    sqlite3_bind_int64(query, 1, image);
+    if (sqlite3_step(query) == SQLITE_ROW) {
+      session = sqlite3_column_int64(query, 0);
+      snprintf(path, sizeof(path), "%s",
+               (const char *)sqlite3_column_text(query, 1));
+    }
+  }
+  sqlite3_finalize(query);
+  query = NULL;
+  if (!session) {
+    ascolto_db_close(db);
+    return SQLITE_NOTFOUND;
+  }
+  rc = ascolto_db_begin(db);
+  if (!rc)
+    rc = sqlite3_prepare_v2(sql, "DELETE FROM call_images WHERE id=?", -1,
+                            &query, NULL);
+  if (!rc) {
+    sqlite3_bind_int64(query, 1, image);
+    if (sqlite3_step(query) != SQLITE_DONE)
+      rc = sqlite3_errcode(sql);
+  }
+  sqlite3_finalize(query);
+  rc = finish_write(db, session, rc);
+  /* The copy goes only after the row: a failed delete keeps both. */
+  if (!rc && *path)
+    unlink(path);
+  return rc;
+}
+static int record_edit(sqlite3 *sql, int64_t utterance, int64_t session,
+                       const char *field, const char *before,
+                       const char *after, const char *author) {
+  sqlite3_stmt *query = NULL;
+  int rc = sqlite3_prepare_v2(
+      sql,
+      "INSERT INTO utterance_edits(utterance_id,session_id,field,before_value,"
+      "after_value,author,at_ms) VALUES(?,?,?,?,?,?,?)",
+      -1, &query, NULL);
+  if (!rc) {
+    sqlite3_bind_int64(query, 1, utterance);
+    sqlite3_bind_int64(query, 2, session);
+    sqlite3_bind_text(query, 3, field, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(query, 4, before, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(query, 5, after, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(query, 6, author, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(query, 7, ascolto_db_now_ms());
+    if (sqlite3_step(query) != SQLITE_DONE)
+      rc = sqlite3_errcode(sql);
+  }
+  sqlite3_finalize(query);
+  return rc;
+}
+static bool blank(const char *text) {
+  for (; text && *text; text++)
+    if (*text != ' ' && *text != '\t' && *text != '\n' && *text != '\r')
+      return false;
+  return true;
+}
+int ascolto_storage_utterance_text(const char *config, int64_t utterance,
+                                   const char *text, const char *author) {
+  if (!utterance || blank(text) || !author || !*author)
+    return SQLITE_MISUSE;
+  ascolto_db_t *db = NULL;
+  int rc = ascolto_storage_open(config, &db);
+  if (rc)
+    return rc;
+  sqlite3 *sql = ascolto_db_sqlite(db);
+  rc = ascolto_db_begin(db);
+  sqlite3_stmt *query = NULL;
+  int64_t session = 0;
+  char *before = NULL;
+  if (!rc)
+    rc = sqlite3_prepare_v2(sql,
+                            "SELECT session_id,text FROM utterances WHERE id=?",
+                            -1, &query, NULL);
+  if (!rc) {
+    sqlite3_bind_int64(query, 1, utterance);
+    if (sqlite3_step(query) == SQLITE_ROW) {
+      session = sqlite3_column_int64(query, 0);
+      before = strdup((const char *)sqlite3_column_text(query, 1));
+    } else
+      rc = SQLITE_NOTFOUND;
+  }
+  sqlite3_finalize(query);
+  query = NULL;
+  if (!rc && !before)
+    rc = SQLITE_NOMEM;
+  if (!rc && !strcmp(before, text)) {
+    free(before);
+    ascolto_db_rollback(db);
+    ascolto_db_close(db);
+    return 0;
+  }
+  if (!rc)
+    rc = record_edit(sql, utterance, session, "text", before, text, author);
+  if (!rc)
+    rc = sqlite3_prepare_v2(sql, "UPDATE utterances SET text=? WHERE id=?", -1,
+                            &query, NULL);
+  if (!rc) {
+    sqlite3_bind_text(query, 1, text, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(query, 2, utterance);
+    if (sqlite3_step(query) != SQLITE_DONE)
+      rc = sqlite3_errcode(sql);
+  }
+  sqlite3_finalize(query);
+  free(before);
+  if (!session) {
+    ascolto_db_rollback(db);
+    ascolto_db_close(db);
+    return rc ? rc : SQLITE_NOTFOUND;
+  }
+  return finish_write(db, session, rc);
+}
+int ascolto_storage_utterance_speaker(const char *config, int64_t utterance,
+                                      const char *label, const char *author,
+                                      char *created_label, size_t capacity) {
+  if (created_label && capacity)
+    *created_label = 0;
+  if (!utterance || !author || !*author)
+    return SQLITE_MISUSE;
+  ascolto_db_t *db = NULL;
+  int rc = ascolto_storage_open(config, &db);
+  if (rc)
+    return rc;
+  sqlite3 *sql = ascolto_db_sqlite(db);
+  rc = ascolto_db_begin(db);
+  sqlite3_stmt *query = NULL;
+  int64_t session = 0, current = 0;
+  char channel[8] = "", before[512] = "";
+  if (!rc)
+    rc = sqlite3_prepare_v2(
+        sql,
+        "SELECT u.session_id,u.channel,coalesce(u.speaker_id,0),"
+        "coalesce(sp.label,u.channel) FROM utterances u LEFT JOIN speakers sp "
+        "ON sp.id=u.speaker_id WHERE u.id=?",
+        -1, &query, NULL);
+  if (!rc) {
+    sqlite3_bind_int64(query, 1, utterance);
+    if (sqlite3_step(query) == SQLITE_ROW) {
+      session = sqlite3_column_int64(query, 0);
+      snprintf(channel, sizeof(channel), "%s",
+               (const char *)sqlite3_column_text(query, 1));
+      current = sqlite3_column_int64(query, 2);
+      snprintf(before, sizeof(before), "%s",
+               (const char *)sqlite3_column_text(query, 3));
+    } else
+      rc = SQLITE_NOTFOUND;
+  }
+  sqlite3_finalize(query);
+  query = NULL;
+  char after[512] = "";
+  int64_t target = 0;
+  if (!rc && label && *label) {
+    snprintf(after, sizeof(after), "%s", label);
+    target = speaker_row(sql, session, channel, label);
+  } else if (!rc) {
+    /* The next free SPEAKER_n of this session and channel. */
+    for (int n = 1; n < 10000; n++) {
+      snprintf(after, sizeof(after), "SPEAKER_%d", n);
+      if (!speaker_row(sql, session, channel, after))
+        break;
+    }
+  }
+  /* A label missing on this channel (a new speaker, or one restored from the
+     history after a rename) is created here. */
+  if (!rc && !target) {
+    rc = sqlite3_prepare_v2(
+        sql, "INSERT INTO speakers(session_id,channel,label) VALUES(?,?,?)",
+        -1, &query, NULL);
+    if (!rc) {
+      sqlite3_bind_int64(query, 1, session);
+      sqlite3_bind_text(query, 2, channel, -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(query, 3, after, -1, SQLITE_TRANSIENT);
+      if (sqlite3_step(query) != SQLITE_DONE)
+        rc = sqlite3_errcode(sql);
+      else
+        target = sqlite3_last_insert_rowid(sql);
+    }
+    sqlite3_finalize(query);
+    query = NULL;
+    if (!rc && created_label && capacity)
+      snprintf(created_label, capacity, "%s", after);
+  }
+  if (!rc && target == current) {
+    ascolto_db_rollback(db);
+    ascolto_db_close(db);
+    return 0;
+  }
+  if (!rc)
+    rc = record_edit(sql, utterance, session, "speaker", before, after, author);
+  if (!rc)
+    rc = sqlite3_prepare_v2(sql, "UPDATE utterances SET speaker_id=? WHERE id=?",
+                            -1, &query, NULL);
+  if (!rc) {
+    sqlite3_bind_int64(query, 1, target);
+    sqlite3_bind_int64(query, 2, utterance);
+    if (sqlite3_step(query) != SQLITE_DONE)
+      rc = sqlite3_errcode(sql);
+  }
+  sqlite3_finalize(query);
+  if (!session) {
+    ascolto_db_rollback(db);
+    ascolto_db_close(db);
+    return rc ? rc : SQLITE_NOTFOUND;
+  }
+  return finish_write(db, session, rc);
+}
 int ascolto_storage_session_delete(const char *config, int64_t session) {
   if (!session)
     return SQLITE_MISUSE;

@@ -21,7 +21,12 @@ from zoneinfo import ZoneInfo
 
 from ascolto_files import atomic_text as _atomic_text
 
-VERSION, APPLICATION_ID, BUSY_TIMEOUT_MS = 2, 0x4153434C, 1500
+VERSION, APPLICATION_ID, BUSY_TIMEOUT_MS = 3, 0x4153434C, 1500
+# Each schema version's statements start at its marker and end at the next one.
+MIGRATION_MARKERS = {
+    2: '-- Native deferred transcription schema version 2.',
+    3: '-- Call images and transcript corrections schema version 3.',
+}
 SECRET_KEYS = {'api_key', 'access_token', 'refresh_token', 'id_token', 'authorization', 'client_secret', 'password', 'secret', 'token'}
 PROVIDERS = {'opencode-zen': ('opencode', 'zen'), 'opencode-go': ('opencode', 'go'), 'openrouter': ('openrouter', 'default'), 'openai': ('openai', 'default')}
 SETTINGS = {'platform', 'auto_monitoring', 'paused', 'transcription_language', 'capture_backend', 'mic_device_ref', 'sys_device_ref', 'save_audio', 'output_dir', 'settings_section', 'model_path', 'keywords_path', 'control_socket', 'recap_python', 'recap_tts', 'tts_language', 'diarizer_threshold', 'diarization_sensitivity', 'mic_debounce_ms', 'chatgpt_welcomed'}
@@ -99,12 +104,12 @@ class Database:
                         self.connection.execute(f'PRAGMA user_version={VERSION}')
                     elif version != VERSION:
                         raise DatabaseError('Database schema changed during initialization')
-            if version == 1:
+            if 1 <= version < VERSION:
                 # Backup API includes committed WAL pages and never replaces an older backup.
                 if str(path) == ':memory:':
                     backup_path = None
                 else:
-                    descriptor, backup_path = tempfile.mkstemp(prefix=Path(path).name + '.schema-v1-backup-', dir=Path(path).parent)
+                    descriptor, backup_path = tempfile.mkstemp(prefix=Path(path).name + f'.schema-v{version}-backup-', dir=Path(path).parent)
                     os.close(descriptor)
                 backup = sqlite3.connect(backup_path or ':memory:')
                 try:
@@ -122,18 +127,20 @@ class Database:
                     backup.close()
                 with self.transaction():
                     current = self.connection.execute('PRAGMA user_version').fetchone()[0]
-                    if current == 1:
+                    if current == version:
                         schema = Path(__file__).with_name('database_schema.sql').read_text()
-                        migration = schema[schema.index('-- Native deferred transcription schema version 2.'):]
-                        statement = ''
-                        for line in migration.splitlines(True):
-                            statement += line
-                            if sqlite3.complete_statement(statement):
-                                self.connection.execute(statement)
-                                statement = ''
-                        if statement.strip():
-                            raise DatabaseError('Incomplete migration statement')
-                        self.connection.execute('INSERT INTO schema_migrations VALUES(?,?)', (VERSION, now_ms()))
+                        for target in range(version + 1, VERSION + 1):
+                            begin = schema.index(MIGRATION_MARKERS[target])
+                            end = schema.index(MIGRATION_MARKERS[target + 1]) if target < VERSION else len(schema)
+                            statement = ''
+                            for line in schema[begin:end].splitlines(True):
+                                statement += line
+                                if sqlite3.complete_statement(statement):
+                                    self.connection.execute(statement)
+                                    statement = ''
+                            if statement.strip():
+                                raise DatabaseError('Incomplete migration statement')
+                            self.connection.execute('INSERT INTO schema_migrations VALUES(?,?)', (target, now_ms()))
                         self.connection.execute(f'PRAGMA user_version={VERSION}')
                     elif current != VERSION:
                         raise DatabaseError('Database schema changed during migration')
@@ -476,10 +483,32 @@ class Database:
             for candidate, kind in pairs:
                 if candidate.is_file():
                     self.connection.execute("INSERT INTO artifacts(session_id,kind,path,state,created_at_ms) VALUES(?,?,?,'ready',?)", (session, kind, str(candidate), candidate.stat().st_mtime_ns // 1_000_000))
+            self._import_images_and_edits(session, md_path, md)
             # Import never republishes or overwrites original transcripts.
             self.connection.execute('DELETE FROM export_outbox WHERE session_id=?', (session,))
             self._record_import(path, digest, 'session', session=session)
             return session
+
+    def _import_images_and_edits(self, session, md_path, md):
+        """Call images linked from transcript.md and transcript-edits.jsonl beside it."""
+        folder = md_path.parent
+        for match in _IMAGE_LINE.finditer(md):
+            image = (folder / match[4]).resolve() if not match[4].startswith('/') else Path(match[4])
+            if image.is_file():
+                offset = (int(match[1]) * 3600 + int(match[2]) * 60 + int(match[3])) * 1000
+                self.connection.execute("INSERT OR IGNORE INTO call_images(session_id,path,offset_ms,source,created_at_ms) VALUES(?,?,?,'dropped',?)", (session, str(image), offset, image.stat().st_mtime_ns // 1_000_000))
+        history = folder / 'transcript-edits.jsonl'
+        if not history.is_file():
+            return
+        for line in history.read_text().splitlines():
+            if not line.strip():
+                continue
+            edit = json.loads(line)
+            if edit.get('event') != 'edit' or edit.get('field') not in ('text', 'speaker'):
+                continue
+            turn = self.connection.execute('SELECT id FROM utterances WHERE session_id=? AND channel=? AND start_ms=? AND end_ms=? ORDER BY id LIMIT 1', (session, edit.get('channel'), edit.get('start_ms'), edit.get('end_ms'))).fetchone()
+            if turn:
+                self.connection.execute('INSERT INTO utterance_edits(utterance_id,session_id,field,before_value,after_value,author,at_ms) VALUES(?,?,?,?,?,?,?)', (turn[0], session, edit['field'], str(edit.get('before', '')), str(edit.get('after', '')), str(edit.get('author') or 'user'), int(edit.get('at_ms') or 0)))
 
     def publish_exports(self, session_id, markdown_path, jsonl_path):
         """Render on a background worker under the database publication transaction.
@@ -505,13 +534,26 @@ class Database:
                     raise DatabaseError('Export path belongs to another artifact')
             lines = ['# Call transcript\n\n']
             events = [{**json.loads(session['metadata_json']), 'event': 'session_start', 'started_at_ms': session['started_at_ms'], 'capture_backend': session['capture_backend'], 'window_title': session['call_title'] or '', 'calendar_title': session['meeting_title'] or ''}]
+            pipewire = session['capture_backend'] == 'pipewire'
+            images = [dict(image) for image in self.connection.execute('SELECT offset_ms,path FROM call_images WHERE session_id=? ORDER BY offset_ms,id', (session_id,))]
+            def image_line(image):
+                link = image['path']
+                folder = str(targets[0].parent) + '/'
+                if link.startswith(folder):
+                    link = link[len(folder):]
+                seconds = image['offset_ms'] // 1000
+                stamp = f'{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}'
+                return f'![{stamp}](<{link}>)\n\n' if pipewire else f'- ![{stamp}](<{link}>)\n'
             for row in rows:
+                while images and images[0]['offset_ms'] <= row['start_ms']:
+                    lines.append(image_line(images.pop(0)))
                 speaker = row['speaker'] or row['channel']
                 if session['capture_backend'] == 'pipewire':
                     lines.append(f"**[{_mmss(row['start_ms'])} - {_mmss(row['end_ms'])}] [{speaker}]**: {row['text']}\n\n")
                 else:
                     lines.append(f"- **[{_mmss(row['start_ms'])} - {_mmss(row['end_ms'])}] {speaker}** *(channel {row['channel']} · app: {row['source_app'] or ''}, language: {row['language'] or ''})*: {row['text']}\n")
                 events.append({**json.loads(row.get('metadata_json') or '{}'), 'event': 'utterance', 'source_id': f"db:{session_id}:{row['id']}", 'channel': row['channel'], 'speaker': speaker, 'start_s': row['start_ms'] / 1000, 'end_s': row['end_ms'] / 1000, 'start_sec': row['start_ms'] / 1000, 'end_sec': row['end_ms'] / 1000, 'text': row['text'], 'language': row['language'] or '', 'source_app': row['source_app'] or ''})
+            lines += [image_line(image) for image in images]
             if session['ended_at_ms'] is not None:
                 events.append({'event': 'session_end', **json.loads(session['metadata_json']), 'duration_s': json.loads(session['metadata_json']).get('duration_s', (session['ended_at_ms'] - session['started_at_ms']) / 1000)})
             output = [(targets[0], 'transcript_md', ''.join(lines)), (targets[1], 'transcript_jsonl', ''.join(json.dumps(event, ensure_ascii=False) + '\n' for event in events))]
@@ -519,8 +561,17 @@ class Database:
                 _atomic_text(path, content)
                 digest = hashlib.sha256(content.encode()).hexdigest()
                 self.connection.execute("INSERT INTO artifacts(session_id,kind,path,state,created_at_ms,sha256) VALUES(?,?,?,'ready',?,?) ON CONFLICT(path) DO UPDATE SET state='ready',sha256=excluded.sha256", (session_id, kind, str(path), now_ms(), digest))
+            edits = [row[0] for row in self.connection.execute("SELECT json_object('event','edit','start_ms',u.start_ms,'end_ms',u.end_ms,'channel',u.channel,'field',e.field,'before',e.before_value,'after',e.after_value,'author',e.author,'at_ms',e.at_ms) FROM utterance_edits e JOIN utterances u ON u.id=e.utterance_id WHERE e.session_id=? ORDER BY e.id", (session_id,))]
+            history = targets[0].parent / 'transcript-edits.jsonl'
+            if edits:
+                _atomic_text(history, ''.join(edit + '\n' for edit in edits))
+            elif history.exists():
+                history.unlink()
             self.connection.execute('DELETE FROM export_outbox WHERE session_id=? AND revision=?', (session_id, revision))
         return True
+
+
+_IMAGE_LINE = re.compile(r'^(?:- )?!\[(\d+):(\d+):(\d+)\]\(<(.+?)>\)$', re.MULTILINE)
 
 
 def _milliseconds(value):

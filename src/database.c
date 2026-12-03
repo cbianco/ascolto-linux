@@ -35,9 +35,9 @@ static int pragma(sqlite3 *db, const char *sql, int *value) {
 }
 int64_t ascolto_db_now_ms(void) { struct timespec ts; clock_gettime(CLOCK_REALTIME,&ts); return (int64_t)ts.tv_sec*1000+ts.tv_nsec/1000000; }
 /* Back up with SQLite so committed WAL contents are included before migration. */
-static int migration_backup(ascolto_db_t *db, const char *path) {
+static int migration_backup(ascolto_db_t *db, const char *path, int version) {
     size_t n=strlen(path)+64; char *backup_path=malloc(n); if(!backup_path) return SQLITE_NOMEM;
-    snprintf(backup_path,n,"%s.schema-v1-backup-XXXXXX",path);
+    snprintf(backup_path,n,"%s.schema-v%d-backup-XXXXXX",path,version);
     int fd=mkstemp(backup_path); if(fd<0) { free(backup_path); return SQLITE_CANTOPEN; } close(fd);
     sqlite3 *backup_db=NULL; int rc=sqlite3_open_v2(backup_path,&backup_db,SQLITE_OPEN_READWRITE,NULL);
     if(rc==SQLITE_OK) {
@@ -49,6 +49,24 @@ static int migration_backup(ascolto_db_t *db, const char *path) {
     if(backup_db) sqlite3_close(backup_db);
     if(rc!=SQLITE_OK) unlink(backup_path);
     free(backup_path); return rc;
+}
+/* Each schema version's statements start at its marker in the canonical schema
+ * and end at the next version's marker. */
+static const char *const migration_markers[]={NULL,NULL,
+    "-- Native deferred transcription schema version 2.",
+    "-- Call images and transcript corrections schema version 3."};
+static int migrate_to(ascolto_db_t *db, int version) {
+    const char *begin=strstr(schema,migration_markers[version]);
+    if(!begin) return SQLITE_SCHEMA;
+    const char *end=version<ASCOLTO_DATABASE_VERSION?strstr(begin,migration_markers[version+1]):NULL;
+    size_t length=end?(size_t)(end-begin):strlen(begin);
+    char *section=malloc(length+1); if(!section) return SQLITE_NOMEM;
+    memcpy(section,begin,length); section[length]='\0';
+    int rc=exec(db,section); free(section);
+    if(rc!=SQLITE_OK) return rc;
+    char record[200];
+    snprintf(record,sizeof(record),"INSERT INTO schema_migrations VALUES(%d,CAST(strftime('%%s','now') AS INTEGER)*1000); PRAGMA user_version=%d",version,version);
+    return exec(db,record);
 }
 int ascolto_db_open(const char *path, int timeout, ascolto_db_t **out, char *error, size_t cap) {
     if(out) *out=NULL;
@@ -77,19 +95,18 @@ int ascolto_db_open(const char *path, int timeout, ascolto_db_t **out, char *err
         if((rc=pragma(db->sql,"PRAGMA user_version",&version))!=SQLITE_OK) { exec(db,"ROLLBACK"); goto failed; }
         if(!version) {
             rc=exec(db,schema);
-            if(rc==SQLITE_OK) rc=exec(db,"INSERT INTO schema_migrations VALUES(2,CAST(strftime('%s','now') AS INTEGER)*1000); PRAGMA application_id=1095975756; PRAGMA user_version=2");
+            if(rc==SQLITE_OK) rc=exec(db,"INSERT INTO schema_migrations VALUES(3,CAST(strftime('%s','now') AS INTEGER)*1000); PRAGMA application_id=1095975756; PRAGMA user_version=3");
         } else if(version!=ASCOLTO_DATABASE_VERSION) rc=SQLITE_SCHEMA;
         if(rc!=SQLITE_OK) { char saved[256]; copy_error(saved,sizeof(saved),db->error); exec(db,"ROLLBACK"); copy_error(db->error,sizeof(db->error),saved); goto failed; }
         if((rc=exec(db,"COMMIT"))!=SQLITE_OK) goto failed;
     }
-    if(version==1) {
-        if((rc=migration_backup(db,path))!=SQLITE_OK) goto failed;
+    if(version>=1 && version<ASCOLTO_DATABASE_VERSION) {
+        if((rc=migration_backup(db,path,version))!=SQLITE_OK) goto failed;
         if((rc=exec(db,"BEGIN IMMEDIATE"))!=SQLITE_OK) goto failed;
-        if((rc=pragma(db->sql,"PRAGMA user_version",&version))==SQLITE_OK && version==1) {
-            const char *migration=strstr(schema,"-- Native deferred transcription schema version 2.");
-            rc=migration?exec(db,migration):SQLITE_SCHEMA;
-            if(rc==SQLITE_OK) rc=exec(db,"INSERT INTO schema_migrations VALUES(2,CAST(strftime('%s','now') AS INTEGER)*1000); PRAGMA user_version=2");
-        } else if(rc==SQLITE_OK && version!=ASCOLTO_DATABASE_VERSION) rc=SQLITE_SCHEMA;
+        int current=0;
+        if((rc=pragma(db->sql,"PRAGMA user_version",&current))==SQLITE_OK && current==version) {
+            for(int next=version+1; rc==SQLITE_OK && next<=ASCOLTO_DATABASE_VERSION; next++) rc=migrate_to(db,next);
+        } else if(rc==SQLITE_OK && current!=ASCOLTO_DATABASE_VERSION) rc=SQLITE_SCHEMA;
         if(rc!=SQLITE_OK) { exec(db,"ROLLBACK"); goto failed; }
         if((rc=exec(db,"COMMIT"))!=SQLITE_OK) { exec(db,"ROLLBACK"); goto failed; }
     }

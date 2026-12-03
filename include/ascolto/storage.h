@@ -70,5 +70,28 @@ int ascolto_storage_archive(const char *config, const char *transcript,
 int ascolto_storage_archive_channels(const char *config, const char *transcript,
                                      const char *mic, const char *sys,
                                      const char *state);
+/* Call images (screenshots, clipboard and dropped images). The source file is
+ * copied unchanged into the call's Screenshots/ folder beside its transcript,
+ * under a unique name, and is never modified; the row belongs to the call
+ * session. offset_ms is call-relative; captured_at_ms is 0 when unknown.
+ * Every change republishes transcript.md, where images sit between turns. */
+int ascolto_storage_image_add(const char *config, int64_t session,
+                              const char *source_path, int64_t offset_ms,
+                              const char *source, int64_t captured_at_ms,
+                              int64_t *image);
+int ascolto_storage_image_move(const char *config, int64_t image,
+                               int64_t offset_ms);
+/* Removes the row and the call's copy; the user's original is untouched. */
+int ascolto_storage_image_remove(const char *config, int64_t image);
+/* Manual corrections of one turn, recorded in its history with the author
+ * ("user" or a model id). The text must not be empty. A speaker change stays
+ * inside the turn's channel; a NULL or empty label creates the next
+ * SPEAKER_n there, whose label is copied to created_label. Restoring an
+ * earlier value is the same call with that value: history is append-only. */
+int ascolto_storage_utterance_text(const char *config, int64_t utterance,
+                                   const char *text, const char *author);
+int ascolto_storage_utterance_speaker(const char *config, int64_t utterance,
+                                      const char *label, const char *author,
+                                      char *created_label, size_t capacity);
 int ascolto_storage_publish(ascolto_db_t *db, int64_t session);
 #endif

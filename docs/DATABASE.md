@@ -74,6 +74,22 @@ normalized absolute bound values, supporting apostrophes/Unicode and surviving
 future output-directory changes. `ascolto_db_sqlite()` exposes the same connection
 for additional bound queries, without bypassing its transaction/foreign keys.
 
+## Call images and transcript corrections (schema version 3)
+
+`call_images` holds images shown in a call's transcript: the absolute path of
+the call's own copy in `Screenshots/` beside `transcript.md`, a call-relative
+offset, its source (`screenshot`, `clipboard`, `dropped`, `pasted`) and the
+capture time when known. Rows belong to the call session, never to a
+retranscription version. `utterance_edits` is the append-only history of manual
+turn corrections (`text` or `speaker`, before/after values, author `user` or a
+model id); the utterance row keeps the current value, and a restore is a new
+row. `ascolto_storage_image_*` and `ascolto_storage_utterance_*` change them and
+republish at once. Both publishers place images between turns in
+`transcript.md` as relative `![HH:MM:SS](<Screenshots/name>)` lines and write
+the history to `transcript-edits.jsonl` beside it, naming turns by channel and
+offsets; folder import reads both back. Migrations run per version from each
+marker in `database_schema.sql`, after a `schema-v<N>-backup-*` copy.
+
 ## Exports and restart recovery
 
 Native and Python publishers derive Markdown/JSONL from committed rows. JSONL

@@ -39,7 +39,130 @@ static char *contents(const char *path) {
   fclose(f);
   return data;
 }
+/* Call images and manual corrections: copies beside the transcript,
+ * Markdown placement, append-only history and its folder export. */
+static void images_and_corrections(void) {
+  char directory[] = "/tmp/ascolto-images-XXXXXX";
+  if (!mkdtemp(directory))
+    return;
+  char config[1024], folder[1100], md[1200], jsonl[1200], original[1200],
+      edits[1200];
+  snprintf(config, sizeof(config), "%s/config.json", directory);
+  snprintf(folder, sizeof(folder), "%s/Call", directory);
+  CHECK(!mkdir(folder, 0700));
+  snprintf(md, sizeof(md), "%s/transcript.md", folder);
+  snprintf(jsonl, sizeof(jsonl), "%s/transcript.jsonl", folder);
+  snprintf(edits, sizeof(edits), "%s/transcript-edits.jsonl", folder);
+  snprintf(original, sizeof(original), "%s/Screen shot 1.png", directory);
+  FILE *file = fopen(original, "wb");
+  CHECK(file != NULL);
+  if (file) {
+    fputs("PNGDATA", file);
+    fclose(file);
+  }
+  ascolto_db_session_t values = {.started_at_ms = ascolto_db_now_ms(),
+                                 .capture_backend = "coreaudio",
+                                 .call_title = "Images"};
+  int64_t session = 0;
+  CHECK(!ascolto_storage_session(config, &values, md, jsonl, &session));
+  ascolto_storage_writer_t writer = {.session = session};
+  ascolto_db_utterance_t turn = {.session_id = session, .start_ms = 1000,
+                                 .end_ms = 2000, .channel = "SYS",
+                                 .speaker_label = "SPEAKER_1",
+                                 .text = "First turn"};
+  CHECK(!ascolto_storage_write(config, &writer, &turn));
+  turn.start_ms = 5000;
+  turn.end_ms = 6000;
+  turn.text = "Second turn";
+  CHECK(!ascolto_storage_write(config, &writer, &turn));
+
+  int64_t first = 0, second = 0;
+  CHECK(!ascolto_storage_image_add(config, session, original, 3000,
+                                   "screenshot", 1234, &first));
+  CHECK(!ascolto_storage_image_add(config, session, original, 9000, "dropped",
+                                   0, &second));
+  CHECK(first > 0 && second > first);
+  char copy[1300], copy2[1300];
+  snprintf(copy, sizeof(copy), "%s/Screenshots/Screen shot 1.png", folder);
+  snprintf(copy2, sizeof(copy2), "%s/Screenshots/Screen shot 1 2.png", folder);
+  char *text = contents(copy);
+  CHECK(text && !strcmp(text, "PNGDATA"));
+  free(text);
+  CHECK(access(copy2, R_OK) == 0);
+  text = contents(md);
+  /* The first image sits between the turns, the second after the last. */
+  char *one = text ? strstr(text, "First turn") : NULL;
+  char *image = text ? strstr(text, "![00:00:03](<Screenshots/Screen shot 1.png>)") : NULL;
+  char *two = text ? strstr(text, "Second turn") : NULL;
+  char *last = text ? strstr(text, "![00:00:09](<Screenshots/Screen shot 1 2.png>)") : NULL;
+  CHECK(one && image && two && last && one < image && image < two && two < last);
+  free(text);
+  CHECK(!ascolto_storage_image_move(config, second, 0));
+  text = contents(md);
+  last = text ? strstr(text, "Screen shot 1 2.png") : NULL;
+  one = text ? strstr(text, "First turn") : NULL;
+  CHECK(last && one && last < one);
+  free(text);
+  CHECK(!ascolto_storage_image_remove(config, second));
+  CHECK(access(copy2, F_OK) != 0 && access(original, R_OK) == 0);
+  text = contents(md);
+  CHECK(text && !strstr(text, "Screen shot 1 2.png"));
+  free(text);
+  CHECK(ascolto_storage_image_remove(config, second) == SQLITE_NOTFOUND);
+
+  ascolto_db_t *db = NULL;
+  CHECK(!ascolto_storage_open(config, &db));
+  int64_t utterance = 0;
+  sqlite3_stmt *query = NULL;
+  if (!sqlite3_prepare_v2(ascolto_db_sqlite(db),
+                          "SELECT id FROM utterances WHERE text='First turn'",
+                          -1, &query, NULL) &&
+      sqlite3_step(query) == SQLITE_ROW)
+    utterance = sqlite3_column_int64(query, 0);
+  sqlite3_finalize(query);
+  CHECK(utterance > 0);
+  CHECK(access(edits, F_OK) != 0);
+  CHECK(ascolto_storage_utterance_text(config, utterance, "  \n", "user") ==
+        SQLITE_MISUSE);
+  CHECK(!ascolto_storage_utterance_text(config, utterance, "First turn",
+                                        "user"));
+  CHECK(count(db, "SELECT count(*) FROM utterance_edits") == 0);
+  CHECK(!ascolto_storage_utterance_text(config, utterance, "Fixed turn",
+                                        "user"));
+  CHECK(!ascolto_storage_utterance_text(config, utterance, "First turn",
+                                        "user"));
+  CHECK(count(db, "SELECT count(*) FROM utterance_edits WHERE field='text'") ==
+        2);
+  CHECK(count(db, "SELECT count(*) FROM utterances WHERE text='First turn'") ==
+        1);
+  char created[64];
+  CHECK(!ascolto_storage_utterance_speaker(config, utterance, NULL, "user",
+                                           created, sizeof(created)));
+  CHECK(!strcmp(created, "SPEAKER_2"));
+  CHECK(count(db, "SELECT count(*) FROM speakers WHERE channel='SYS'") == 2);
+  CHECK(!ascolto_storage_utterance_speaker(config, utterance, "SPEAKER_1",
+                                           "user", created, sizeof(created)));
+  CHECK(!*created);
+  CHECK(count(db, "SELECT count(*) FROM utterance_edits WHERE "
+                  "field='speaker'") == 2);
+  text = contents(edits);
+  CHECK(text && strstr(text, "\"before\":\"First turn\"") &&
+        strstr(text, "\"after\":\"Fixed turn\"") &&
+        strstr(text, "\"start_ms\":1000") &&
+        strstr(text, "\"after\":\"SPEAKER_2\"") &&
+        strstr(text, "\"author\":\"user\""));
+  free(text);
+  text = contents(md);
+  CHECK(text && strstr(text, "First turn"));
+  free(text);
+  /* Deleting the call removes its images and history with it. */
+  CHECK(!ascolto_storage_session_delete(config, session));
+  CHECK(count(db, "SELECT count(*) FROM call_images") == 0);
+  CHECK(count(db, "SELECT count(*) FROM utterance_edits") == 0);
+  ascolto_db_close(db);
+}
 int main(void) {
+  images_and_corrections();
   char *vocabulary =
       ascolto_storage_vocabulary(" Alpha, Beta\nName with spaces ");
   CHECK(vocabulary &&
