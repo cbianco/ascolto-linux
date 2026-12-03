@@ -204,11 +204,22 @@ static NSString* menu_text(const char* text) {
         NSString* config = menu_text(snapshot->config.config_path);
         if (!config.length) return;
         self.imageCapture = [[AscoltoImageCapture alloc] initWithConfigPath:config];
-        self.imageCapture.added = ^(int64_t sessionID, AscoltoCapturedImage* image, BOOL notify) {
+        __weak AscoltoMenuController* weakSelf = self;
+        AscoltoSetImageNotificationHandler(^(int64_t sessionID, int64_t imageID) {
+            AscoltoMenuController* current = weakSelf;
+            if (current) [current.settingsWindow showCallForSession:sessionID revealImage:imageID];
+        });
+        self.imageCapture.added = ^(int64_t sessionID, int64_t imageID, AscoltoCapturedImage* image, BOOL notify) {
             if (!notify) return;
+            /* The thumbnail is copied now: a clipboard file is removed after. */
+            NSString* folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+            NSString* copy = [folder stringByAppendingPathComponent:image.path.lastPathComponent];
+            BOOL copied = [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL] &&
+                          [NSFileManager.defaultManager copyItemAtPath:image.path toPath:copy error:NULL];
             AscoltoLoadCallReadiness(config, sessionID, ^(NSString* state, NSString* title) {
                 (void)state;
-                AscoltoPostImageNotification(sessionID, title, image.source, nil, image.date);
+                AscoltoPostImageNotification(sessionID, imageID, title, image.source, copied ? copy : nil, image.date);
+                [NSFileManager.defaultManager removeItemAtPath:folder error:NULL];
             });
         };
     }

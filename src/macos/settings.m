@@ -1419,6 +1419,11 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
     [[self callsController] openSession:sessionID];
 }
 
+- (void)showCallForSession:(int64_t)sessionID revealImage:(int64_t)imageID {
+    [self showCalls];
+    [[self callsController] openSession:sessionID revealImage:imageID];
+}
+
 - (void)selectInterfaceLanguagePreference:(NSPopUpButton*)sender {
     NSString* preference = sender.selectedItem.representedObject ?: @"system";
     if ([preference isEqual:@"system"]) AscoltoSetFollowSystemLanguage(YES);

@@ -6,6 +6,7 @@
 #import "live_panel.h"
 #import "image_capture.h"
 #import <Quartz/Quartz.h>
+#import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include "ascolto.h"
 #include "ascolto/ai_settings.h"
@@ -1049,6 +1050,9 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 @property (nonatomic, strong) AscoltoCallTurn* historyTurn;
 @property (nonatomic, strong) NSPopover* historyPopover;
 @property (nonatomic, assign) NSInteger speakerTurnIndex;
+@property (nonatomic, assign) int64_t revealImageID;
+@property (nonatomic, assign) int64_t revealImageSession;
+@property (nonatomic, strong) NSTimer* actionMessageTimer;
 @property (nonatomic, strong) NSView* listPage;
 @property (nonatomic, strong) NSStackView* listStack;
 @property (nonatomic, strong) NSTextField* search;
@@ -3748,6 +3752,8 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         pill.identifier = [@"turnMove:" stringByAppendingString:other];
         pill.tag = self.speakerTurnIndex;
         pill.layer.cornerRadius = 13;
+        CGFloat textWidth = ceil([title sizeWithAttributes:@{NSFontAttributeName: [NSFont systemFontOfSize:13 weight:NSFontWeightMedium]}].width);
+        [pill.widthAnchor constraintGreaterThanOrEqualToConstant:textWidth + 24].active = YES;
         [pill.heightAnchor constraintEqualToConstant:26].active = YES;
         [pills addObject:pill];
         if (pills.count >= 4) break;
@@ -4499,6 +4505,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         if (!strongSelf || !strongSelf.selected || strongSelf.selected.sessionID != sessionID) return;
         strongSelf.detail = detail;
         [strongSelf renderDetail];
+        [strongSelf revealPendingImage];
     });
 }
 
@@ -4806,8 +4813,10 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     NSInteger corrections = self.selected.sessionID == sessionID ? self.detail.correctionCount : 0;
     if (corrections > 0) {
         body.identifier = @"retranscribeBody";
-        body.stringValue = [NSString stringWithFormat:@"%@ %@", body.stringValue,
-            [NSString stringWithFormat:ASTR(@"Your %ld corrections stay in the current version; the new one starts from the model's text."), (long)corrections]];
+        NSString* note = corrections == 1
+            ? ASTR(@"Your correction stays in the current version; the new one starts from the model's text.")
+            : [NSString stringWithFormat:ASTR(@"Your %ld corrections stay in the current version; the new one starts from the model's text."), (long)corrections];
+        body.stringValue = [NSString stringWithFormat:@"%@ %@", body.stringValue, note];
         body.frame = NSMakeRect(28, 52, 432, 70);
     }
     body.cell.wraps = YES;

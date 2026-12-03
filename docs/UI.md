@@ -271,8 +271,8 @@ default app. The transcript tab renders
 the committed turns in time order, each with a speaker avatar, name and start
 time; a speaker keeps one pastel colour across turns and the Dettagli column.
 Archives without committed rows still show their saved Markdown.
-Call images sit between the turns at their offset as a thumbnail about 240 pt
-wide with its time, in every view mode and transcript version; a click opens
+Call images sit between the turns at their offset as a thumbnail 240 pt wide
+that keeps the picture's proportions, with its time, in every view mode and transcript version; a click opens
 Quick Look, the hover × or right-click Rimuovi removes the call's copy after a
 confirmation. Images dropped from the Finder go to their capture time when it
 falls inside the call, otherwise to the drop point; dragging a thumbnail moves
@@ -280,7 +280,8 @@ it, with a dashed placeholder between turns, and it takes the start of the turn
 that follows. ⌘V pastes the clipboard image at the moment it was copied during
 the call, else at the player position. During a call `image_capture.m` adds
 screenshots (Spotlight, with a 15 s tail after the end) and clipboard images,
-outside pauses, and posts a grouped notification; three switches under
+outside pauses, and posts a grouped notification with the thumbnail whose click
+opens the call on the Transcript tab scrolled to the image; three switches under
 Trascrizione › Immagini control them. After the call a turn is corrected in
 place by double-click or right-click Correggi (Return saves, Shift-Return breaks
 the line, Escape cancels); Sposta a parlante and the speaker editor's "Solo

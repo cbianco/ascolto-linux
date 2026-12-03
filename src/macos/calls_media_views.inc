@@ -19,6 +19,23 @@ static dispatch_queue_t thumbnail_queue(void) {
     return queue;
 }
 
+/* The thumbnail keeps the picture's proportions at 240 points wide, within
+ * sensible bounds. Only the file's header is read. */
+static CGFloat thumbnail_height(NSString* path) {
+    CGFloat height = 150;
+    CGImageSourceRef source = path.length ? CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL) : NULL;
+    if (!source) return height;
+    CFDictionaryRef properties = CGImageSourceCopyPropertiesAtIndex(source, 0, NULL);
+    if (properties) {
+        NSNumber* width = ((__bridge NSDictionary*)properties)[(NSString*)kCGImagePropertyPixelWidth];
+        NSNumber* pixels = ((__bridge NSDictionary*)properties)[(NSString*)kCGImagePropertyPixelHeight];
+        if (width.doubleValue > 0 && pixels.doubleValue > 0) height = 240.0 * pixels.doubleValue / width.doubleValue;
+        CFRelease(properties);
+    }
+    CFRelease(source);
+    return MIN(MAX(round(height), 60), 360);
+}
+
 /* One image of the call inside the transcript: its time above a thumbnail
  * about 240 points wide. A click opens it, the hover × and the context menu
  * remove it, and dragging it moves it to another point of the chat. */
@@ -84,7 +101,7 @@ static dispatch_queue_t thumbnail_queue(void) {
         [thumbnail.leadingAnchor constraintEqualToAnchor:stamp.leadingAnchor],
         [thumbnail.topAnchor constraintEqualToAnchor:stamp.bottomAnchor constant:6],
         [thumbnail.widthAnchor constraintEqualToConstant:240],
-        [thumbnail.heightAnchor constraintEqualToConstant:150],
+        [thumbnail.heightAnchor constraintEqualToConstant:thumbnail_height(image.path)],
         [thumbnail.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-8],
         [remove.centerXAnchor constraintEqualToAnchor:thumbnail.trailingAnchor constant:-4],
         [remove.centerYAnchor constraintEqualToAnchor:thumbnail.topAnchor constant:4],

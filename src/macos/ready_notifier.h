@@ -25,3 +25,5 @@ void AscoltoLoadCallReadiness(NSString* configPath, int64_t sessionID,
  * session. Without an app bundle (tests, harnesses) nothing is posted. */
 void AscoltoPostReadyNotification(int64_t sessionID, NSString* title, BOOL failed);
 void AscoltoSetReadyNotificationHandler(void (^open)(int64_t sessionID));
+/* A click on an image notification opens the call scrolled to that image. */
+void AscoltoSetImageNotificationHandler(void (^open)(int64_t sessionID, int64_t imageID));

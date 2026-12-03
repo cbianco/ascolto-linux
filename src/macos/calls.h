@@ -31,6 +31,8 @@
 - (void)reload;
 /* Opens one call's detail, now or as soon as the list has loaded it. */
 - (void)openSession:(int64_t)sessionID;
+/* Opens the call on its Transcript tab, scrolled to one of its images. */
+- (void)openSession:(int64_t)sessionID revealImage:(int64_t)imageID;
 - (void)importFolderAtPath:(NSString*)folderPath;
 - (void)stopLoading;
 /* Re-reads copied permission and session state so the setup banner and the

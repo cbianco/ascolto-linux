@@ -6,6 +6,7 @@
 - (void)showCalls;
 /* Opens the Call page on one call's detail, as a ready notification does. */
 - (void)showCallForSession:(int64_t)sessionID;
+- (void)showCallForSession:(int64_t)sessionID revealImage:(int64_t)imageID;
 /* Re-present the shared window without changing the current section. */
 - (void)presentWindow;
 - (void)showSection:(NSString*)identifier;

@@ -435,6 +435,7 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"Translated from the text before the correction": @"Tradotta dal testo prima della correzione",
             @"You can correct the transcript when the call ends": @"Potrai correggere a fine call",
             @"The transcript was corrected after this summary.": @"La trascrizione è stata corretta dopo questo riassunto.",
+            @"Your correction stays in the current version; the new one starts from the model's text.": @"La tua correzione resta nella versione attuale; la nuova versione parte dal testo del modello.",
             @"Your %ld corrections stay in the current version; the new one starts from the model's text.": @"Le tue %ld correzioni restano nella versione attuale; la nuova versione parte dal testo del modello.",
             /* Transcript language selector */
             @"Original": @"Originale",

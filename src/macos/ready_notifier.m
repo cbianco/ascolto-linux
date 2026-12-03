@@ -120,6 +120,7 @@ void AscoltoLoadCallReadiness(NSString* configPath, int64_t sessionID,
  * frontmost and turns a click into the call's detail. */
 @interface AscoltoReadyNotificationDelegate : NSObject <UNUserNotificationCenterDelegate>
 @property (nonatomic, copy) void (^open)(int64_t sessionID);
+@property (nonatomic, copy) void (^openImage)(int64_t sessionID, int64_t imageID);
 @end
 
 @implementation AscoltoReadyNotificationDelegate
@@ -135,6 +136,13 @@ didReceiveNotificationResponse:(UNNotificationResponse*)response
          withCompletionHandler:(void (^)(void))completionHandler {
     (void)center;
     NSNumber* session = response.notification.request.content.userInfo[@"sessionID"];
+    NSNumber* image = response.notification.request.content.userInfo[@"imageID"];
+    void (^openImage)(int64_t, int64_t) = self.openImage;
+    if (openImage && [session isKindOfClass:NSNumber.class] && [image isKindOfClass:NSNumber.class]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ openImage(session.longLongValue, image.longLongValue); });
+        completionHandler();
+        return;
+    }
     void (^open)(int64_t) = self.open;
     if (open && [session isKindOfClass:NSNumber.class])
         dispatch_async(dispatch_get_main_queue(), ^{ open(session.longLongValue); });
@@ -153,6 +161,11 @@ static AscoltoReadyNotificationDelegate* ready_delegate(void) {
 static BOOL notifications_available(void) {
     return NSBundle.mainBundle.bundleIdentifier.length > 0 &&
            [NSBundle.mainBundle.bundlePath.pathExtension isEqual:@"app"];
+}
+
+void AscoltoSetImageNotificationHandler(void (^open)(int64_t sessionID, int64_t imageID)) {
+    if (!notifications_available()) return;
+    ready_delegate().openImage = open;
 }
 
 void AscoltoSetReadyNotificationHandler(void (^open)(int64_t sessionID)) {

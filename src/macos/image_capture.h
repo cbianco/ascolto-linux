@@ -50,9 +50,9 @@ void AscoltoRememberClipboardChange(NSInteger changeCount, NSDate* date);
 @property (nonatomic, assign) NSTimeInterval tail;
 /* Adds the file to the call; the default stores it in the archive. */
 @property (nonatomic, copy) void (^add)(int64_t sessionID, AscoltoCapturedImage* image, int64_t offsetMS,
-                                         void (^done)(BOOL added));
+                                         void (^done)(int64_t imageID));
 /* Called after an image was added: notify (when enabled) and refresh views. */
-@property (nonatomic, copy) void (^added)(int64_t sessionID, AscoltoCapturedImage* image, BOOL notify);
+@property (nonatomic, copy) void (^added)(int64_t sessionID, int64_t imageID, AscoltoCapturedImage* image, BOOL notify);
 /* Recording state of the current call; session 0 means no call. The options
  * are read when a call starts. started is the call's start time. */
 - (void)updateSession:(int64_t)sessionID started:(NSDate*)started paused:(BOOL)paused
@@ -67,5 +67,5 @@ extern NSNotificationName const AscoltoCallImagesChangedNotification;
 
 /* Posts "Screenshot aggiunto" for one added image, grouped per call; a click
  * opens the call through the ready-notification handler. */
-void AscoltoPostImageNotification(int64_t sessionID, NSString* callTitle, NSString* source,
+void AscoltoPostImageNotification(int64_t sessionID, int64_t imageID, NSString* callTitle, NSString* source,
                                   NSString* path, NSDate* date);

@@ -166,9 +166,8 @@ void AscoltoRememberClipboardChange(NSInteger changeCount, NSDate* date) {
     _screenshots = [AscoltoScreenshotSource new];
     _clipboard = [AscoltoClipboardSource new];
     NSString* config = _config;
-    _add = ^(int64_t sessionID, AscoltoCapturedImage* image, int64_t offsetMS, void (^done)(BOOL)) {
-        AscoltoAddCallImage(config, sessionID, image.path, offsetMS, image.source, image.date,
-                            ^(int64_t imageID) { done(imageID > 0); });
+    _add = ^(int64_t sessionID, AscoltoCapturedImage* image, int64_t offsetMS, void (^done)(int64_t)) {
+        AscoltoAddCallImage(config, sessionID, image.path, offsetMS, image.source, image.date, done);
     };
     return self;
 }
@@ -259,11 +258,13 @@ void AscoltoRememberClipboardChange(NSInteger changeCount, NSDate* date) {
     int64_t offset = (int64_t)([image.date timeIntervalSinceDate:_started] * 1000.0);
     BOOL notify = _notify;
     __weak AscoltoImageCapture* weakSelf = self;
-    self.add(session, image, MAX(0, offset), ^(BOOL added) {
-        if (image.temporary) [NSFileManager.defaultManager removeItemAtPath:image.path.stringByDeletingLastPathComponent error:NULL];
+    self.add(session, image, MAX(0, offset), ^(int64_t imageID) {
         AscoltoImageCapture* strongSelf = weakSelf;
-        if (!added || !strongSelf) return;
-        if (strongSelf.added) strongSelf.added(session, image, notify);
+        /* The notification copies the file for its thumbnail before a
+           temporary clipboard file goes away. */
+        if (imageID > 0 && strongSelf.added) strongSelf.added(session, imageID, image, notify);
+        if (image.temporary) [NSFileManager.defaultManager removeItemAtPath:image.path.stringByDeletingLastPathComponent error:NULL];
+        if (imageID <= 0 || !strongSelf) return;
         [NSNotificationCenter.defaultCenter postNotificationName:AscoltoCallImagesChangedNotification object:nil
                                                         userInfo:@{@"sessionID": @(session)}];
     });
@@ -279,7 +280,7 @@ static BOOL notifications_available(void) {
            [NSBundle.mainBundle.bundlePath.pathExtension isEqual:@"app"];
 }
 
-void AscoltoPostImageNotification(int64_t sessionID, NSString* callTitle, NSString* source,
+void AscoltoPostImageNotification(int64_t sessionID, int64_t imageID, NSString* callTitle, NSString* source,
                                   NSString* path, NSDate* date) {
     if (!notifications_available()) return;
     UNUserNotificationCenter* center = UNUserNotificationCenter.currentNotificationCenter;
@@ -290,7 +291,7 @@ void AscoltoPostImageNotification(int64_t sessionID, NSString* callTitle, NSStri
     formatter.timeStyle = NSDateFormatterMediumStyle;
     NSString* call = callTitle.length ? callTitle : ASTR(@"Unknown call");
     content.body = date ? [NSString stringWithFormat:@"%@ · %@", call, [formatter stringFromDate:date]] : call;
-    content.userInfo = @{@"sessionID": @(sessionID)};
+    content.userInfo = @{@"sessionID": @(sessionID), @"imageID": @(imageID)};
     content.threadIdentifier = [NSString stringWithFormat:@"call-images-%lld", (long long)sessionID];
     content.sound = nil;
     /* The system moves an attachment's file, so it gets its own copy. */

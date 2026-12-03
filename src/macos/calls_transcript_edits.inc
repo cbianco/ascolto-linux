@@ -313,8 +313,8 @@ static NSDate* image_capture_date(NSURL* url) {
         [accepted addObject:@[url.path, @(offset), date ?: (id)NSNull.null]];
     }
     [self clearActionMessage];
-    if (rejected) self.actionMessage = ASTR(@"Videos and other files can't be added, only images.");
-    if (!accepted.count) { [self renderDetail]; return NO; }
+    if (rejected) [self showTransientMessage:ASTR(@"Videos and other files can't be added, only images.")];
+    if (!accepted.count) return NO;
     __block NSUInteger pending = accepted.count;
     __weak AscoltoCallsViewController* weakSelf = self;
     for (NSArray* entry in accepted) {
@@ -614,7 +614,7 @@ static NSDate* image_capture_date(NSURL* url) {
     NSInteger index = sender.tag;
     AscoltoCallTurn* turn = [self turnAtIndex:index];
     if (!turn.utteranceID || index >= (NSInteger)self.turnViews.count) return;
-    NSString* model = self.detail.transcriptionModelID;
+    NSString* model = self.detail.transcriptionModelID.length ? self.detail.transcriptionModelID : ASTR(@"Transcription model");
     __weak AscoltoCallsViewController* weakSelf = self;
     AscoltoLoadTurnHistory([self configPath], turn.utteranceID, model, ^(NSArray<AscoltoTurnEdit*>* edits) {
         [weakSelf presentHistory:edits forTurn:turn index:index];
@@ -680,4 +680,58 @@ static NSDate* image_capture_date(NSURL* url) {
     AscoltoTurnEdit* edit = edits[(NSUInteger)sender.tag];
     BOOL speaker = [edit.field isEqual:@"speaker"];
     [self applyTurnText:speaker ? nil : edit.value speaker:speaker ? edit.value : nil turn:turn call:self.selected];
+}
+
+#pragma mark - Revealing an image
+
+- (void)openSession:(int64_t)sessionID revealImage:(int64_t)imageID {
+    self.revealImageID = imageID;
+    self.revealImageSession = sessionID;
+    if (self.selected.sessionID == sessionID && self.detail) {
+        [self loadDetailFor:self.selected];
+        return;
+    }
+    [self openSession:sessionID];
+}
+
+/* After the detail loads: the Transcript tab, scrolled to the image. */
+- (void)revealPendingImage {
+    int64_t imageID = self.revealImageID;
+    if (imageID <= 0 || self.selected.sessionID != self.revealImageSession) return;
+    self.revealImageID = 0;
+    BOOL present = NO;
+    for (AscoltoCallImage* image in self.detail.images) present = present || image.imageID == imageID;
+    if (!present) return;
+    if (self.detailTab != 1) {
+        self.detailTab = 1;
+        [self renderDetail];
+    }
+    NSString* identifier = [NSString stringWithFormat:@"imageRow:%lld", (long long)imageID];
+    NSView* row = nil;
+    for (NSView* view in self.transcriptStack.arrangedSubviews)
+        if ([view.identifier isEqual:identifier]) row = view;
+    NSView* document = self.transcriptScroll.documentView;
+    if (!row || !document) return;
+    [document layoutSubtreeIfNeeded];
+    NSRect target = [row convertRect:row.bounds toView:document];
+    self.following = NO;
+    self.adjustingScroll = YES;
+    [document scrollRectToVisible:NSInsetRect(target, 0, -16)];
+    [self.transcriptScroll reflectScrolledClipView:self.transcriptScroll.contentView];
+    self.adjustingScroll = NO;
+}
+
+/* A short notice that goes away by itself, unless another replaced it. */
+- (void)showTransientMessage:(NSString*)message {
+    self.actionMessage = message;
+    [self renderDetail];
+    [self.actionMessageTimer invalidate];
+    __weak AscoltoCallsViewController* weakSelf = self;
+    self.actionMessageTimer = [NSTimer scheduledTimerWithTimeInterval:6 repeats:NO block:^(NSTimer* timer) {
+        (void)timer;
+        AscoltoCallsViewController* strongSelf = weakSelf;
+        if (!strongSelf || ![strongSelf.actionMessage isEqual:message]) return;
+        [strongSelf clearActionMessage];
+        [strongSelf renderDetail];
+    }];
 }

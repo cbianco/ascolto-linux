@@ -973,14 +973,15 @@ static void test_image_capture_window(void) {
   NSMutableArray<NSString *> *added = [NSMutableArray array];
   NSMutableArray<NSNumber *> *offsets = [NSMutableArray array];
   __block NSInteger notified = 0;
-  capture.add = ^(int64_t session, AscoltoCapturedImage *image, int64_t offset, void (^done)(BOOL)) {
+  capture.add = ^(int64_t session, AscoltoCapturedImage *image, int64_t offset, void (^done)(int64_t)) {
     assert(session == 7);
     [added addObject:image.path];
     [offsets addObject:@(offset)];
-    done(YES);
+    done((int64_t)added.count);
   };
-  capture.added = ^(int64_t session, AscoltoCapturedImage *image, BOOL notify) {
+  capture.added = ^(int64_t session, int64_t imageID, AscoltoCapturedImage *image, BOOL notify) {
     (void)session; (void)image;
+    assert(imageID > 0);
     if (notify) notified++;
   };
   NSDate *start = [NSDate dateWithTimeIntervalSinceNow:-60];
@@ -1202,8 +1203,93 @@ static void test_images_and_corrections(void) {
   click_tab(container, @"detailTabSummary");
   pump_run_loop(0.3);
   assert(view_with_identifier(container, @"recapStale"));
+
+  /* A thumbnail keeps the picture's proportions: 320×200 at 240 wide. */
+  click_tab(container, @"detailTabTranscript");
+  pump_run_loop(0.5);
+  NSImageView *thumb = (NSImageView *)view_with_identifier(container,
+      [NSString stringWithFormat:@"imageThumbnail:%lld", (long long)whiteboard]);
+  [container layoutSubtreeIfNeeded];
+  assert(thumb && fabs(NSHeight(thumb.frame) - 150) < 0.5 && fabs(NSWidth(thumb.frame) - 240) < 0.5);
+
+  /* The speaker editor opened from a turn moves only that turn. */
+  [(NSButton *)view_with_identifier(container, @"turnSpeaker:SPEAKER_1") performClick:nil];
+  pump_run_loop(0.2);
+  assert(view_with_identifier(container, @"speakerMoveRow"));
+  NSButton *toTwo = (NSButton *)view_with_identifier(container, @"turnMove:SPEAKER_2");
+  assert(toTwo && view_with_identifier(container, @"turnMove:"));
+  save_preview(window, @"call-detail-speaker-move.png");
+  [toTwo performClick:nil];
+  wait_for(^BOOL { return db_value(directory, @"SELECT count(*) FROM utterances u JOIN speakers s ON s.id=u.speaker_id WHERE u.start_ms=10000 AND s.label='SPEAKER_2'") == 1; });
+  pump_run_loop(0.5);
+  assert(view_with_identifier(container, @"turnCorrected:0"));
+
+  /* Cronologia lists the steps with Ripristina. */
+  NSMenuItem *historyItem = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
+  historyItem.tag = 0;
+  ((void (*)(id, SEL, id))objc_msgSend)(calls, NSSelectorFromString(@"showTurnHistory:"), historyItem);
+  wait_for(^BOOL { return [calls valueForKey:@"historyPopover"] != nil; });
+  NSPopover *popover = [calls valueForKey:@"historyPopover"];
+  NSView *historyView = popover.contentViewController.view;
+  historyView.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+  NSButton *firstRestore = (NSButton *)view_with_identifier(historyView, @"historyRestore:0");
+  assert([firstRestore.title isEqual:@"Ripristina"]);
+  assert(view_with_identifier(historyView, @"historyRestore:0"));
+  [historyView layoutSubtreeIfNeeded];
+  if (NSIsEmptyRect(historyView.bounds)) [historyView setFrameSize:historyView.fittingSize];
+  [historyView layoutSubtreeIfNeeded];
+  {
+    NSBitmapImageRep *bitmap = [historyView bitmapImageRepForCachingDisplayInRect:historyView.bounds];
+    [historyView cacheDisplayInRect:historyView.bounds toBitmapImageRep:bitmap];
+    assert([[bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
+        writeToFile:@"build/history-previews/call-detail-turn-history.png" atomically:YES]);
+  }
+  [popover close];
+
+  /* Retranscribing says the corrections stay in this version. */
+  [calls presentRetranscriptionForSession:call language:@"it" window:window completion:nil];
+  pump_run_loop(0.3);
+  NSPanel *sheet = [calls valueForKey:@"retranscriptionSheet"];
+  assert(sheet);
+  NSTextField *sheetBody = (NSTextField *)view_with_identifier(sheet.contentView, @"retranscribeBody");
+  assert(sheetBody && [sheetBody.stringValue containsString:@"La tua correzione resta nella versione attuale"]);
+  {
+    NSView *content = sheet.contentView;
+    NSBitmapImageRep *bitmap = [content bitmapImageRepForCachingDisplayInRect:content.bounds];
+    [content cacheDisplayInRect:content.bounds toBitmapImageRep:bitmap];
+    assert([[bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
+        writeToFile:@"build/history-previews/call-detail-retranscribe-corrections.png" atomically:YES]);
+  }
+  [(NSButton *)view_with_identifier(sheet.contentView, @"retranscribeCancel") performClick:nil];
+  pump_run_loop(0.3);
+  assert([calls valueForKey:@"retranscriptionSheet"] == nil);
+
+  /* A notification click opens the call on its Transcript, at the image. */
+  click_tab(container, @"detailTabSummary");
+  pump_run_loop(0.3);
+  [calls openSession:call revealImage:whiteboard];
+  wait_for(^BOOL { return [[calls valueForKey:@"detailTab"] integerValue] == 1; });
+  pump_run_loop(0.3);
+  NSScrollView *scroll = [calls valueForKey:@"transcriptScroll"];
+  NSView *revealed = view_with_identifier(container, [NSString stringWithFormat:@"imageRow:%lld", (long long)whiteboard]);
+  assert(scroll && revealed);
+  NSRect visible = [revealed convertRect:revealed.bounds toView:scroll.documentView];
+  assert(NSIntersectsRect(visible, scroll.contentView.bounds));
+
+  /* During the call the live transcript shows the images too. */
+  calls.snapshot = ^NSDictionary * {
+    return @{@"configPath": configPath, @"recordingSessionID": @(call), @"state": @(ASCOLTO_STATE_RECORDING)};
+  };
+  [calls reload];
+  pump_run_loop(0.4);
+  [calls openSession:call];
+  pump_run_loop(0.5);
+  assert([[calls valueForKey:@"detailTab"] integerValue] == 1);
+  assert(view_with_identifier(container, @"liveTranscriptNote"));
+  assert(view_with_identifier(container, [NSString stringWithFormat:@"imageRow:%lld", (long long)whiteboard]));
+  assert(!view_with_identifier(container, @"turnCorrected:0"));
   window.contentViewController = nil;
-  printf("Images and corrections: thumbnails between turns, Quick Look, confirmed removal, Finder drop by time, move, paste, in-place correction, speaker move, history restore and stale summary PASS; build/history-previews/call-detail-{transcript-image,image-remove,image-drop-placeholder,turn-editing,turn-corrected}.png written\n");
+  printf("Images and corrections: thumbnails between turns, Quick Look, confirmed removal, Finder drop by time, move, paste, in-place correction, speaker move, history restore and stale summary, proportional thumbnails, single-turn speaker move, history popover, retranscription notice, reveal from a notification and live images PASS; build/history-previews/call-detail-{transcript-image,image-remove,image-drop-placeholder,turn-editing,turn-corrected,speaker-move,turn-history,retranscribe-corrections}.png written\n");
 }
 
 static void write_detail_preview(AscoltoSettingsWindow *mainWindow, NSWindow *window,
