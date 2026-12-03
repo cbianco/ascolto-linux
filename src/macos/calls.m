@@ -1244,7 +1244,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     return self;
 }
 
-/* One set of formatters: search haystacks and visible dates always agree. */
+/* One set of formatters for the dates the list and detail show. */
 - (void)buildFormatters {
     self.mediumDateFormatter = [NSDateFormatter new];
     self.mediumDateFormatter.dateStyle = NSDateFormatterMediumStyle;
@@ -2450,7 +2450,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 }
 
 - (void)clearActionMessage {
-    [self.actionMessages removeObjectForKey:@(self.selected.sessionID)];
+    if (self.selected) [self.actionMessages removeObjectForKey:@(self.selected.sessionID)];
 }
 
 - (BOOL)cloudTranscriptionOffered {

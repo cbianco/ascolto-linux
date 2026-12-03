@@ -852,8 +852,10 @@ int ascolto_storage_image_add(const char *config, int64_t session,
   char folder[4096] = "";
   sqlite3_stmt *query = NULL;
   if (!sqlite3_prepare_v2(sql,
+                          /* An imported call publishes an edited copy registered
+                             after its original: images go beside that copy. */
                           "SELECT path FROM artifacts WHERE session_id=? AND "
-                          "kind='transcript_md'",
+                          "kind='transcript_md' ORDER BY id DESC LIMIT 1",
                           -1, &query, NULL)) {
     sqlite3_bind_int64(query, 1, session);
     if (sqlite3_step(query) == SQLITE_ROW)

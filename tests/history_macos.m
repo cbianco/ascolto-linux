@@ -2423,6 +2423,50 @@ static void verify_delete_shared_root(const char *directory) {
   puts("Delete in a shared root keeps unowned files... PASS");
 }
 
+/* A call's own images, its correction history and an emptied Screenshots
+ * folder belong to the call: the whole folder moves to the Trash at once. */
+static void verify_delete_call_with_images(const char *directory) {
+  NSFileManager *files = NSFileManager.defaultManager;
+  NSString *config = [@(directory) stringByAppendingPathComponent:@"config.json"];
+  for (int emptied = 0; emptied < 2; emptied++) {
+    NSString *folder = [@(directory) stringByAppendingPathComponent:
+        emptied ? @"images-call-emptied" : @"images-call"];
+    NSString *screenshots = [folder stringByAppendingPathComponent:@"Screenshots"];
+    assert([files createDirectoryAtPath:screenshots withIntermediateDirectories:YES attributes:nil error:NULL]);
+    NSString *transcript = [folder stringByAppendingPathComponent:@"transcript.md"];
+    assert([@"Transcript" writeToFile:transcript atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+    NSString *edits = [folder stringByAppendingPathComponent:@"transcript-edits.jsonl"];
+    assert([@"{\"event\":\"edit\"}\n" writeToFile:edits atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+    NSString *image = [screenshots stringByAppendingPathComponent:@"Schermata.png"];
+    sqlite3 *db = open_database(directory);
+    int64_t session = insert_session(db, "Con immagini", local_day_ms(-5, 9, 0), local_day_ms(-5, 9, 5), "{}");
+    insert_artifact(db, session, "transcript_md", transcript.fileSystemRepresentation, "ready");
+    if (!emptied) {
+      assert([@"png" writeToFile:image atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+      char sql[2048];
+      snprintf(sql, sizeof(sql), "INSERT INTO call_images(session_id,path,offset_ms,source,created_at_ms)"
+               " VALUES(%lld,'%s',1000,'dropped',1)", (long long)session, image.fileSystemRepresentation);
+      assert(sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK);
+    }
+    sqlite3_close(db);
+
+    __block BOOL done = NO, deleted = NO;
+    __block NSArray<NSString *> *moved = nil;
+    AscoltoDeleteCall(config, session, ^(BOOL ok, NSArray<NSString *> *trashedPaths) {
+      deleted = ok;
+      moved = trashedPaths;
+      done = YES;
+    });
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:10];
+    while (!done && limit.timeIntervalSinceNow > 0) pump_run_loop(0.05);
+    assert(done && deleted);
+    assert(![files fileExistsAtPath:folder]);
+    assert(moved.count == 1);
+    for (NSString *path in moved) assert([files removeItemAtPath:path error:NULL]);
+  }
+  puts("Delete moves a call folder with its images, edit history and empty Screenshots... PASS");
+}
+
 /* A failed row transaction leaves every original file in place. */
 static void verify_delete_restores_on_failure(const char *directory) {
   NSFileManager *files = NSFileManager.defaultManager;
@@ -5908,6 +5952,7 @@ int main(int argc, const char **argv) {
         }];
         if (history_check_enabled("delete_flat_legacy")) verify_delete_flat_legacy(directory);
         if (history_check_enabled("delete_shared_root")) verify_delete_shared_root(directory);
+        if (history_check_enabled("delete_call_with_images")) verify_delete_call_with_images(directory);
         if (history_check_enabled("delete_restores_on_failure")) verify_delete_restores_on_failure(directory);
         if (history_check_enabled("pending_trash_recovery")) verify_pending_trash_recovery(directory);
         if (history_check_enabled("delete_busy_family")) verify_delete_busy_family(directory);

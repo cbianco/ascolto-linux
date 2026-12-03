@@ -918,11 +918,16 @@ static NSArray<NSNumber*>* deletion_family(sqlite3* db, int64_t session) {
 static BOOL collect_owned_paths(sqlite3* db, NSArray<NSNumber*>* family,
                                 NSMutableSet* own, NSMutableSet* other, NSMutableSet* ready) {
     sqlite3_stmt* q = NULL;
-    /* A call's images are its own copies. A native job also records its two raw paths and the transcript at which
+    /* A call's images, the correction history and the Screenshots folder beside
+     * its transcript are its own. A native job also records its two raw paths and the transcript at which
      * the recorder opened its two live-caption files. Imported files have no
      * such association. Empty and unknown siblings never become owned. */
     const char* sql = "SELECT session_id,path,state='ready',1 FROM artifacts UNION ALL "
         "SELECT session_id,path,0,1 FROM call_images UNION ALL "
+        "SELECT session_id,substr(path,1,length(path)-length('transcript.md')) || 'transcript-edits.jsonl',0,1 "
+        "FROM artifacts WHERE kind='transcript_md' AND path LIKE '%/transcript.md' UNION ALL "
+        "SELECT session_id,substr(path,1,length(path)-length('transcript.md')) || 'Screenshots',0,1 "
+        "FROM artifacts WHERE kind='transcript_md' AND path LIKE '%/transcript.md' UNION ALL "
         "SELECT session_id,mic_path,0,1 FROM native_transcription_jobs UNION ALL "
         "SELECT session_id,sys_path,0,1 FROM native_transcription_jobs UNION ALL "
         "SELECT a.session_id,substr(a.path,1,length(a.path)-length('transcript.md')) || 'Live-translation/' || f.name,0,1 "
@@ -977,8 +982,11 @@ static NSDictionary* deletion_plan(sqlite3* db, NSArray<NSNumber*>* family, NSSt
         NSDictionary* tree = tree_snapshot(folder, permitted);
         if (!tree) continue;
         for (NSString* entry in tree) {
-            NSSet* permitted = [tree[entry] hasPrefix:@"d:"] ? parents : own;
-            if (![permitted containsObject:entry]) { eligible = NO; break; }
+            /* A directory is either on the way to an owned file or owned itself,
+             * like an emptied Screenshots folder. */
+            BOOL directory = [tree[entry] hasPrefix:@"d:"];
+            if (!(directory ? [parents containsObject:entry] || [own containsObject:entry]
+                            : [own containsObject:entry])) { eligible = NO; break; }
         }
         if (eligible) targets[folder] = tree;
     }
