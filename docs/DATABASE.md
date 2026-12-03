@@ -65,8 +65,11 @@ scoped to session and channel; its foreign key rejects cross-call/channel links.
 
 Utterance metadata retains acoustic/ASR diagnostics. Session metadata retains
 calendar organizer, attendees, agenda, application/audio names and capture
-counters. Audio stays on disk: mark M4A or MIC/SYS FLAC artifacts ready only after
-successful finalization. No database API deletes filesystem resources. Paths are
+counters. Audio stays on disk: mark M4A or MIC/SYS channel artifacts ready only after
+successful finalization. `audio_mic_flac` and `audio_sys_flac` name one channel's
+recording whatever its codec: Linux writes FLAC, macOS writes `microphone.m4a` and
+`call.m4a` (AAC), both rows in one transaction; `audio_m4a` is the stereo archive
+of older macOS calls. No database API deletes filesystem resources. Paths are
 normalized absolute bound values, supporting apostrophes/Unicode and surviving
 future output-directory changes. `ascolto_db_sqlite()` exposes the same connection
 for additional bound queries, without bypassing its transaction/foreign keys.

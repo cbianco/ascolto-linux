@@ -406,8 +406,12 @@ void ascolto_live_app_set_cloud_recap(ascolto_live_app_t* app, bool enabled);
 void ascolto_live_app_set_recap_tts(ascolto_live_app_t* app, bool enabled);
 int ascolto_recap_start(const ascolto_config_t* config, const char* md_path, bool mp3_only, bool prepare_only);
 void ascolto_archive_wait(void);
+/* Compresses the raw channels into the two mono files of the folder that holds
+ * archive (any path in the call's Audio folder), then registers them. */
 int ascolto_archive_finalize(const ascolto_config_t* config, const char* mic_raw, const char* sys_raw,
                             const char* archive, const char* md_path);
+/* microphone.m4a and call.m4a inside a call's Audio folder. */
+void ascolto_archive_channel_paths(const char* audio_folder, char* mic, char* sys, size_t size);
 
 void ascolto_live_app_set_language(ascolto_live_app_t* app, const char* lang);
 int ascolto_live_app_set_output_directory(ascolto_live_app_t* app, const char* path);

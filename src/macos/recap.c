@@ -92,44 +92,42 @@ typedef struct {
 
 static void *finalize_archive(void *argument) {
     archive_job_t *job = argument;
-    /* Publish the archive only after ffmpeg exits, so manual recap cannot read a partial file.
-       The same pass also keeps each side of the call as its own mono file next to it. */
-    char temporary[600], folder[512], channel[2][600], channel_temporary[2][640];
-    snprintf(temporary, sizeof(temporary), "%s.partial.m4a", job->archive);
+    /* Each side of the call is kept as its own mono AAC file in the call's
+       Audio folder: microphone.m4a (MIC) and call.m4a (SYS). One ffmpeg pass
+       writes both from inputs of equal length, so they stay aligned to the
+       sample. 24 kbps each matches what one channel of the former 48 kbps
+       stereo archive carried. Files are published only after ffmpeg exits,
+       both or neither, so no reader sees a partial file. */
+    char folder[512], channel[2][600], temporary[2][640];
     snprintf(folder, sizeof(folder), "%s", job->archive);
     char *slash = strrchr(folder, '/');
     if (slash) *slash = '\0'; else snprintf(folder, sizeof(folder), ".");
-    const char *channel_names[2] = {"microphone.m4a", "call.m4a"};
-    for (int i = 0; i < 2; i++) {
-        snprintf(channel[i], sizeof(channel[i]), "%s/%s", folder, channel_names[i]);
-        snprintf(channel_temporary[i], sizeof(channel_temporary[i]), "%s.partial.m4a", channel[i]);
-    }
+    ascolto_archive_channel_paths(folder, channel[0], channel[1], sizeof(channel[0]));
+    for (int i = 0; i < 2; i++)
+        snprintf(temporary[i], sizeof(temporary[i]), "%s.partial.m4a", channel[i]);
     char *arguments[] = {"env", "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", "ffmpeg",
         "-nostdin", "-y", "-v", "error", "-f", "f32le", "-ar", "16000", "-ac", "1", "-i", job->mic,
         "-f", "f32le", "-ar", "16000", "-ac", "1", "-i", job->sys,
-        "-filter_complex", "[0:a][1:a]amerge=inputs=2[aout]", "-map", "[aout]",
-        "-c:a", "aac", "-b:a", "48k", temporary,
-        "-map", "0:a", "-c:a", "aac", "-b:a", "32k", channel_temporary[0],
-        "-map", "1:a", "-c:a", "aac", "-b:a", "32k", channel_temporary[1], NULL};
+        "-map", "0:a", "-c:a", "aac", "-b:a", "24k", temporary[0],
+        "-map", "1:a", "-c:a", "aac", "-b:a", "24k", temporary[1], NULL};
     pid_t pid;
     int result = spawn_command(arguments, NULL, &pid);
     if (!result) result = wait_command(pid);
-    if (!result) result = rename(temporary, job->archive);
-    /* The stereo archive stays authoritative: a separate file that cannot be
-       published is dropped instead of failing the call's audio. */
-    for (int i = 0; i < 2; i++) {
-        if (!result && !rename(channel_temporary[i], channel[i])) chmod(channel[i], 0600);
-        else unlink(channel_temporary[i]);
-    }
+    if (!result) result = rename(temporary[0], channel[0]);
+    if (!result && (result = rename(temporary[1], channel[1]))) unlink(channel[0]);
+    for (int i = 0; i < 2; i++) unlink(temporary[i]);
     if (!result) {
-        chmod(job->archive, 0600);
-        result=ascolto_storage_archive(job->config.config_path,job->md,job->archive,"ready");
-        if(!result){
-            unlink(job->mic);unlink(job->sys);
-            ascolto_ai_task_start(job->config.config_path,job->md,"automatic_audio");
+        for (int i = 0; i < 2; i++) chmod(channel[i], 0600);
+        result = ascolto_storage_archive_channels(job->config.config_path, job->md, channel[0], channel[1], "ready");
+        /* The retired legacy cloud recap read a stereo archive that new calls
+           no longer write; it has no entry point left to start it from here. */
+        if (!result) {
+            unlink(job->mic); unlink(job->sys);
+            ascolto_ai_task_start(job->config.config_path, job->md, "automatic_audio");
         }
-        if (!result && job->config.cloud_recap && !ascolto_ai_automatic_enabled(job->config.config_path)) result = ascolto_recap_start(&job->config, job->md, false, false);
-    } else { unlink(temporary); ascolto_storage_archive(job->config.config_path,job->md,job->archive,"failed"); }
+    } else {
+        ascolto_storage_archive_channels(job->config.config_path, job->md, channel[0], channel[1], "failed");
+    }
     ascolto_diagnostic("Archive finalization completed result=%d", result);
     free(job);
     pthread_mutex_lock(&archive_mutex);

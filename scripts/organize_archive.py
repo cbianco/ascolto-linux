@@ -60,7 +60,7 @@ def organize(config, apply=False):
                 source = Path(row['path'])
                 if not source.is_relative_to(root) or not source.resolve().is_relative_to(root) or not source.is_file():
                     continue
-                relative = {'transcript_md':'transcript.md','transcript_jsonl':'Data/transcript.jsonl','audio_m4a':'Audio/recording.m4a','audio_mic_flac':'Audio/mic.flac','audio_sys_flac':'Audio/sys.flac'}.get(row['kind'])
+                relative = {'transcript_md':'transcript.md','transcript_jsonl':'Data/transcript.jsonl','audio_m4a':'Audio/recording.m4a','audio_mic_flac':f'Audio/{source.name}','audio_sys_flac':f'Audio/{source.name}'}.get(row['kind'])
                 if relative is None:
                     history = 'Recap-history' if row['kind'].startswith('recap_') else 'Data/Transcription-history'
                     relative = f'{history}/job-{row["recap_job_id"] or row["id"]}/{source.name}'

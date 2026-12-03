@@ -661,8 +661,9 @@ int ascolto_storage_artifact(const char *config, int64_t session,
   return rc;
 }
 
-int ascolto_storage_archive(const char *config, const char *transcript,
-                            const char *archive, const char *state) {
+static int archive_artifacts(const char *config, const char *transcript,
+                             const char *const kinds[], const char *const paths[],
+                             int count, const char *state) {
   ascolto_db_t *db = NULL;
   int rc = ascolto_storage_open(config, &db);
   if (rc)
@@ -688,10 +689,29 @@ int ascolto_storage_archive(const char *config, const char *transcript,
       rc = step == SQLITE_DONE ? SQLITE_NOTFOUND : step;
   }
   sqlite3_finalize(q);
-  if (!rc && session)
-    rc = artifact(db, session, "audio_m4a", archive, state);
+  if (!rc && session && count > 1)
+    rc = ascolto_db_begin(db);
+  for (int i = 0; !rc && session && i < count; i++)
+    rc = artifact(db, session, kinds[i], paths[i], state);
+  if (session && count > 1)
+    rc = rc ? (ascolto_db_rollback(db), rc) : ascolto_db_commit(db);
   ascolto_db_close(db);
   return rc;
+}
+
+int ascolto_storage_archive(const char *config, const char *transcript,
+                            const char *archive, const char *state) {
+  const char *const kinds[] = {"audio_m4a"};
+  const char *const paths[] = {archive};
+  return archive_artifacts(config, transcript, kinds, paths, 1, state);
+}
+
+int ascolto_storage_archive_channels(const char *config, const char *transcript,
+                                     const char *mic, const char *sys,
+                                     const char *state) {
+  const char *const kinds[] = {"audio_mic_flac", "audio_sys_flac"};
+  const char *const paths[] = {mic, sys};
+  return archive_artifacts(config, transcript, kinds, paths, 2, state);
 }
 
 struct ascolto_pending_turn {

@@ -37,7 +37,8 @@ void AscoltoLoadCallReadiness(NSString* configPath, int64_t sessionID,
         sqlite3_stmt* statement = NULL;
         const char* sql =
             "SELECT j.state,"
-            "(SELECT a.state FROM artifacts a WHERE a.session_id=s.id AND a.kind='audio_m4a' ORDER BY a.id DESC LIMIT 1),"
+            "(SELECT CASE WHEN EXISTS(SELECT 1 FROM artifacts a WHERE a.session_id=s.id AND a.state='pending'"
+            " AND a.kind IN ('audio_m4a','audio_mic_flac','audio_sys_flac')) THEN 'pending' END),"
             "coalesce(nullif(s.call_title,''),nullif(s.meeting_title,''),s.source_app,''),"
             "CASE WHEN json_valid(s.metadata_json) THEN"
             " json_extract(s.metadata_json,'$.native_transcription_source_session') END"

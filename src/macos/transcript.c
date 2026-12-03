@@ -59,6 +59,11 @@ static char *session_metadata(ascolto_live_app_t *app, bool manual,
   return buffer;
 }
 
+void ascolto_archive_channel_paths(const char *audio_folder, char *mic, char *sys, size_t size) {
+  snprintf(mic, size, "%s/microphone.m4a", audio_folder);
+  snprintf(sys, size, "%s/call.m4a", audio_folder);
+}
+
 int ascolto_transcript_open(ascolto_live_app_t *app, bool manual) {
   if (app->files.storage_writer.head &&
       ascolto_storage_flush(app->config.config_path,
@@ -72,7 +77,9 @@ int ascolto_transcript_open(ascolto_live_app_t *app, bool manual) {
   snprintf(app->files.jsonl_path, sizeof(app->files.jsonl_path), "%s/Data/transcript.jsonl", directory);
   snprintf(app->files.mic_raw_path, sizeof(app->files.mic_raw_path), "%s/Audio/.mic.f32", directory);
   snprintf(app->files.sys_raw_path, sizeof(app->files.sys_raw_path), "%s/Audio/.sys.f32", directory);
-  snprintf(app->files.m4a_path, sizeof(app->files.m4a_path), "%s/Audio/recording.m4a", directory);
+  /* The call's audio is its two channel files; m4a_path names the microphone
+     one, and the call side sits beside it (ascolto_archive_channel_paths). */
+  snprintf(app->files.m4a_path, sizeof(app->files.m4a_path), "%s/Audio/microphone.m4a", directory);
 
   app->files.retain_audio = app->config.save_audio || app->config.cloud_recap;
   app->files.save_audio = app->files.retain_audio || app->deferred_worker;
@@ -121,9 +128,15 @@ int ascolto_transcript_open(ascolto_live_app_t *app, bool manual) {
       chmod(app->files.mic_raw_path, 0600);
     if (app->files.sys_raw)
       chmod(app->files.sys_raw_path, 0600);
-    if (app->files.retain_audio) ascolto_storage_artifact(app->config.config_path,
-                             app->files.database_session, "audio_m4a",
-                             app->files.m4a_path, "pending");
+    if (app->files.retain_audio) {
+      char audio[1024], mic[1100], sys[1100];
+      snprintf(audio, sizeof(audio), "%s/Audio", directory);
+      ascolto_archive_channel_paths(audio, mic, sys, sizeof(mic));
+      ascolto_storage_artifact(app->config.config_path, app->files.database_session,
+                               "audio_mic_flac", mic, "pending");
+      ascolto_storage_artifact(app->config.config_path, app->files.database_session,
+                               "audio_sys_flac", sys, "pending");
+    }
   }
   if (app->deferred_worker) {
     /* Freeze interpretation and output preferences before the first captured frame. */

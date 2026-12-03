@@ -2771,14 +2771,22 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     return [self audioPath].length > 0;
 }
 
-/* The playable archive: the stereo M4A macOS writes, or the first channel file
- * of an imported archive (a single channel is still something to hear). The
- * readable set was resolved off the main thread. */
-- (NSString*)audioPath {
+/* The playable archive: both channel files played together (new calls), the
+ * stereo M4A older calls kept, or whichever channel file exists (a single
+ * channel is still something to hear). The readable set was resolved off the
+ * main thread. */
+- (NSArray<NSString*>*)audioPaths {
     NSDictionary<NSString*, NSString*>* artifacts = self.detail.readableArtifacts ?: @{};
+    NSString* mic = artifacts[@"audio_mic_flac"];
+    NSString* sys = artifacts[@"audio_sys_flac"];
+    if (mic.length && sys.length) return @[mic, sys];
     for (NSString* kind in @[@"audio_m4a", @"audio_mic_flac", @"audio_sys_flac"])
-        if (artifacts[kind].length) return artifacts[kind];
-    return nil;
+        if (artifacts[kind].length) return @[artifacts[kind]];
+    return @[];
+}
+
+- (NSString*)audioPath {
+    return [self audioPaths].firstObject;
 }
 
 #pragma mark - Playback
@@ -2800,8 +2808,8 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 - (AscoltoCallPlayer*)playerForCall:(AscoltoCallRecord*)call {
     if (self.player && self.playerSessionID == call.sessionID) return self.player;
     [self.player stop];
-    AscoltoCallPlayer* player = [[AscoltoCallPlayer alloc] initWithPath:[self audioPath]
-                                                              duration:[self playbackDurationForCall:call]];
+    AscoltoCallPlayer* player = [[AscoltoCallPlayer alloc] initWithPaths:[self audioPaths]
+                                                               duration:[self playbackDurationForCall:call]];
     __weak AscoltoCallsViewController* weakSelf = self;
     player.onTick = ^{ [weakSelf playerTicked]; };
     self.player = player;

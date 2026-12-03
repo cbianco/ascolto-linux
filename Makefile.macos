@@ -170,7 +170,7 @@ $(BUNDLE_STAMP): $(APP_BIN) models/whistle.cact $(RUNTIME_FILES) assets/chatgpt-
 	@codesign --force --deep --sign "$(CODESIGN_IDENTITY)" $(APP_BUNDLE) || { rm -f "$@"; exit 1; }
 	@codesign --verify --deep --strict $(APP_BUNDLE) || { rm -f "$@"; exit 1; }
 
-test: build bundle test-portable test-history
+test: build bundle test-portable test-history test-player
 	@test -f tests/fixtures/spk3_turn1.wav || $(MAKE) fixtures
 	./$(HARNESS) test
 	./$(REGRESSION)
@@ -243,6 +243,13 @@ run: bundle
 clean:
 	rm -rf $(BIN_DIR) $(OBJ_DIR)
 	rm -f build/local-stt/.ready
+
+.PHONY: test-player
+bin/ascolto-player-test: src/macos/player.m src/macos/player.h tests/player_macos.m
+	@mkdir -p $(BIN_DIR)
+	$(CC) $(OBJCFLAGS) src/macos/player.m tests/player_macos.m -framework AVFoundation -framework Foundation -o $@
+test-player: bin/ascolto-player-test
+	./bin/ascolto-player-test
 
 .PHONY: test-settings
 bin/ascolto-settings-test: src/macos/activity.m src/macos/activity.h src/local_stt.c src/local_stt_manifest.inc include/ascolto/local_stt.h src/macos/settings.m src/macos/settings_pages.inc src/macos/settings.h src/macos/theme.m src/macos/theme.h src/macos/strings.m src/macos/strings.h src/macos/history.m src/macos/history.h src/macos/calls.m src/macos/calls.h src/macos/live_text.m src/macos/live_panel.h src/macos/player.m src/macos/player.h src/macos/onboarding.m src/macos/onboarding.h src/ai_settings.c src/storage.c src/database.c src/database_schema.inc src/filesystem.c src/macos/retranscribe.c src/deferred_store.c src/live_translation.c include/ascolto/live_translation.h src/diagnostics.c tests/settings_macos.m

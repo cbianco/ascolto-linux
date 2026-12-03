@@ -138,14 +138,13 @@ int main(void) {
         fputs("keep", file); fclose(file);
         if (ascolto_control_start(app, actions)) failures++;
         if (access(config.control_socket, F_OK)) failures++;
-        /* Finalize paths containing shell metacharacters, then launch a local fake
-           interpreter that verifies the archive exists before any recap starts. */
-        char mic_path[512], sys_path[512], archive_path[512], md_path[512], arguments_path[512];
+        /* Finalize paths containing shell metacharacters: the call keeps its two
+           sides as mono files in that folder and no stereo archive. */
+        char mic_path[512], sys_path[512], archive_path[512], md_path[512];
         snprintf(mic_path, sizeof(mic_path), "%s/mic.f32", directory);
         snprintf(sys_path, sizeof(sys_path), "%s/sys.f32", directory);
         snprintf(archive_path, sizeof(archive_path), "%s/call 'quoted' $(unused).m4a", directory);
         snprintf(md_path, sizeof(md_path), "%s/call 'quoted' $(unused).md", directory);
-        snprintf(arguments_path, sizeof(arguments_path), "%s/arguments.json", directory);
         FILE *mic = fopen(mic_path, "wb"), *sys = fopen(sys_path, "wb");
         for (int i = 0; i < 16000; i++) {
             float left = 0.2f * sinf(2 * 3.14159265f * 440 * i / 16000);
@@ -153,27 +152,17 @@ int main(void) {
             fwrite(&left, sizeof(left), 1, mic); fwrite(&right, sizeof(right), 1, sys);
         }
         fclose(mic); fclose(sys);
-        snprintf(config.recap_python, sizeof(config.recap_python), "%s/fake-python", directory);
-        file = fopen(config.recap_python, "w");
-        fputs("#!/usr/bin/python3\nimport json, os, sys\n"
-              "archive = sys.argv[sys.argv.index('--archive') + 1]\n"
-              "assert os.path.isfile(archive)\n"
-              "with open(os.environ['ASCOLTO_TEST_RECAP_ARGS'], 'w') as output:\n"
-              "    json.dump(sys.argv, output)\n", file);
-        fclose(file); chmod(config.recap_python, 0700);
-        setenv("ASCOLTO_TEST_RECAP_ARGS", arguments_path, 1);
         char jsonl_path[512];snprintf(jsonl_path,sizeof(jsonl_path),"%s/call 'quoted' $(unused).jsonl",directory);
         ascolto_db_session_t stored={.started_at_ms=ascolto_db_now_ms(),.capture_backend="coreaudio"};int64_t stored_id=0;
         if(ascolto_storage_session(config.config_path,&stored,md_path,jsonl_path,&stored_id))failures++;
-        config.cloud_recap = true; config.recap_tts = true;
         if (ascolto_archive_finalize(&config, mic_path, sys_path, archive_path, md_path)) failures++;
         ascolto_archive_wait();
-        for (int i = 0; i < 100 && access(arguments_path, R_OK); i++) usleep(20000);
-        NSData *encoded = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:arguments_path]];
-        NSArray *arguments = encoded ? [NSJSONSerialization JSONObjectWithData:encoded options:0 error:NULL] : nil;
-        if (![arguments containsObject:[NSString stringWithUTF8String:archive_path]] || ![arguments containsObject:@"--tts"] ||
-            access(archive_path, R_OK) || !access(mic_path, F_OK) || !access(sys_path, F_OK)) failures++;
-        /* Each side of the call is also kept as its own playable mono file. */
+        if (!access(archive_path, F_OK) || !access(mic_path, F_OK) || !access(sys_path, F_OK)) {
+            fprintf(stderr, "stereo archive written or raw channels left behind\n");
+            failures++;
+        }
+        /* Each side of the call is kept as its own playable mono file, registered
+           under the per-channel kinds. */
         NSString *folder = [[NSString stringWithUTF8String:archive_path] stringByDeletingLastPathComponent];
         for (NSString *name in @[@"microphone.m4a", @"call.m4a"]) {
             NSString *path = [folder stringByAppendingPathComponent:name];
@@ -187,7 +176,28 @@ int main(void) {
         }
         if (!access([[folder stringByAppendingPathComponent:@"microphone.m4a.partial.m4a"] fileSystemRepresentation], F_OK) ||
             !access([[folder stringByAppendingPathComponent:@"call.m4a.partial.m4a"] fileSystemRepresentation], F_OK)) failures++;
-        unsetenv("ASCOLTO_TEST_RECAP_ARGS");
+        ascolto_db_t *archive_db = NULL;
+        if (ascolto_storage_open(config.config_path, &archive_db)) failures++;
+        else {
+            sqlite3_stmt *query = NULL;
+            int registered = 0;
+            if (sqlite3_prepare_v2(ascolto_db_sqlite(archive_db),
+                    "SELECT kind,path FROM artifacts WHERE session_id=?1 AND state='ready'"
+                    " AND kind IN ('audio_m4a','audio_mic_flac','audio_sys_flac')", -1, &query, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(query, 1, stored_id);
+                while (sqlite3_step(query) == SQLITE_ROW) {
+                    const char *kind = (const char *)sqlite3_column_text(query, 0);
+                    NSString *path = [NSString stringWithUTF8String:(const char *)sqlite3_column_text(query, 1)];
+                    NSString *expected = !strcmp(kind, "audio_mic_flac") ? @"microphone.m4a"
+                        : !strcmp(kind, "audio_sys_flac") ? @"call.m4a" : nil;
+                    if (expected && [path.lastPathComponent isEqual:expected]) registered++;
+                    else registered = -100;
+                }
+            }
+            sqlite3_finalize(query);
+            ascolto_db_close(archive_db);
+            if (registered != 2) { fprintf(stderr, "channel files not registered\n"); failures++; }
+        }
         ascolto_live_app_free(app);
         free(app);
         printf("macOS CLI/snapshot/socket regressions: %d failures (STATUS %.2f ms)\n", failures, milliseconds);

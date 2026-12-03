@@ -64,5 +64,11 @@ int ascolto_storage_artifact(const char *config, int64_t session,
                              const char *state);
 int ascolto_storage_archive(const char *config, const char *transcript,
                             const char *archive, const char *state);
+/* The call's two mono channel recordings, under the per-channel artifact kinds
+ * (audio_mic_flac and audio_sys_flac hold a channel's recording whatever its
+ * codec: macOS writes AAC M4A, Linux FLAC). Both rows change together. */
+int ascolto_storage_archive_channels(const char *config, const char *transcript,
+                                     const char *mic, const char *sys,
+                                     const char *state);
 int ascolto_storage_publish(ascolto_db_t *db, int64_t session);
 #endif

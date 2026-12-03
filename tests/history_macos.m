@@ -621,7 +621,7 @@ static void set_job(sqlite3 *db, int64_t session, const char *state, int64_t pro
 static void set_audio_state(sqlite3 *db, int64_t session, const char *state) {
   char query[200];
   snprintf(query, sizeof(query), "UPDATE artifacts SET state='%s' WHERE session_id=%lld"
-           " AND kind='audio_m4a'", state, (long long)session);
+           " AND kind IN ('audio_mic_flac','audio_sys_flac')", state, (long long)session);
   assert(sqlite3_exec(db, query, NULL, NULL, NULL) == SQLITE_OK);
 }
 
@@ -650,8 +650,10 @@ static void test_call_readiness(void) {
   int64_t version = insert_session(db, "Weekly sync", now - 3600000, now - 60000,
       [[NSString stringWithFormat:@"{\"native_transcription_source_session\":%lld}",
         (long long)call] UTF8String]);
-  NSString *audio = [@(directory) stringByAppendingPathComponent:@"recording.m4a"];
-  insert_artifact(db, call, "audio_m4a", audio.fileSystemRepresentation, "pending");
+  NSString *mic = [@(directory) stringByAppendingPathComponent:@"microphone.m4a"];
+  NSString *side = [@(directory) stringByAppendingPathComponent:@"call.m4a"];
+  insert_artifact(db, call, "audio_mic_flac", mic.fileSystemRepresentation, "pending");
+  insert_artifact(db, call, "audio_sys_flac", side.fileSystemRepresentation, "pending");
   set_job(db, call, "queued", 0, 0);
   set_job(db, broken, "running", 10, 100);
   set_job(db, version, "running", 10, 100);

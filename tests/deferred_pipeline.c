@@ -241,6 +241,23 @@ static void *run_pipeline(void *context) {
     ascolto_db_artifact_t artifact={.session_id=job.session_id,.kind="audio_m4a",.path=replay->files.m4a_path,.state="ready"};CHECK(!ascolto_db_artifact_put(ascolto_deferred_store_database(store),&artifact));
     CHECK(!unlink(job.mic_path));CHECK(access(job.sys_path,F_OK)==0);
     ascolto_deferred_finalize_job(replay,&job);CHECK(archive_calls==0);CHECK(access(job.sys_path,F_OK)!=0);char *saved_archive=read_text(replay->files.m4a_path);CHECK(!memcmp(saved_archive,payload,sizeof(payload)));free(saved_archive);
+    ascolto_deferred_job_clear(&job);
+    /* The same recovery for a call that keeps its two channel files: both
+     * ready rows and both readable files make the archive authoritative. */
+    asr_calls=0;capture_fixture(capture);claim(store,&job);
+    CHECK(!ascolto_deferred_process_job(replay,store,&job,stop_replay,NULL));CHECK(!ascolto_deferred_finish(store,job.id,"completed",NULL));
+    {
+        char folder[1024],mic[1100],sys[1100];snprintf(folder,sizeof(folder),"%s",replay->files.m4a_path);*strrchr(folder,'/')=0;
+        ascolto_archive_channel_paths(folder,mic,sys,sizeof(mic));
+        const char *paths[2]={mic,sys},*kinds[2]={"audio_mic_flac","audio_sys_flac"};
+        for(int ch=0;ch<2;ch++){
+            FILE *side=fopen(paths[ch],"wb");CHECK(side);CHECK(fwrite(payload,1,sizeof(payload),side)==sizeof(payload));CHECK(!fclose(side));
+            ascolto_db_artifact_t channel={.session_id=job.session_id,.kind=kinds[ch],.path=paths[ch],.state="ready"};CHECK(!ascolto_db_artifact_put(ascolto_deferred_store_database(store),&channel));
+        }
+        CHECK(!unlink(job.mic_path));CHECK(access(job.sys_path,F_OK)==0);
+        ascolto_deferred_finalize_job(replay,&job);CHECK(archive_calls==0);CHECK(access(job.sys_path,F_OK)!=0);
+        for(int ch=0;ch<2;ch++){char *kept=read_text(paths[ch]);CHECK(!memcmp(kept,payload,sizeof(payload)));free(kept);}
+    }
     ascolto_deferred_job_clear(&job);capture->config.save_audio=false;
 
     /* Changing a committed segment before retry invalidates its source digest. */

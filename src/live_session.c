@@ -944,13 +944,26 @@ void ascolto_deferred_finalize_job(ascolto_live_app_t *app, const ascolto_deferr
     bool archived = false, has_turns = false, retranscription = false;
     sqlite3_stmt *q = NULL;
     sqlite3 *db = ascolto_db_sqlite(ascolto_deferred_store_database(store));
-    if (!rc) rc = sqlite3_prepare_v2(db, "SELECT EXISTS(SELECT 1 FROM artifacts WHERE session_id=?1 AND kind='audio_m4a' AND state='ready' AND path=?2),EXISTS(SELECT 1 FROM utterances WHERE session_id=?1),coalesce(json_extract(?3,'$.native_transcription_source_session'),0)>0", -1, &q, NULL);
+    /* A ready archive in either form: both channel files (new calls) or the
+       stereo M4A a job queued before the upgrade may already have written.
+       Every ready path must still be readable. */
+    if (!rc) rc = sqlite3_prepare_v2(db, "SELECT (SELECT count(*) FROM artifacts WHERE session_id=?1 AND state='ready' AND kind IN ('audio_mic_flac','audio_sys_flac'))=2 OR EXISTS(SELECT 1 FROM artifacts WHERE session_id=?1 AND kind='audio_m4a' AND state='ready'),EXISTS(SELECT 1 FROM utterances WHERE session_id=?1),coalesce(json_extract(?2,'$.native_transcription_source_session'),0)>0,(SELECT group_concat(path,char(10)) FROM artifacts WHERE session_id=?1 AND state='ready' AND kind IN ('audio_m4a','audio_mic_flac','audio_sys_flac'))", -1, &q, NULL);
+    char ready_paths[4096] = "";
     if (rc == SQLITE_OK) {
         sqlite3_bind_int64(q, 1, job->session_id);
-        sqlite3_bind_text(q, 2, app->files.m4a_path, -1, SQLITE_STATIC);
-        sqlite3_bind_text(q, 3, job->metadata_json ? job->metadata_json : "{}", -1, SQLITE_STATIC);
-        if (sqlite3_step(q) == SQLITE_ROW) { archived = sqlite3_column_int(q, 0); has_turns = sqlite3_column_int(q, 1); retranscription = sqlite3_column_int(q, 2); }
+        sqlite3_bind_text(q, 2, job->metadata_json ? job->metadata_json : "{}", -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            archived = sqlite3_column_int(q, 0); has_turns = sqlite3_column_int(q, 1); retranscription = sqlite3_column_int(q, 2);
+            const char *paths = (const char *)sqlite3_column_text(q, 3);
+            if (paths && strlen(paths) < sizeof(ready_paths)) snprintf(ready_paths, sizeof(ready_paths), "%s", paths);
+            else if (paths) archived = false;
+        }
         else rc = -1;
+    }
+    for (char *path = ready_paths, *next; archived && *path; path = next) {
+        next = strchr(path, '\n');
+        if (next) *next++ = '\0'; else next = path + strlen(path);
+        if (access(path, R_OK)) archived = false;
     }
     sqlite3_finalize(q);
     ascolto_deferred_store_close(store);
@@ -969,7 +982,7 @@ void ascolto_deferred_finalize_job(ascolto_live_app_t *app, const ascolto_deferr
     /* A prior successful compression may have crashed between the two unlinks.
      * A committed readable archive is authoritative; never overwrite it by
      * attempting compression with just one remaining channel. */
-    if (archived && access(app->files.m4a_path, R_OK) == 0) {
+    if (archived) {
         unlink(job->mic_path); unlink(job->sys_path);
         ascolto_ai_task_start(app->config.config_path, app->files.md_path, "automatic_audio");
         return;

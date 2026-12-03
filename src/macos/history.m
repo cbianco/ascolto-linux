@@ -283,7 +283,8 @@ static void load_calls(NSString* config, NSInteger limit, void (^completion)(NSA
             "(SELECT j.state FROM native_transcription_jobs j WHERE j.session_id=s.id),"
             "(SELECT j.processed_frames FROM native_transcription_jobs j WHERE j.session_id=s.id),"
             "(SELECT j.sample_count FROM native_transcription_jobs j WHERE j.session_id=s.id),"
-            "(SELECT a.state FROM artifacts a WHERE a.session_id=s.id AND a.kind='audio_m4a' ORDER BY a.id DESC LIMIT 1) "
+            "(SELECT CASE WHEN EXISTS(SELECT 1 FROM artifacts a WHERE a.session_id=s.id AND a.state='pending'"
+            " AND a.kind IN ('audio_m4a','audio_mic_flac','audio_sys_flac')) THEN 'pending' END) "
             "FROM sessions s "
             "WHERE CASE WHEN json_valid(s.metadata_json) THEN "
             "json_extract(s.metadata_json,'$.native_transcription_source_session') END IS NULL "
@@ -505,10 +506,10 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
             detail.cloudTurns = cloudTurns;
             detail.cloudResultModel = model;
         }
-        /* Re-transcription needs the kept stereo archive itself: an imported
-         * channel file is audio to hear but not an M4A to decode again. */
+        /* Re-transcription decodes the kept audio again: both channel files of
+         * a recent call or the stereo archive of an older one. A Linux FLAC
+         * pair belongs to a pipewire call, which the capture check excludes. */
         NSString* keptAudio = artifacts[@"audio_m4a"];
-        BOOL audioKept = keptAudio.length && [NSFileManager.defaultManager isReadableFileAtPath:keptAudio];
         BOOL jsonlReady = artifacts[@"transcript_jsonl"].length &&
             [NSFileManager.defaultManager isReadableFileAtPath:artifacts[@"transcript_jsonl"]];
         BOOL stereoReady = keptAudio.length && [NSFileManager.defaultManager isReadableFileAtPath:keptAudio];
@@ -523,6 +524,7 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
         detail.readableArtifacts = readable;
         detail.playbackAvailable = stereoReady || channelsReady;
         detail.uploadInputsAvailable = jsonlReady && (stereoReady || channelsReady);
+        BOOL audioKept = stereoReady || channelsReady;
         detail.canRetranscribe = audioKept && activeJobs == 0 &&
             ([sessionState isEqual:@"completed"] || [sessionState isEqual:@"failed"]) &&
             [captureBackend isEqual:@"coreaudio"];

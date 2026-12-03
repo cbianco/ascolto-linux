@@ -470,7 +470,9 @@ class Database:
             pairs = [(md_path, 'transcript_md'), (path if path.suffix == '.jsonl' else path.with_suffix('.jsonl'), 'transcript_jsonl')]
             pairs += [(path.parent / 'mic.flac', 'audio_mic_flac'), (path.parent / 'sys.flac', 'audio_sys_flac')] if backend == 'pipewire' else [(path.with_suffix('.m4a'), 'audio_m4a')]
             if organized:
-                pairs += [(call_root/'Audio'/'recording.m4a','audio_m4a'),(call_root/'Audio'/'mic.flac','audio_mic_flac'),(call_root/'Audio'/'sys.flac','audio_sys_flac')]
+                pairs += [(call_root/'Audio'/'recording.m4a','audio_m4a'),(call_root/'Audio'/'mic.flac','audio_mic_flac'),(call_root/'Audio'/'sys.flac','audio_sys_flac'),
+                          # macOS keeps each side as an AAC channel file under the same per-channel kinds.
+                          (call_root/'Audio'/'microphone.m4a','audio_mic_flac'),(call_root/'Audio'/'call.m4a','audio_sys_flac')]
             for candidate, kind in pairs:
                 if candidate.is_file():
                     self.connection.execute("INSERT INTO artifacts(session_id,kind,path,state,created_at_ms) VALUES(?,?,?,'ready',?)", (session, kind, str(candidate), candidate.stat().st_mtime_ns // 1_000_000))
