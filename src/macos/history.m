@@ -235,6 +235,24 @@ static NSArray<AscoltoCallTurn*>* load_cloud_turns(NSString* path, NSString** mo
     return turns;
 }
 
+/* Between the end of capture and a ready call: the post-call job waits, then
+ * transcribes (a sealed sample count gives its share), then the audio archive
+ * is compressed. A job that failed or was cancelled is not processing; the
+ * Activity tab owns that state. */
+static void ascolto_record_processing(AscoltoCallRecord* record, NSString* job, int64_t processed,
+                                      int64_t total, NSString* audio) {
+    record.processingStage = @"";
+    record.processingPercent = 0;
+    if ([job isEqual:@"queued"]) {
+        record.processingStage = @"queued";
+    } else if ([job isEqual:@"running"]) {
+        record.processingStage = @"transcribing";
+        if (total > 0) record.processingPercent = (NSInteger)MIN(99, MAX(0, processed * 100 / total));
+    } else if ([audio isEqual:@"pending"] && ![job isEqual:@"recording"]) {
+        record.processingStage = @"compressing";
+    }
+}
+
 static void load_calls(NSString* config, NSInteger limit, void (^completion)(NSArray<AscoltoCallRecord*>*)) {
     NSMutableArray<AscoltoCallRecord*>* records = [NSMutableArray array];
     /* The list now shares the archive with rename and delete, so its connection
@@ -259,7 +277,13 @@ static void load_calls(NSString* config, NSInteger limit, void (^completion)(NSA
             "(SELECT u.text FROM utterances u WHERE u.session_id=s.id ORDER BY u.start_ms DESC LIMIT 1),"
             "(SELECT group_concat(u.text,' ') FROM utterances u WHERE u.session_id=s.id "
             "OR u.session_id IN (SELECT c.id FROM sessions c WHERE CASE WHEN json_valid(c.metadata_json) "
-            "THEN json_extract(c.metadata_json,'$.native_transcription_source_session') END=s.id)) "
+            "THEN json_extract(c.metadata_json,'$.native_transcription_source_session') END=s.id)),"
+            /* The call's own post-call job and its audio archive: the card
+               says where the call is between the end of capture and ready. */
+            "(SELECT j.state FROM native_transcription_jobs j WHERE j.session_id=s.id),"
+            "(SELECT j.processed_frames FROM native_transcription_jobs j WHERE j.session_id=s.id),"
+            "(SELECT j.sample_count FROM native_transcription_jobs j WHERE j.session_id=s.id),"
+            "(SELECT a.state FROM artifacts a WHERE a.session_id=s.id AND a.kind='audio_m4a' ORDER BY a.id DESC LIMIT 1) "
             "FROM sessions s "
             "WHERE CASE WHEN json_valid(s.metadata_json) THEN "
             "json_extract(s.metadata_json,'$.native_transcription_source_session') END IS NULL "
@@ -287,6 +311,8 @@ static void load_calls(NSString* config, NSInteger limit, void (^completion)(NSA
                 }
                 record.snippet = column(statement, 9);
                 record.transcriptText = column(statement, 10) ?: record.snippet;
+                ascolto_record_processing(record, column(statement, 11), sqlite3_column_int64(statement, 12),
+                                          sqlite3_column_int64(statement, 13), column(statement, 14));
                 if (!record.folderPath.length && record.transcriptPath.length)
                     record.folderPath = record.transcriptPath.stringByDeletingLastPathComponent;
                 if (!record.folderPath.length && record.recapPath.length)

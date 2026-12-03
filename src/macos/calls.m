@@ -37,7 +37,20 @@ static bool retranscriptionCancelled(void* context) {
     return [(__bridge AscoltoRetranscriptionPreparation*)context cancelled];
 }
 
+/* Work after capture comes first: until it ends the card says where the call
+ * is instead of what it will have. */
+static NSString* ascolto_processing_text(AscoltoCallRecord* record) {
+    NSString* stage = record.processingStage ?: @"";
+    if ([stage isEqual:@"queued"]) return ASTR(@"Waiting to transcribe");
+    if ([stage isEqual:@"transcribing"])
+        return [NSString stringWithFormat:ASTR(@"Transcribing %ld%%"), (long)record.processingPercent];
+    if ([stage isEqual:@"compressing"]) return ASTR(@"Compressing audio");
+    return nil;
+}
+
 static NSString* ascolto_status_text(AscoltoCallRecord* record) {
+    NSString* processing = ascolto_processing_text(record);
+    if (processing.length) return processing;
     if (record.recapPath.length) return ASTR(@"Recap ready");
     if (record.translationTurns > 0) return ASTR(@"Translated");
     if (record.transcriptPath.length) return ASTR(@"Transcribed");
@@ -78,7 +91,10 @@ static NSString* ascolto_status_text(AscoltoCallRecord* record) {
     NSString* metaText = [NSString stringWithFormat:@"%@ · %@ · %@", [record durationText], participants, status];
     NSMutableAttributedString* meta = [[NSMutableAttributedString alloc] initWithString:metaText
         attributes:@{NSFontAttributeName: [AscoltoTheme captionFont], NSForegroundColorAttributeName: AscoltoTheme.muted}];
-    if (!record.recapPath.length && !record.translationPath.length && !record.transcriptPath.length) {
+    if (ascolto_processing_text(record).length) {
+        [meta addAttribute:NSForegroundColorAttributeName value:NSColor.controlAccentColor
+                     range:[metaText rangeOfString:status options:NSBackwardsSearch]];
+    } else if (!record.recapPath.length && !record.translationPath.length && !record.transcriptPath.length) {
         [meta addAttribute:NSForegroundColorAttributeName value:[AscoltoTheme toneInk:AscoltoToneOptional]
                      range:[metaText rangeOfString:status options:NSBackwardsSearch]];
     }
@@ -989,6 +1005,8 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 @property (nonatomic, strong) NSArray<NSString*>* haystacks;
 @property (nonatomic, strong) AscoltoCallRecord* selected;
 @property (nonatomic, strong) NSTimer* setupTimer;
+@property (nonatomic, strong) NSDate* processingReloadAt;
+@property (nonatomic, assign) int64_t pendingOpenSession;
 @property (nonatomic, strong) NSDateFormatter* mediumDateFormatter;
 @property (nonatomic, strong) NSDateFormatter* shortDateFormatter;
 @property (nonatomic, strong) NSDateFormatter* shortTimeFormatter;
@@ -1212,9 +1230,24 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [self reload];
 }
 
+/* Compressing the audio leaves the transcription queue alone, so nothing else
+ * says when it ends: while a listed call is still processing, the list is
+ * read again every few seconds. */
+- (void)refreshProcessingReload {
+    BOOL processing = NO;
+    for (AscoltoCallRecord* call in self.calls)
+        if (call.processingStage.length) { processing = YES; break; }
+    if (!processing || self.loading) return;
+    NSDate* now = [NSDate date];
+    if (self.processingReloadAt && [now timeIntervalSinceDate:self.processingReloadAt] < 3) return;
+    self.processingReloadAt = now;
+    [self reload];
+}
+
 - (void)refreshSetup {
     [self refreshRecordingCard];
     [self refreshQueueDrivenReload];
+    [self refreshProcessingReload];
     [self applyCopy];
     NSInteger missing = [self missingRequiredPermissions];
     self.banner.hidden = missing == 0;
@@ -1509,8 +1542,26 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     return text.lowercaseString;
 }
 
+- (void)openSession:(int64_t)sessionID {
+    if (sessionID <= 0) return;
+    for (AscoltoCallRecord* call in self.calls) {
+        if (call.sessionID != sessionID) continue;
+        self.pendingOpenSession = 0;
+        [self selectCall:call];
+        return;
+    }
+    self.pendingOpenSession = sessionID;
+    [self reload];
+}
+
 - (void)renderCalls:(NSArray<AscoltoCallRecord*>*)calls {
     self.calls = calls;
+    if (self.pendingOpenSession > 0) {
+        int64_t pending = self.pendingOpenSession;
+        self.pendingOpenSession = 0;
+        for (AscoltoCallRecord* call in calls)
+            if (call.sessionID == pending) { [self selectCall:call]; break; }
+    }
     NSMutableArray<NSString*>* haystacks = [NSMutableArray arrayWithCapacity:calls.count];
     for (AscoltoCallRecord* call in calls) [haystacks addObject:[self haystackForRecord:call]];
     self.haystacks = haystacks;
@@ -4156,6 +4207,8 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     }
     NSString* language = self.detail.language.length ? AscoltoLanguageName(self.detail.language).lowercaseString : nil;
     if (language.length) [parts addObject:language];
+    NSString* processing = ascolto_processing_text(call);
+    if (processing.length) [parts addObject:processing];
     return [parts componentsJoinedByString:@" · "];
 }
 

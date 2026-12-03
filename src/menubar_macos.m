@@ -12,6 +12,7 @@
 #import "theme.h"
 #import "strings.h"
 #import "onboarding.h"
+#import "ready_notifier.h"
 #include "ascolto/ai_settings.h"
 #include "ascolto/deferred.h"
 
@@ -68,6 +69,9 @@ static NSString* menu_text(const char* text) {
 @property (nonatomic, assign) int smokeMainThreadTicks;
 @property (nonatomic, assign) BOOL captureSmokeFailed;
 @property (nonatomic, strong) AscoltoSettingsWindow* settingsWindow;
+/* Says when a call recorded in this run is transcribed and its audio kept. */
+@property (nonatomic, strong) AscoltoReadyNotifier* readyNotifier;
+@property (nonatomic, assign) int64_t readyRecordingSession;
 @property (nonatomic, strong) AscoltoLivePanel* livePanel;
 @property (nonatomic, strong) AscoltoOnboardingController* onboarding;
 @property (nonatomic, strong) NSDictionary* settingsMenus;
@@ -140,6 +144,7 @@ static NSString* menu_text(const char* text) {
     /* The panel is the live transcript: translation only decides whether the
        turns carry a translation, never whether the panel may stay open. */
     if (self.livePanel && self.livePanel.panel.isVisible) [self.livePanel refresh];
+    [self observeReadiness:&liveSnapshot];
     if (_smokeMainThreadTicks == 1) {
         NSRect frame = _statusItem.button.window.frame;
         ascolto_diagnostic("Status item visible=%d image=%d frame=%.0f,%.0f,%.0f,%.0f",
@@ -155,6 +160,39 @@ static NSString* menu_text(const char* text) {
                           (_lastPendingLog - _sessionActionStarted) * 1000.0,
                           snapshot.state, (long long)snapshot.mic_samples);
     }
+}
+
+/* The call that just stopped and the one being transcribed are watched until
+ * the archive says they are ready; the notifier reads it off the main thread. */
+- (void)observeReadiness:(const ascolto_live_snapshot_t*)snapshot {
+    if (!self.readyNotifier) {
+        NSString* config = menu_text(snapshot->config.config_path);
+        if (!config.length) return;
+        __weak AscoltoMenuController* weakSelf = self;
+        AscoltoSetReadyNotificationHandler(^(int64_t sessionID) {
+            AscoltoMenuController* current = weakSelf;
+            if (current) [current.settingsWindow showCallForSession:sessionID];
+        });
+        self.readyNotifier = [[AscoltoReadyNotifier alloc] initWithConfigPath:config
+            post:^(int64_t sessionID, NSString* title, BOOL failed) {
+                AscoltoPostReadyNotification(sessionID, title, failed);
+            }];
+    }
+    BOOL active = snapshot->state == ASCOLTO_STATE_RECORDING || snapshot->state == ASCOLTO_STATE_PAUSED ||
+                  snapshot->state == ASCOLTO_STATE_STOPPING;
+    if (active && snapshot->database_session > 0) {
+        self.readyRecordingSession = snapshot->database_session;
+    } else if (!active && self.readyRecordingSession > 0) {
+        [self.readyNotifier watchSession:self.readyRecordingSession];
+        self.readyRecordingSession = 0;
+    }
+    if (self.app->deferred_worker) {
+        ascolto_deferred_snapshot_t queue = {0};
+        ascolto_deferred_snapshot(self.app->deferred_worker, &queue);
+        if (queue.available && queue.processing && queue.session_id > 0)
+            [self.readyNotifier watchSession:queue.session_id];
+    }
+    [self.readyNotifier poll];
 }
 
 - (void)refreshDeviceInventory {

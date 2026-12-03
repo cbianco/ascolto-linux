@@ -4,6 +4,8 @@
 - (instancetype)initWithOptions:(NSDictionary* (^)(void))options target:(id)target;
 - (void)showSettings;
 - (void)showCalls;
+/* Opens the Call page on one call's detail, as a ready notification does. */
+- (void)showCallForSession:(int64_t)sessionID;
 /* Re-present the shared window without changing the current section. */
 - (void)presentWindow;
 - (void)showSection:(NSString*)identifier;

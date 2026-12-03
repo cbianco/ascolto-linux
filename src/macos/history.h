@@ -24,6 +24,11 @@
 /* Every committed turn of this call and of its local retranscription versions. */
 @property (nonatomic, copy) NSString* transcriptText;
 @property (nonatomic, assign) BOOL failed;
+/* Work still running after capture: "queued", "transcribing" (with
+ * processingPercent), "compressing" for the audio archive, or empty once the
+ * call is ready or its job ended without a transcript. */
+@property (nonatomic, copy) NSString* processingStage;
+@property (nonatomic, assign) NSInteger processingPercent;
 - (NSString*)durationText;
 - (NSString*)participantsText;
 @end

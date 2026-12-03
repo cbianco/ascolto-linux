@@ -10,6 +10,7 @@
 #import "../src/macos/theme.h"
 #import "../src/macos/live_panel.h"
 #import "../src/macos/onboarding.h"
+#import "../src/macos/ready_notifier.h"
 #include <AudioToolbox/AudioToolbox.h>
 #include <ImageIO/ImageIO.h>
 #include <assert.h>
@@ -592,6 +593,127 @@ static int64_t seed_detail_call(const char *directory, int64_t *files_session) {
   *files_session = stale;
   return session;
 }
+
+/* Readiness after capture: the card follows the post-call job and the audio
+ * compression, and the notifier says once when the call is ready or failed. */
+static void set_job(sqlite3 *db, int64_t session, const char *state, int64_t processed,
+                    int64_t total) {
+  sqlite3_stmt *statement = NULL;
+  assert(sqlite3_prepare_v2(db,
+      "INSERT INTO native_transcription_jobs(session_id,state,model_id,language,keywords,"
+      "diarizer_threshold,mic_path,sys_path,sample_count,processed_frames,queued_at_ms,owner,"
+      "started_at_ms,finished_at_ms) VALUES(?1,?2,'fixture-model','it','',0.7,'/tmp/m.f32',"
+      "'/tmp/s.f32',?4,?3,1,CASE WHEN ?2='running' THEN 'fixture' END,"
+      "CASE WHEN ?2<>'queued' THEN 1 END,"
+      "CASE WHEN ?2 IN ('completed','failed','cancelled') THEN 2 END) "
+      "ON CONFLICT(session_id) DO UPDATE SET state=excluded.state,"
+      "processed_frames=excluded.processed_frames,sample_count=excluded.sample_count,"
+      "owner=excluded.owner,started_at_ms=excluded.started_at_ms,"
+      "finished_at_ms=excluded.finished_at_ms", -1, &statement, NULL) == SQLITE_OK);
+  sqlite3_bind_int64(statement, 1, session);
+  sqlite3_bind_text(statement, 2, state, -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(statement, 3, processed);
+  sqlite3_bind_int64(statement, 4, total);
+  assert(sqlite3_step(statement) == SQLITE_DONE);
+  sqlite3_finalize(statement);
+}
+
+static void set_audio_state(sqlite3 *db, int64_t session, const char *state) {
+  char query[200];
+  snprintf(query, sizeof(query), "UPDATE artifacts SET state='%s' WHERE session_id=%lld"
+           " AND kind='audio_m4a'", state, (long long)session);
+  assert(sqlite3_exec(db, query, NULL, NULL, NULL) == SQLITE_OK);
+}
+
+static NSString *card_meta(AscoltoCallsViewController *calls, int64_t session) {
+  [calls reload];
+  pump_run_loop(0.4);
+  NSString *identifier = [NSString stringWithFormat:@"call:%lld", (long long)session];
+  for (NSView *card in call_cards(calls))
+    if ([card.identifier isEqual:identifier]) return card.accessibilityValue ?: @"";
+  return nil;
+}
+
+static void test_call_readiness(void) {
+  [NSApplication sharedApplication];
+  char directory[] = "/tmp/ascolto-ready-XXXXXX";
+  assert(mkdtemp(directory));
+  char config[600];
+  snprintf(config, sizeof(config), "%s/config.json", directory);
+  ascolto_db_t *store = NULL;
+  assert(!ascolto_storage_open(config, &store));
+  ascolto_db_close(store);
+  sqlite3 *db = open_database(directory);
+  int64_t now = ascolto_db_now_ms();
+  int64_t call = insert_session(db, "Weekly sync", now - 3600000, now - 60000, NULL);
+  int64_t broken = insert_session(db, "Broken sync", now - 7200000, now - 5400000, NULL);
+  int64_t version = insert_session(db, "Weekly sync", now - 3600000, now - 60000,
+      [[NSString stringWithFormat:@"{\"native_transcription_source_session\":%lld}",
+        (long long)call] UTF8String]);
+  NSString *audio = [@(directory) stringByAppendingPathComponent:@"recording.m4a"];
+  insert_artifact(db, call, "audio_m4a", audio.fileSystemRepresentation, "pending");
+  set_job(db, call, "queued", 0, 0);
+  set_job(db, broken, "running", 10, 100);
+  set_job(db, version, "running", 10, 100);
+
+  AscoltoCallsViewController *calls = [AscoltoCallsViewController new];
+  NSString *configPath = @(config);
+  calls.snapshot = ^NSDictionary * { return @{@"configPath": configPath}; };
+  NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1080, 720)
+      styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+  window.contentViewController = calls;
+
+  __block NSMutableArray<NSArray *> *posted = [NSMutableArray array];
+  AscoltoReadyNotifier *notifier = [[AscoltoReadyNotifier alloc] initWithConfigPath:configPath
+      post:^(int64_t session, NSString *title, BOOL failed) {
+        [posted addObject:@[@(session), title ?: @"", @(failed)]];
+      }];
+  notifier.interval = 0;
+  [notifier watchSession:call];
+  [notifier watchSession:broken];
+  [notifier watchSession:version];
+  void (^settle)(void) = ^{
+    for (int i = 0; i < 4; i++) { [notifier poll]; pump_run_loop(0.1); }
+  };
+
+  /* Waiting: the card says so, and nothing is posted yet. */
+  assert([card_meta(calls, call) containsString:@"In attesa di trascrizione"]);
+  settle();
+  assert(posted.count == 0 && notifier.watchedCount == 2);
+
+  /* Transcribing: the sealed sample count gives the share. */
+  set_job(db, call, "running", 420, 1000);
+  assert([card_meta(calls, call) containsString:@"Trascrizione 42%"]);
+  settle();
+  assert(posted.count == 0);
+
+  /* The transcript is done but the audio is still being compressed. */
+  set_job(db, call, "completed", 1000, 1000);
+  assert([card_meta(calls, call) containsString:@"Compressione audio"]);
+  settle();
+  assert(posted.count == 0);
+
+  /* Ready: the card shows the archive state and one notification says so. */
+  set_audio_state(db, call, "ready");
+  NSString *meta = card_meta(calls, call);
+  assert(meta && ![meta containsString:@"Compressione"] && ![meta containsString:@"Trascrizione 1"]);
+  settle();
+  assert(posted.count == 1);
+  assert([posted[0][0] longLongValue] == call && [posted[0][1] isEqual:@"Weekly sync"]);
+  assert(![posted[0][2] boolValue]);
+  [notifier watchSession:call];
+  settle();
+  assert(posted.count == 1);
+
+  /* A failed transcription is said too, as a failure. */
+  set_job(db, broken, "failed", 10, 100);
+  settle();
+  assert(posted.count == 2 && [posted[1][0] longLongValue] == broken && [posted[1][2] boolValue]);
+  assert(notifier.watchedCount == 0);
+  sqlite3_close(db);
+  window.contentViewController = nil;
+}
+
 
 static NSView *detail_card_for(AscoltoCallsViewController *calls, int64_t session) {
   NSString *identifier = [NSString stringWithFormat:@"call:%lld", (long long)session];
@@ -4654,6 +4776,10 @@ int main(int argc, const char **argv) {
                               withIntermediateDirectories:YES
                                                attributes:nil
                                                     error:NULL];
+    test_call_readiness();
+    puts("Call readiness: the card reads In attesa di trascrizione, Trascrizione 42% and "
+         "Compressione audio from the post-call job and the audio archive, and one "
+         "notification says when the call is ready or its transcription failed PASS");
     char directory[] = "/tmp/ascolto-history-macos-XXXXXX";
     assert(mkdtemp(directory));
     char config[512], md[512], jsonl[512], future_output[512];

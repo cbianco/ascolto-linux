@@ -24,6 +24,8 @@
 @property (nonatomic, copy) void (^importFolderHandler)(NSString* folderPath, NSString* configPath,
                                                       void (^completion)(NSDictionary* summary, NSString* errorMessage));
 - (void)reload;
+/* Opens one call's detail, now or as soon as the list has loaded it. */
+- (void)openSession:(int64_t)sessionID;
 - (void)importFolderAtPath:(NSString*)folderPath;
 - (void)stopLoading;
 /* Re-reads copied permission and session state so the setup banner and the

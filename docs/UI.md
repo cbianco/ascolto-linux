@@ -241,6 +241,17 @@ replaces the paused interval with silence, so the recording card, menu and live
 panel read the same state and resume (**Continua**) continues the call.
 **Salvataggio…** replaces the time while the session is stopping.
 
+After capture, the archive row says where the call is instead of what it will
+have: **In attesa di trascrizione** while its post-call job waits,
+**Trascrizione 42%** from the job's sealed sample count, then **Compressione
+audio** while the audio archive is still pending. The same text ends the detail
+header's meta line. The list reloads on transcription-queue changes and every
+few seconds while a listed call is still processing. A call recorded in this run
+of the app posts one silent system notification when it is ready (transcript
+done, audio compressed or not kept) or its transcription failed; clicking it
+opens that call's detail. Retranscription versions post nothing, and nothing is
+posted outside an app bundle.
+
 ## Call detail (macOS v2)
 
 Opening a call replaces the list with its header, the **Riassunto**,
