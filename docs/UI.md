@@ -268,7 +268,12 @@ Dettagli lists participants, the transcription model and only the files that
 exist on disk, so a deleted artifact never appears. The transcript tab renders
 the committed turns in time order, each with a speaker avatar, name and start
 time; a speaker keeps one pastel colour across turns and the Dettagli column.
-Archives without committed rows still show their saved Markdown. A translated
+Archives without committed rows still show their saved Markdown. A call
+retranscribed on this Mac opens on its newest completed version and a menu at
+the head of the tab lists **Prima trascrizione** and every completed version by
+model and time; picking one reloads its turns, speakers, language and model,
+and a speaker rename applies to the version on screen. Opening another call
+returns to the newest version. A translated
 call offers **Originale**, **Entrambi** and **Italiano**; Entrambi puts the
 Italian in a quieter line under the original, the single-language views keep one
 line per turn. The selector reads the **Live translation** artifact, so a

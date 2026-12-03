@@ -38,6 +38,9 @@ static sqlite3* open_history_database(NSString* config) {
 @implementation AscoltoCallDetail
 @end
 
+@implementation AscoltoTranscriptVersion
+@end
+
 /* One translated segment of the live transcript, placed on the recording
  * timeline. */
 @interface AscoltoCallTranslation : NSObject
@@ -351,8 +354,11 @@ void AscoltoLoadRecentCalls(NSString* configPath, NSInteger limit, void (^comple
     dispatch_async(history_queue(), ^{ load_calls(config, limit, completion); });
 }
 
-static void load_detail(NSString* config, int64_t sessionID, void (^completion)(AscoltoCallDetail*)) {
+static void load_detail(NSString* config, int64_t sessionID, int64_t wantedVersion,
+                        void (^completion)(AscoltoCallDetail*)) {
     AscoltoCallDetail* detail = [AscoltoCallDetail new];
+    detail.versions = @[];
+    detail.shownSessionID = sessionID;
     detail.speakerLabels = @[];
     detail.speakerChannels = @[];
     detail.attendees = @[];
@@ -390,13 +396,48 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
             sqlite3_finalize(statement);
         }
         statement = NULL;
+        /* Completed retranscriptions with turns are readable versions; the
+         * newest is shown unless the caller asked for another one. */
+        NSMutableArray<AscoltoTranscriptVersion*>* versions = [NSMutableArray array];
+        if (sqlite3_prepare_v2(db,
+            "SELECT v.id,coalesce(j.model_id,''),j.queued_at_ms FROM sessions v"
+            " JOIN native_transcription_jobs j ON j.session_id=v.id"
+            " WHERE CASE WHEN json_valid(v.metadata_json) THEN"
+            " json_extract(v.metadata_json,'$.native_transcription_source_session') END=?1"
+            " AND j.state='completed' AND EXISTS(SELECT 1 FROM utterances u WHERE u.session_id=v.id)"
+            " ORDER BY j.queued_at_ms,v.id", -1, &statement, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(statement, 1, (sqlite3_int64)sessionID);
+            while (sqlite3_step(statement) == SQLITE_ROW) {
+                AscoltoTranscriptVersion* version = [AscoltoTranscriptVersion new];
+                version.sessionID = sqlite3_column_int64(statement, 0);
+                version.modelID = column(statement, 1) ?: @"";
+                version.created = [NSDate dateWithTimeIntervalSince1970:sqlite3_column_int64(statement, 2) / 1000.0];
+                [versions addObject:version];
+            }
+            sqlite3_finalize(statement);
+        }
+        statement = NULL;
+        if (versions.count) {
+            detail.shownSessionID = versions.lastObject.sessionID;
+            for (AscoltoTranscriptVersion* version in versions)
+                if (version.sessionID == wantedVersion) detail.shownSessionID = wantedVersion;
+            if (wantedVersion == sessionID) detail.shownSessionID = sessionID;
+            AscoltoTranscriptVersion* original = [AscoltoTranscriptVersion new];
+            original.sessionID = sessionID;
+            original.original = YES;
+            original.modelID = @"";
+            [versions insertObject:original atIndex:0];
+        }
+        /* Model, language and turns follow the shown version; the session
+         * state, jobs and attendees stay the call's own. */
         const char* sql =
-            "SELECT coalesce(nullif(json_extract(s.metadata_json,'$.local_model'),''),"
+            "SELECT coalesce(nullif((SELECT json_extract(m.metadata_json,'$.local_model') FROM sessions m"
+            "  WHERE m.id=?2 AND json_valid(m.metadata_json)),''),"
             " (SELECT nullif(json_extract(u.metadata_json,'$.local_model'),'') FROM utterances u"
-            "  WHERE u.session_id=s.id AND json_valid(u.metadata_json) ORDER BY u.id DESC LIMIT 1),''),"
-            "(SELECT u.language FROM utterances u WHERE u.session_id=s.id AND u.language IS NOT NULL"
+            "  WHERE u.session_id=?2 AND json_valid(u.metadata_json) ORDER BY u.id DESC LIMIT 1),''),"
+            "(SELECT u.language FROM utterances u WHERE u.session_id=?2 AND u.language IS NOT NULL"
             " AND u.language<>'' ORDER BY u.id DESC LIMIT 1),"
-            "(SELECT count(*) FROM utterances u WHERE u.session_id=s.id),"
+            "(SELECT count(*) FROM utterances u WHERE u.session_id=?2),"
             "s.state,coalesce(s.capture_backend,''),"
             "(SELECT count(*) FROM native_transcription_jobs j WHERE j.session_id=s.id"
             " AND j.state IN ('recording','queued','running')),"
@@ -404,15 +445,20 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
             " WHERE CASE WHEN json_valid(c.metadata_json) THEN"
             " json_extract(c.metadata_json,'$.native_transcription_source_session') END=s.id"
             " AND j.state IN ('recording','queued','running')),"
-            "coalesce(json_extract(s.metadata_json,'$.attendees'),'')"
+            "coalesce(json_extract(s.metadata_json,'$.attendees'),''),"
+            "coalesce(nullif(json_extract(s.metadata_json,'$.local_model'),''),"
+            " (SELECT nullif(json_extract(u.metadata_json,'$.local_model'),'') FROM utterances u"
+            "  WHERE u.session_id=s.id AND json_valid(u.metadata_json) ORDER BY u.id DESC LIMIT 1),'')"
             " FROM sessions s WHERE s.id=?1";
         NSString* sessionState = @"";
         NSString* captureBackend = @"";
         NSInteger activeJobs = 0;
         if (sqlite3_prepare_v2(db, sql, -1, &statement, NULL) == SQLITE_OK) {
             sqlite3_bind_int64(statement, 1, (sqlite3_int64)sessionID);
+            sqlite3_bind_int64(statement, 2, (sqlite3_int64)detail.shownSessionID);
             if (sqlite3_step(statement) == SQLITE_ROW) {
                 detail.transcriptionModelID = column(statement, 0) ?: @"";
+                if (versions.count) versions.firstObject.modelID = column(statement, 8) ?: @"";
                 detail.language = column(statement, 1) ?: @"";
                 detail.turnCount = sqlite3_column_int(statement, 2);
                 sessionState = column(statement, 3) ?: @"";
@@ -422,6 +468,11 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
             }
             sqlite3_finalize(statement);
         }
+        detail.versions = versions;
+        /* A version names its model on its job even when its metadata does not. */
+        for (AscoltoTranscriptVersion* version in versions)
+            if (!version.original && version.sessionID == detail.shownSessionID && !detail.transcriptionModelID.length)
+                detail.transcriptionModelID = version.modelID;
         /* The newest local transcription, whether the original job or a
          * retranscription version created later for this same call. */
         const char* jobs =
@@ -446,7 +497,7 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
         NSMutableArray<NSString*>* labels = [NSMutableArray array];
         NSMutableArray<NSString*>* channels = [NSMutableArray array];
         if (sqlite3_prepare_v2(db, "SELECT label,channel FROM speakers WHERE session_id=?1 ORDER BY channel,id", -1, &statement, NULL) == SQLITE_OK) {
-            sqlite3_bind_int64(statement, 1, (sqlite3_int64)sessionID);
+            sqlite3_bind_int64(statement, 1, (sqlite3_int64)detail.shownSessionID);
             while (sqlite3_step(statement) == SQLITE_ROW) {
                 NSString* label = column(statement, 0);
                 if (!label.length) continue;
@@ -462,7 +513,7 @@ static void load_detail(NSString* config, int64_t sessionID, void (^completion)(
             "SELECT coalesce(sp.label,u.channel),u.start_ms,u.end_ms,u.text,u.channel"
             " FROM utterances u LEFT JOIN speakers sp ON sp.id=u.speaker_id"
             " WHERE u.session_id=?1 ORDER BY u.start_ms,u.id", -1, &statement, NULL) == SQLITE_OK) {
-            sqlite3_bind_int64(statement, 1, (sqlite3_int64)sessionID);
+            sqlite3_bind_int64(statement, 1, (sqlite3_int64)detail.shownSessionID);
             while (sqlite3_step(statement) == SQLITE_ROW) {
                 NSString* text = [(column(statement, 3) ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
                 if (!text.length) continue;
@@ -557,7 +608,18 @@ void AscoltoLoadCallDetail(NSString* configPath, int64_t sessionID, void (^compl
         return;
     }
     NSString* config = [configPath copy];
-    dispatch_async(history_queue(), ^{ load_detail(config, sessionID, completion); });
+    dispatch_async(history_queue(), ^{ load_detail(config, sessionID, 0, completion); });
+}
+
+void AscoltoLoadCallDetailVersion(NSString* configPath, int64_t sessionID, int64_t versionSessionID,
+                                  void (^completion)(AscoltoCallDetail* detail)) {
+    if (!completion) return;
+    if (!configPath.length || sessionID <= 0) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion([AscoltoCallDetail new]); });
+        return;
+    }
+    NSString* config = [configPath copy];
+    dispatch_async(history_queue(), ^{ load_detail(config, sessionID, versionSessionID, completion); });
 }
 
 NSString* AscoltoReadPreview(NSString* path, NSUInteger maxCharacters) {

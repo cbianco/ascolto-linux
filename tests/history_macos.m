@@ -738,6 +738,116 @@ static void click_tab(NSView *detail, NSString *identifier) {
   [button performClick:nil];
 }
 
+static AscoltoCallDetail *load_version(NSString *config, int64_t call, int64_t version) {
+  __block AscoltoCallDetail *detail = nil;
+  AscoltoLoadCallDetailVersion(config, call, version, ^(AscoltoCallDetail *loaded) { detail = loaded; });
+  NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:10];
+  while (!detail && limit.timeIntervalSinceNow > 0) pump_run_loop(0.05);
+  assert(detail);
+  return detail;
+}
+
+/* A call retranscribed on this Mac shows its newest completed version, lists
+ * every transcript in a menu and switches back to the first one; a version
+ * still running or without turns is not offered. */
+static void test_transcript_versions(void) {
+  [NSApplication sharedApplication];
+  char directory[] = "/tmp/ascolto-versions-XXXXXX";
+  assert(mkdtemp(directory));
+  char config[600];
+  snprintf(config, sizeof(config), "%s/config.json", directory);
+  ascolto_db_t *store = NULL;
+  assert(!ascolto_storage_open(config, &store));
+  ascolto_db_close(store);
+  sqlite3 *db = open_database(directory);
+  int64_t now = ascolto_db_now_ms();
+  int64_t call = insert_session(db, "Versioned sync", now - 3600000, now - 60000, NULL);
+  set_job(db, call, "completed", 100, 100);
+  insert_utterance(db, call, insert_speaker(db, call, "SPEAKER_1"), 0, 1000, "Testo originale");
+  NSString *child = [NSString stringWithFormat:@"{\"native_transcription_source_session\":%lld}", (long long)call];
+  int64_t first = insert_session(db, "Versioned sync", now - 3600000, now - 60000, child.UTF8String);
+  set_job(db, first, "completed", 100, 100);
+  insert_utterance(db, first, insert_speaker(db, first, "SPEAKER_1"), 0, 1000, "Prima versione");
+  int64_t second = insert_session(db, "Versioned sync", now - 3600000, now - 60000, child.UTF8String);
+  set_job(db, second, "completed", 100, 100);
+  insert_utterance(db, second, insert_speaker(db, second, "SPEAKER_1"), 0, 1000, "Seconda versione");
+  int64_t running = insert_session(db, "Versioned sync", now - 3600000, now - 60000, child.UTF8String);
+  set_job(db, running, "running", 10, 100);
+  insert_utterance(db, running, insert_speaker(db, running, "SPEAKER_1"), 0, 1000, "In corso");
+  int64_t empty = insert_session(db, "Versioned sync", now - 3600000, now - 60000, child.UTF8String);
+  set_job(db, empty, "completed", 100, 100);
+  int64_t plain = insert_session(db, "Plain sync", now - 7200000, now - 5400000, NULL);
+  insert_utterance(db, plain, insert_speaker(db, plain, "SPEAKER_1"), 0, 1000, "Solo originale");
+  sqlite3_close(db);
+  NSString *configPath = @(config);
+
+  AscoltoCallDetail *detail = load_version(configPath, call, 0);
+  assert(detail.versions.count == 3);
+  assert(detail.versions[0].original && detail.versions[0].sessionID == call);
+  assert(detail.versions[1].sessionID == first && detail.versions[2].sessionID == second);
+  assert([detail.versions[2].modelID isEqual:@"fixture-model"]);
+  assert(detail.shownSessionID == second && detail.turns.count == 1);
+  assert([detail.turns[0].text isEqual:@"Seconda versione"]);
+  assert([detail.speakerLabels isEqual:@[@"SPEAKER_1"]]);
+  assert([detail.transcriptionModelID isEqual:@"fixture-model"]);
+  detail = load_version(configPath, call, call);
+  assert(detail.shownSessionID == call && [detail.turns[0].text isEqual:@"Testo originale"]);
+  detail = load_version(configPath, call, first);
+  assert(detail.shownSessionID == first && [detail.turns[0].text isEqual:@"Prima versione"]);
+  detail = load_version(configPath, call, running);
+  assert(detail.shownSessionID == second);
+  detail = load_version(configPath, plain, 0);
+  assert(detail.versions.count == 0 && detail.shownSessionID == plain);
+  assert([detail.turns[0].text isEqual:@"Solo originale"]);
+
+  AscoltoCallsViewController *calls = [AscoltoCallsViewController new];
+  calls.snapshot = ^NSDictionary * { return @{@"configPath": configPath}; };
+  NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1080, 720)
+      styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+  window.contentViewController = calls;
+  [calls reload];
+  pump_run_loop(0.4);
+  open_detail_card(calls, call);
+  pump_run_loop(0.4);
+  NSView *container = [calls valueForKey:@"detailContainer"];
+  click_tab(container, @"detailTabTranscript");
+  pump_run_loop(0.2);
+  NSPopUpButton *menu = (NSPopUpButton *)view_with_identifier(container, @"transcriptVersion");
+  assert([menu isKindOfClass:NSPopUpButton.class] && menu.numberOfItems == 3);
+  assert([menu.selectedItem.representedObject longLongValue] == second);
+  assert([menu.itemArray[0].title hasPrefix:@"Prima trascrizione"]);
+  assert(view_has_text(container, @"Seconda versione") && !view_has_text(container, @"Testo originale"));
+  {
+    NSView *content = window.contentView;
+    [content layoutSubtreeIfNeeded];
+    NSBitmapImageRep *bitmap = [content bitmapImageRepForCachingDisplayInRect:content.bounds];
+    [content cacheDisplayInRect:content.bounds toBitmapImageRep:bitmap];
+    NSData *png = [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    [[NSFileManager defaultManager] createDirectoryAtPath:@"build/history-previews"
+                              withIntermediateDirectories:YES attributes:nil error:NULL];
+    assert([png writeToFile:@"build/history-previews/call-detail-transcript-versions.png" atomically:YES]);
+  }
+  [menu selectItemAtIndex:0];
+  [NSApp sendAction:menu.action to:menu.target from:menu];
+  pump_run_loop(0.4);
+  assert(view_has_text(container, @"Testo originale") && !view_has_text(container, @"Seconda versione"));
+  menu = (NSPopUpButton *)view_with_identifier(container, @"transcriptVersion");
+  assert([menu.selectedItem.representedObject longLongValue] == call);
+
+  /* Another call has no menu, and coming back opens on the newest again. */
+  [calls openSession:plain];
+  pump_run_loop(0.4);
+  click_tab(container, @"detailTabTranscript");
+  pump_run_loop(0.2);
+  assert(!view_with_identifier(container, @"transcriptVersion"));
+  [calls openSession:call];
+  pump_run_loop(0.4);
+  click_tab(container, @"detailTabTranscript");
+  pump_run_loop(0.2);
+  assert(view_has_text(container, @"Seconda versione"));
+  window.contentViewController = nil;
+}
+
 static void write_detail_preview(AscoltoSettingsWindow *mainWindow, NSWindow *window,
                                  NSString *name, NSString *previews) {
   [mainWindow layoutSharedWindow];
@@ -4779,6 +4889,9 @@ int main(int argc, const char **argv) {
                                                attributes:nil
                                                     error:NULL];
     test_call_readiness();
+    test_transcript_versions();
+    puts("Transcript versions: a retranscribed call opens on its newest completed "
+         "version and the menu switches back to the first transcription PASS");
     puts("Call readiness: the card reads In attesa di trascrizione, Trascrizione 42% and "
          "Compressione audio from the post-call job and the audio archive, and one "
          "notification says when the call is ready or its transcription failed PASS");

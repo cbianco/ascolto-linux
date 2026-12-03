@@ -1037,6 +1037,8 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 /* 0 Originale, 1 Entrambi, 2 Italiano; only a translated call shows it. */
 @property (nonatomic, assign) NSInteger translationMode;
 @property (nonatomic, strong) AscoltoTranscriptSelector* translationSelector;
+/* Transcript version the user picked for the open call; 0 shows the newest. */
+@property (nonatomic, assign) int64_t shownVersion;
 /* Inline speaker rename over the transcript: the clicked name and its editor. */
 @property (nonatomic, strong) NSView* speakerEditor;
 @property (nonatomic, strong) NSTextField* speakerField;
@@ -2198,23 +2200,44 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     BOOL translated = self.detail.translated && self.detail.turns.count;
     BOOL noAudio = ![self hasKeptAudio];
     BOOL cloud = [self cloudTranscriptionOffered];
-    if (!translated && !noAudio && !cloud && !self.cloudTaskRunning) return nil;
+    NSPopUpButton* versions = [self transcriptVersionMenu];
+    if (!versions && !translated && !noAudio && !cloud && !self.cloudTaskRunning) return nil;
     NSView* row = [[NSView alloc] initWithFrame:NSZeroRect];
     row.identifier = @"transcriptHeader";
     row.translatesAutoresizingMaskIntoConstraints = NO;
     NSMutableArray<NSLayoutConstraint*>* constraints = [NSMutableArray array];
-    AscoltoTranscriptSelector* selector = nil;
-    if (translated) {
-        selector = [[AscoltoTranscriptSelector alloc] initWithMode:self.translationMode
-                                                            target:self action:@selector(changeTranslationMode:)];
-        self.translationSelector = selector;
-        [row addSubview:selector];
+    /* Leading controls: the version menu, then the language selector. The
+     * last one of them is what the trailing control keeps its distance from. */
+    NSView* selector = nil;
+    if (versions) {
+        [row addSubview:versions];
         [constraints addObjectsFromArray:@[
-            [selector.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
-            [selector.topAnchor constraintEqualToAnchor:row.topAnchor],
-            [selector.heightAnchor constraintEqualToConstant:32],
-            [selector.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
+            [versions.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+            [versions.topAnchor constraintEqualToAnchor:row.topAnchor],
+            [versions.heightAnchor constraintEqualToConstant:32],
+            [versions.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
         ]];
+        selector = versions;
+    }
+    if (translated) {
+        AscoltoTranscriptSelector* modes = [[AscoltoTranscriptSelector alloc] initWithMode:self.translationMode
+                                                                                    target:self action:@selector(changeTranslationMode:)];
+        self.translationSelector = modes;
+        [row addSubview:modes];
+        [constraints addObjectsFromArray:@[
+            versions ? [modes.leadingAnchor constraintEqualToAnchor:versions.trailingAnchor constant:12]
+                     : [modes.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+            [modes.heightAnchor constraintEqualToConstant:32],
+        ]];
+        if (versions) {
+            [constraints addObject:[modes.centerYAnchor constraintEqualToAnchor:versions.centerYAnchor]];
+        } else {
+            [constraints addObjectsFromArray:@[
+                [modes.topAnchor constraintEqualToAnchor:row.topAnchor],
+                [modes.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
+            ]];
+        }
+        selector = modes;
     }
     /* One trailing control: the cloud action, its own progress, or the note of
      * a call whose audio was not kept. */
@@ -2251,6 +2274,43 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     }
     [NSLayoutConstraint activateConstraints:constraints];
     return row;
+}
+
+/* A call retranscribed on this Mac lists its transcripts, newest last; the
+ * shown one is selected. A call with only its first transcript has no menu. */
+- (NSPopUpButton*)transcriptVersionMenu {
+    NSArray<AscoltoTranscriptVersion*>* versions = self.detail.versions ?: @[];
+    if (versions.count < 2) return nil;
+    NSPopUpButton* menu = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    menu.identifier = @"transcriptVersion";
+    menu.accessibilityLabel = ASTR(@"Transcript version");
+    menu.toolTip = ASTR(@"Transcript version");
+    menu.translatesAutoresizingMaskIntoConstraints = NO;
+    menu.target = self;
+    menu.action = @selector(changeTranscriptVersion:);
+    for (AscoltoTranscriptVersion* version in versions) {
+        NSString* model = [self transcriptionModelName:version.modelID];
+        NSString* title = version.original
+            ? (model.length ? [NSString stringWithFormat:@"%@ · %@", ASTR(@"First transcription"), model] : ASTR(@"First transcription"))
+            : [NSString stringWithFormat:@"%@ · %@", model.length ? model : ASTR(@"Retranscription"),
+                                         version.created ? [self dayAndTime:version.created] : @""];
+        /* The menu itself keeps repeated titles (the same model run twice),
+         * which the pop-up's own add method would merge. */
+        NSMenuItem* item = [menu.menu addItemWithTitle:title action:NULL keyEquivalent:@""];
+        item.representedObject = @(version.sessionID);
+        if (version.sessionID == self.detail.shownSessionID) [menu selectItem:item];
+    }
+    return menu;
+}
+
+- (void)changeTranscriptVersion:(NSPopUpButton*)sender {
+    NSNumber* session = sender.selectedItem.representedObject;
+    AscoltoCallRecord* call = self.selected;
+    if (![session isKindOfClass:NSNumber.class] || !call) return;
+    if (session.longLongValue == self.detail.shownSessionID) return;
+    self.shownVersion = session.longLongValue;
+    [self dismissSpeakerEditor];
+    [self loadDetailFor:call];
 }
 
 /* Offered only for a finished call with kept audio while cloud transcription is
@@ -3682,7 +3742,9 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
     [self clearActionMessage];
     __weak AscoltoCallsViewController* weakSelf = self;
-    AscoltoRenameSpeaker(config, call.sessionID, channel, label, name, ^(BOOL saved) {
+    /* The rename belongs to the transcript version on screen. */
+    int64_t speakerSession = self.detail.shownSessionID > 0 ? self.detail.shownSessionID : call.sessionID;
+    AscoltoRenameSpeaker(config, speakerSession, channel, label, name, ^(BOOL saved) {
         AscoltoCallsViewController* strongSelf = weakSelf;
         if (!strongSelf || !strongSelf.selected || strongSelf.selected.sessionID != call.sessionID) return;
         if (!saved) {
@@ -4224,7 +4286,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
     int64_t sessionID = call.sessionID;
     __weak AscoltoCallsViewController* weakSelf = self;
-    AscoltoLoadCallDetail(config, sessionID, ^(AscoltoCallDetail* detail) {
+    AscoltoLoadCallDetailVersion(config, sessionID, self.shownVersion, ^(AscoltoCallDetail* detail) {
         AscoltoCallsViewController* strongSelf = weakSelf;
         if (!strongSelf || !strongSelf.selected || strongSelf.selected.sessionID != sessionID) return;
         strongSelf.detail = detail;
@@ -4248,6 +4310,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     self.detailStop = nil;
     self.summaryMessage = nil;
     self.translationMode = 1;
+    self.shownVersion = 0;
     [self stopPlayer];
     [self renderList];
     [self renderDetail];

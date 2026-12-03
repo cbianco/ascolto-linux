@@ -55,8 +55,26 @@
 /* Runs the query on a private serial queue and calls back on the main queue. */
 void AscoltoLoadRecentCalls(NSString* configPath, NSInteger limit, void (^completion)(NSArray<AscoltoCallRecord*>* calls));
 
+/* One readable transcript of a call: the original, or a completed local
+ * retranscription version kept as a child session of the same call. */
+@interface AscoltoTranscriptVersion : NSObject
+/* The session whose turns and speakers this version reads. */
+@property (nonatomic, assign) int64_t sessionID;
+@property (nonatomic, assign) BOOL original;
+@property (nonatomic, copy) NSString* modelID;
+/* When the version was queued; nil for the original. */
+@property (nonatomic, strong) NSDate* created;
+@end
+
 /* Facts that belong to one call and are read only when its detail opens. */
 @interface AscoltoCallDetail : NSObject
+/* The original and every completed retranscription, oldest first; empty
+ * when the call has only its original transcript. */
+@property (nonatomic, copy) NSArray<AscoltoTranscriptVersion*>* versions;
+/* Session whose turns, speakers, language and model the detail carries: the
+ * newest version unless another one was asked for. A speaker rename applies
+ * to this session. */
+@property (nonatomic, assign) int64_t shownSessionID;
 @property (nonatomic, copy) NSArray<NSString*>* speakerLabels;
 /* Channel of each speaker label, in the same order as speakerLabels. */
 @property (nonatomic, copy) NSArray<NSString*>* speakerChannels;
@@ -108,6 +126,10 @@ void AscoltoLoadRecentCalls(NSString* configPath, NSInteger limit, void (^comple
 @end
 
 void AscoltoLoadCallDetail(NSString* configPath, int64_t sessionID, void (^completion)(AscoltoCallDetail* detail));
+/* The same detail showing one transcript version: versionSessionID is a
+ * version's sessionID, or 0 for the newest. An unknown one shows the newest. */
+void AscoltoLoadCallDetailVersion(NSString* configPath, int64_t sessionID, int64_t versionSessionID,
+                                  void (^completion)(AscoltoCallDetail* detail));
 /* Bounded preview for the call detail tabs. */
 NSString* AscoltoReadPreview(NSString* path, NSUInteger maxCharacters);
 

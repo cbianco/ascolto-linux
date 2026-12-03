@@ -402,6 +402,9 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"Audio not kept": @"Audio non conservato",
             /* Transcript language selector */
             @"Original": @"Originale",
+            @"First transcription": @"Prima trascrizione",
+            @"Retranscription": @"Ritrascrizione",
+            @"Transcript version": @"Versione della trascrizione",
             @"Both": @"Entrambi",
             @"Selected": @"Selezionato",
             /* Transcript audio player */
