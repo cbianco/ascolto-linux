@@ -44,7 +44,7 @@ Stopping capture drains every queued sample before transcript/audio resources cl
 - `audio_processing.c`: RMS telemetry and bounded, lossless audio request assembly.
   Both controllers preserve the full timeline, including silence and quiet speech.
   No energy gate or lexical/hallucination filter discards input or model text.
-- `echo.c`: native SpeexDSP acoustic echo cancellation on the working MIC copy
+- `echo.c`: native SpeexDSP acoustic echo cancellation on the working MIC copy and on the live MIC lane
   of new macOS post-call jobs. SYS and source archives stay original. Internal
   latency is drained and compensated, preserving exact sample counts. Live Linux
   and macOS harness paths retain original PCM.

@@ -860,6 +860,71 @@ static void test_failed_refinement_translation(ascolto_whistle_t *whistle,
 
 /* Opt-in smoke check against the installed turbo model and the real config
  * directory. It never downloads, selects or removes a model. */
+/* Laptop speakers and microphone: the others' voice leaves the speaker and
+ * comes back on the microphone a little later and quieter. The live microphone
+ * lane must not caption that echo, and must still caption the user's own voice
+ * spoken over it. */
+#define ECHO_DELAY_SAMPLES 640
+static int feed_echo_call(ascolto_whistle_t *whistle, const ascolto_audio_buffer_t *far,
+                          const ascolto_audio_buffer_t *near, int repeats, int *sys_turns) {
+    refine_session_t session;
+    memset(&session, 0, sizeof(session));
+    if (!refine_session_open(&session, whistle, NULL)) return -1;
+    int total = repeats * (far->num_samples + ASCOLTO_SAMPLE_RATE);
+    float *sys = calloc((size_t)total + ECHO_DELAY_SAMPLES, sizeof(float));
+    float *mic = calloc((size_t)total + ECHO_DELAY_SAMPLES, sizeof(float));
+    if (!sys || !mic) { free(sys); free(mic); return -1; }
+    for (int repeat = 0; repeat < repeats; repeat++) {
+        int base = repeat * (far->num_samples + ASCOLTO_SAMPLE_RATE);
+        memcpy(sys + base, far->samples, (size_t)far->num_samples * sizeof(float));
+    }
+    for (int i = 0; i < total; i++) {
+        mic[i + ECHO_DELAY_SAMPLES] += 0.5f * sys[i];
+        if (near && repeats > 1 && i >= far->num_samples + ASCOLTO_SAMPLE_RATE &&
+            i - (far->num_samples + ASCOLTO_SAMPLE_RATE) < near->num_samples)
+            mic[i] += near->samples[i - (far->num_samples + ASCOLTO_SAMPLE_RATE)];
+    }
+    for (int position = 0; position < total; position += 320) {
+        int count = total - position;
+        if (count > 320) count = 320;
+        ascolto_live_runtime_feed(session.runtime, ASCOLTO_CHANNEL_SYS, sys + position, count);
+        ascolto_live_runtime_feed(session.runtime, ASCOLTO_CHANNEL_MIC, mic + position, count);
+        usleep(3300);
+    }
+    free(sys);
+    free(mic);
+    ascolto_live_turns_t turns = {0};
+    refine_session_close(&session, &turns, NULL, NULL);
+    int per_channel[2] = {0, 0};
+    /* The canceller learns the room during the first remote phrase; count the
+       microphone turns that start after it. */
+    double converged_s = (double)far->num_samples / ASCOLTO_SAMPLE_RATE;
+    for (int index = 0; index < turns.count; index++) {
+        bool on_mic = turns.turns[index].channel == ASCOLTO_CHANNEL_MIC;
+        if (!on_mic) per_channel[0]++;
+        else if (turns.turns[index].start_s >= converged_s) per_channel[1]++;
+    }
+    if (sys_turns) *sys_turns = per_channel[0];
+    return per_channel[1];
+}
+
+static void test_live_echo(ascolto_whistle_t *whistle, const ascolto_audio_buffer_t *audio) {
+    int sys_turns = 0;
+    int mic_turns = feed_echo_call(whistle, audio, NULL, 4, &sys_turns);
+    printf("echo only: sys_turns=%d mic_turns=%d\n", sys_turns, mic_turns);
+    check(sys_turns > 0, "the others' speech is captioned on the system lane");
+    check(mic_turns == 0, "after the first remote phrase, speaker echo is not captioned as the user");
+    ascolto_audio_buffer_t own = {0};
+    if (ascolto_wav_load("tests/fixtures/me_turn1.wav", &own) != 0) {
+        check(0, "own-voice fixture loads");
+        return;
+    }
+    mic_turns = feed_echo_call(whistle, audio, &own, 4, &sys_turns);
+    printf("double talk: sys_turns=%d mic_turns=%d\n", sys_turns, mic_turns);
+    check(mic_turns > 0, "the user's own voice over the echo is still captioned");
+    ascolto_audio_free(&own);
+}
+
 static void test_real_turbo(ascolto_whistle_t *whistle, const ascolto_audio_buffer_t *audio) {
     const char *enabled = getenv("ASCOLTO_TEST_REAL_TURBO");
     if (!enabled || strcmp(enabled, "1")) {
@@ -983,11 +1048,18 @@ int main(void) {
     check(ascolto_wav_load("tests/fixtures/english_sample.wav", &audio) == 0,
           "English fixture loads");
     if (!audio.samples) return 1;
-    for (int position = 0; position < audio.num_samples; position += 320) {
-        int count = audio.num_samples - position;
-        if (count > 320) count = 320;
-        ascolto_live_runtime_feed(runtime, ASCOLTO_CHANNEL_SYS, audio.samples + position, count);
-        ascolto_live_runtime_feed(runtime, ASCOLTO_CHANNEL_MIC, audio.samples + position, count);
+    /* The two sides take turns: identical simultaneous audio on both channels
+       is exactly what the live echo canceller removes from the microphone. */
+    static const float silent_block[320];
+    for (int side = 0; side < 2; side++) {
+        for (int position = 0; position < audio.num_samples; position += 320) {
+            int count = audio.num_samples - position;
+            if (count > 320) count = 320;
+            ascolto_live_runtime_feed(runtime, ASCOLTO_CHANNEL_SYS,
+                                      side == 0 ? audio.samples + position : silent_block, count);
+            ascolto_live_runtime_feed(runtime, ASCOLTO_CHANNEL_MIC,
+                                      side == 1 ? audio.samples + position : silent_block, count);
+        }
     }
     ascolto_live_runtime_stop(runtime);
 
@@ -998,6 +1070,7 @@ int main(void) {
     test_refined_translation(&whistle, &audio);
     test_failed_refinement_translation(&whistle, &audio);
     test_real_turbo(&whistle, &audio);
+    test_live_echo(&whistle, &audio);
     ascolto_audio_free(&audio);
 
     /* The UI snapshot is a list of turns with stable IDs, not a flat buffer. */

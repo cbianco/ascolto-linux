@@ -1,4 +1,5 @@
 #include "ascolto.h"
+#include "ascolto/echo.h"
 #include "ascolto/filesystem.h"
 #include "ascolto/json.h"
 #include "ascolto/live_translation.h"
@@ -76,6 +77,14 @@ struct ascolto_live_runtime {
     /* Start of the first turn that may still be refined, per channel: a turn
        before this watermark is final and never changes again. */
     double final_before_s[2];
+
+    /* Live echo cancellation: with speakers and a microphone in the same room
+       the others' voice comes back on the microphone. Only the live lanes see
+       the cancelled microphone; capture, raw files and archives stay original.
+       Capture feeds each SYS block before its MIC block of the same length. */
+    ascolto_echo_t *echo;
+    float echo_reference[ASCOLTO_FRAME_SAMPLES];
+    int echo_reference_count;
 };
 
 static int channel_index(ascolto_channel_t channel) {
@@ -706,6 +715,7 @@ static void *refine_main(void *argument) {
 }
 
 static void runtime_free(ascolto_live_runtime_t *runtime) {
+    ascolto_echo_destroy(runtime->echo);
     ascolto_live_ring_destroy(runtime->ring[0]);
     ascolto_live_ring_destroy(runtime->ring[1]);
     pthread_cond_destroy(&runtime->refine_condition);
@@ -788,6 +798,8 @@ ascolto_live_runtime_t *ascolto_live_runtime_start_with_refiner(
         runtime_free(runtime);
         return NULL;
     }
+    /* Without a canceller the microphone lane keeps its original audio. */
+    runtime->echo = ascolto_echo_create();
     pthread_mutex_lock(&app->live_lock);
     app->live_active = true;
     app->live_language_missing = false;
@@ -847,10 +859,10 @@ const char *ascolto_live_runtime_keywords(const ascolto_live_runtime_t *runtime)
     return runtime ? runtime->keywords : "";
 }
 
-void ascolto_live_runtime_feed(ascolto_live_runtime_t *runtime, ascolto_channel_t channel,
-                               const float *samples, int count) {
+static void feed_channel(ascolto_live_runtime_t *runtime, ascolto_channel_t channel,
+                         const float *samples, int count) {
     ascolto_live_worker_t *worker = NULL;
-    if (!runtime || !samples || count <= 0) return;
+    if (count <= 0) return;
     worker = channel == ASCOLTO_CHANNEL_MIC ? runtime->mic_worker : runtime->worker;
     if (!worker) return;
     int index = channel_index(channel);
@@ -872,6 +884,47 @@ void ascolto_live_runtime_feed(ascolto_live_runtime_t *runtime, ascolto_channel_
     if (accepted < count) set_status(runtime, "Traduzione live · audio in ritardo");
 }
 
+/* Cancels speaker echo from one microphone block. The canceller delays its
+   output by one block, so the lane stays a constant 20 ms behind; a block
+   without its SYS pair uses silence as the reference. Returns the samples to
+   feed, or -1 once the canceller fails and the original microphone is used. */
+static int cancel_echo(ascolto_live_runtime_t *runtime, const float *mic, int count,
+                       float output[ASCOLTO_FRAME_SAMPLES]) {
+    static const float silence[ASCOLTO_FRAME_SAMPLES];
+    const float *reference = runtime->echo_reference_count == count ? runtime->echo_reference
+                                                                    : silence;
+    runtime->echo_reference_count = 0;
+    int produced = ascolto_echo_process(runtime->echo, mic, reference, count, output);
+    if (produced < 0) {
+        ascolto_echo_destroy(runtime->echo);
+        runtime->echo = NULL;
+    }
+    return produced;
+}
+
+void ascolto_live_runtime_feed(ascolto_live_runtime_t *runtime, ascolto_channel_t channel,
+                               const float *samples, int count) {
+    if (!runtime || !samples || count <= 0) return;
+    if (!runtime->echo) {
+        feed_channel(runtime, channel, samples, count);
+        return;
+    }
+    for (int offset = 0; offset < count; offset += ASCOLTO_FRAME_SAMPLES) {
+        int block = count - offset;
+        if (block > ASCOLTO_FRAME_SAMPLES) block = ASCOLTO_FRAME_SAMPLES;
+        if (channel != ASCOLTO_CHANNEL_MIC) {
+            memcpy(runtime->echo_reference, samples + offset, (size_t)block * sizeof(float));
+            runtime->echo_reference_count = block;
+            feed_channel(runtime, channel, samples + offset, block);
+            continue;
+        }
+        float clean[ASCOLTO_FRAME_SAMPLES];
+        int produced = runtime->echo ? cancel_echo(runtime, samples + offset, block, clean) : -1;
+        if (produced >= 0) feed_channel(runtime, channel, clean, produced);
+        else feed_channel(runtime, channel, samples + offset, block);
+    }
+}
+
 void ascolto_live_runtime_stop(ascolto_live_runtime_t *runtime) {
     if (!runtime) return;
     /* Freeze new windows before the workers stop: their flush may add the last
@@ -881,6 +934,12 @@ void ascolto_live_runtime_stop(ascolto_live_runtime_t *runtime) {
         runtime->refine_stop_pending = true;
         pthread_cond_signal(&runtime->refine_condition);
         pthread_mutex_unlock(&runtime->refine_lock);
+    }
+    /* The canceller still holds the last microphone block. */
+    if (runtime->echo) {
+        float tail[ASCOLTO_FRAME_SAMPLES];
+        int produced = ascolto_echo_finish(runtime->echo, tail);
+        if (produced > 0) feed_channel(runtime, ASCOLTO_CHANNEL_MIC, tail, produced);
     }
     ascolto_live_worker_stop(runtime->worker);
     ascolto_live_worker_destroy(runtime->worker);
