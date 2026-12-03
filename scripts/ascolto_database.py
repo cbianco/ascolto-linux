@@ -510,6 +510,32 @@ class Database:
             if turn:
                 self.connection.execute('INSERT INTO utterance_edits(utterance_id,session_id,field,before_value,after_value,author,at_ms) VALUES(?,?,?,?,?,?,?)', (turn[0], session, edit['field'], str(edit.get('before', '')), str(edit.get('after', '')), str(edit.get('author') or 'user'), int(edit.get('at_ms') or 0)))
 
+    def _import_export_targets(self, session_id):
+        """Reserve writable copies once. The original artifact paths remain valid aliases."""
+        with self.transaction():
+            session = self.connection.execute(
+                'SELECT s.legacy_source FROM sessions s JOIN export_outbox o ON o.session_id=s.id WHERE s.id=?',
+                (session_id,)).fetchone()
+            if not session or not session[0]:
+                return None
+            source = Path(session[0])
+            originals = {source, source.with_suffix('.md'), source.with_suffix('.jsonl')}
+            if source.parent.name == 'Data' and source.name == 'transcript.jsonl':
+                originals.add(source.parent.parent/'transcript.md')
+            existing = {row['kind']: Path(row['path']) for row in self.connection.execute(
+                "SELECT kind,path FROM artifacts WHERE session_id=? AND kind IN ('transcript_md','transcript_jsonl')",
+                (session_id,)) if Path(row['path']) not in originals}
+            if 'transcript_md' in existing and 'transcript_jsonl' in existing:
+                return existing['transcript_md'], existing['transcript_jsonl']
+            database_file = self.connection.execute('PRAGMA database_list').fetchone()['file']
+            parent = (Path(database_file).parent if database_file else source.parent) / 'Edited transcripts'
+            parent.mkdir(mode=0o700, exist_ok=True)
+            folder = Path(tempfile.mkdtemp(prefix=f'call-{session_id}-', dir=parent))
+            targets = folder/'transcript.md', folder/'transcript.jsonl'
+            for kind, path in zip(('transcript_md', 'transcript_jsonl'), targets):
+                self.register_artifact(session_id, kind, path, state='pending')
+            return targets
+
     def publish_exports(self, session_id, markdown_path, jsonl_path):
         """Render on a background worker under the database publication transaction.
 
@@ -518,6 +544,7 @@ class Database:
         A crash between per-file renames rolls back the ack; retry writes both.
         Never call from an audio callback or the UI thread.
         """
+        imported_targets = self._import_export_targets(session_id)
         with self.transaction():
             request = self.connection.execute('SELECT revision FROM export_outbox WHERE session_id=?', (session_id,)).fetchone()
             if not request:
@@ -525,12 +552,18 @@ class Database:
             revision = request[0]
             session = dict(self.connection.execute('SELECT * FROM sessions WHERE id=?', (session_id,)).fetchone())
             rows = [dict(row) for row in self.connection.execute('SELECT u.*,s.label AS speaker FROM utterances u LEFT JOIN speakers s ON s.id=u.speaker_id WHERE u.session_id=? ORDER BY u.start_ms,u.id', (session_id,))]
-            targets = (Path(markdown_path).resolve(), Path(jsonl_path).resolve())
+            targets = imported_targets or (Path(markdown_path).resolve(), Path(jsonl_path).resolve())
             if targets[0] == targets[1]:
                 raise DatabaseError('Transcript exports require two distinct paths')
+            registered = {}
+            for row in self.connection.execute(
+                    "SELECT kind,path FROM artifacts WHERE session_id=? AND kind IN ('transcript_md','transcript_jsonl')",
+                    (session_id,)):
+                registered.setdefault((Path(row['path']).resolve(), row['kind']), []).append(row['path'])
             for path, expected in zip(targets, ('transcript_md', 'transcript_jsonl')):
                 owner = self.connection.execute('SELECT session_id,kind FROM artifacts WHERE path=?', (str(path),)).fetchone()
-                if owner and (owner[0] != session_id or owner[1] != expected):
+                if (owner and (owner[0] != session_id or owner[1] != expected)) or any(
+                        dest == path and kind != expected for dest, kind in registered):
                     raise DatabaseError('Export path belongs to another artifact')
             lines = ['# Call transcript\n\n']
             events = [{**json.loads(session['metadata_json']), 'event': 'session_start', 'started_at_ms': session['started_at_ms'], 'capture_backend': session['capture_backend'], 'window_title': session['call_title'] or '', 'calendar_title': session['meeting_title'] or ''}]
@@ -560,7 +593,9 @@ class Database:
             for path, kind, content in output:
                 _atomic_text(path, content)
                 digest = hashlib.sha256(content.encode()).hexdigest()
-                self.connection.execute("INSERT INTO artifacts(session_id,kind,path,state,created_at_ms,sha256) VALUES(?,?,?,'ready',?,?) ON CONFLICT(path) DO UPDATE SET state='ready',sha256=excluded.sha256", (session_id, kind, str(path), now_ms(), digest))
+                names = registered.get((path, kind), [str(path)])
+                self.connection.executemany("INSERT INTO artifacts(session_id,kind,path,state,created_at_ms,sha256) VALUES(?,?,?,'ready',?,?) ON CONFLICT(path) DO UPDATE SET state='ready',sha256=excluded.sha256",
+                                            [(session_id, kind, name, now_ms(), digest) for name in names])
             edits = [row[0] for row in self.connection.execute("SELECT json_object('event','edit','start_ms',u.start_ms,'end_ms',u.end_ms,'channel',u.channel,'field',e.field,'before',e.before_value,'after',e.after_value,'author',e.author,'at_ms',e.at_ms) FROM utterance_edits e JOIN utterances u ON u.id=e.utterance_id WHERE e.session_id=? ORDER BY e.id", (session_id,))]
             history = targets[0].parent / 'transcript-edits.jsonl'
             if edits:

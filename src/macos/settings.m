@@ -677,11 +677,6 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
 - (void)toggleExperimentalModels:(id)sender {
     (void)sender;
     _showExperimental = !_showExperimental;
-    if (_showExperimental) {
-        if (!_nemotronBits) _nemotronBits = 8;
-    } else {
-        _nemotronBits = 0;
-    }
     [self renderLocalModels];
 }
 - (void)openModelSheet:(id)sender {
@@ -715,7 +710,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
         panel.hasShadow = YES;
         _modelSheetWindow = panel;
     }
-    
+
     AscoltoFillView* content = [[AscoltoFillView alloc] initWithFrame:NSMakeRect(0, 0, 640, 576)];
     content.fillColor = AscoltoTheme.card;
     content.borderColor = AscoltoTheme.rule;
@@ -723,13 +718,13 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
     content.cornerRadius = 16.0;
     content.topLeftOrigin = YES;
     _modelSheetWindow.contentView = content;
-    
+
     NSTextField* title = [NSTextField labelWithString:ASTR(@"Transcription model")];
     title.font = [NSFont systemFontOfSize:18 weight:NSFontWeightSemibold];
     title.textColor = AscoltoTheme.ink;
     title.frame = NSMakeRect(28, 24, 460, 24);
     [content addSubview:title];
-    
+
     ascolto_local_models_snapshot_t snapshot;
     ascolto_local_models_snapshot([self localModels], &snapshot);
     NSData* fixture = _options()[@"localModelsFixture"];
@@ -745,7 +740,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
     subtitle.textColor = AscoltoTheme.muted;
     subtitle.frame = NSMakeRect(28, 50, 460, 18);
     [content addSubview:subtitle];
-    
+
     NSButton* closeBtn = [NSButton buttonWithImage:[AscoltoTheme symbolNamed:@"xmark" pointSize:13 weight:NSFontWeightMedium] target:self action:@selector(closeModelSheet:)];
     closeBtn.bordered = NO;
     closeBtn.frame = NSMakeRect(640 - 28 - 24, 24, 24, 24);
@@ -753,26 +748,26 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
     closeBtn.toolTip = ASTR(@"Close");
     closeBtn.accessibilityLabel = ASTR(@"Close");
     [content addSubview:closeBtn];
-    
+
     AscoltoFillView* rows = [[AscoltoFillView alloc] initWithFrame:NSMakeRect(28, 88, 584, 430)];
     rows.fillColor = NSColor.clearColor;
     rows.topLeftOrigin = YES;
     _localRows = rows;
     [content addSubview:rows];
     [self renderLocalModels];
-    
+
     NSTextField* note = [NSTextField labelWithString:ASTR(@"The chosen model applies from the next call.")];
     note.font = [NSFont systemFontOfSize:12 weight:NSFontWeightRegular];
     note.textColor = AscoltoTheme.muted;
     note.frame = NSMakeRect(28, 576 - 48, 400, 20);
     [content addSubview:note];
-    
+
     AscoltoButton* done = [AscoltoButton title:ASTR(@"Done") style:AscoltoButtonStylePrimary target:self action:@selector(closeModelSheet:)];
     done.frame = NSMakeRect(640 - 28 - 88, 576 - 54, 88, 32);
     done.identifier = @"doneModelSheet";
     done.accessibilityLabel = ASTR(@"Done");
     [content addSubview:done];
-    
+
     if (self.window.attachedSheet != _modelSheetWindow) {
         [self.window beginSheet:_modelSheetWindow completionHandler:^(NSModalResponse returnCode) {
             (void)returnCode;
@@ -791,26 +786,21 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
     _lastLocalBusy = [_options()[@"busy"] boolValue];
     CGFloat wide = NSWidth(_localRows.bounds);
     if (wide < 100) wide = 584;
-    
+
     int selBits = ascolto_nemotron_bits(snapshot.selected);
-    /* The active model only seeds the first render: a redraw must not pull the
-       precision selector back to it while the user browses the other package. */
-    if (selBits) {
-        _showExperimental = YES;
-        if (!_nemotronBits) _nemotronBits = selBits;
+    if (!_nemotronBits) {
+        _nemotronBits = selBits ?: 8;
+        _showExperimental = selBits != 0;
     }
-    if (_nemotronBits && !_showExperimental) {
-        _showExperimental = YES;
-    }
-    
+
     CGFloat cardH = 72;
     CGFloat gap = 8;
     CGFloat y = 0;
-    
+
     for (int i = 0; i < 4; i++) {
         ascolto_model_snapshot_t* model = &snapshot.models[i];
         BOOL isSelected = !strcmp(model->id, snapshot.selected);
-        
+
         AscoltoFillView* card = [[AscoltoFillView alloc] initWithFrame:NSMakeRect(0, y, wide, cardH)];
         card.fillColor = AscoltoTheme.card;
         card.borderColor = isSelected ? AscoltoTheme.primary : AscoltoTheme.rule;
@@ -818,7 +808,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
         card.cornerRadius = 10.0;
         card.topLeftOrigin = YES;
         [_localRows addSubview:card];
-        
+
         NSString* displayName = @(model->name);
         if ([displayName isEqual:@"Whisper large-v3-turbo Q5"]) displayName = @"Whisper large-v3-turbo";
         NSTextField* nameLabel = [NSTextField labelWithString:displayName];
@@ -826,26 +816,26 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
         nameLabel.textColor = AscoltoTheme.ink;
         nameLabel.frame = NSMakeRect(18, y + 14, wide - 230, 20);
         [_localRows addSubview:nameLabel];
-        
+
         NSString* subText = @"";
         if (i == 0) subText = ASTR(@"Included · lightweight · 17 MB");
         else if (i == 1) subText = ASTR(@"Closest to reference in our Italian test · 574 MB");
         else if (i == 2) subText = ASTR(@"Very fast, recognises language automatically · 941 MB");
         else if (i == 3) subText = ASTR(@"Uses more memory (about 7 GB) · 4.7 GB");
-        if (model->message[0] && model->state == ASCOLTO_MODEL_ERROR) subText = @(model->message);
-        
+        if (model->message[0] && (model->state == ASCOLTO_MODEL_ERROR || model->state == ASCOLTO_MODEL_UNSUPPORTED)) subText = @(model->message);
+
         NSTextField* subLabel = [NSTextField labelWithString:subText];
         subLabel.font = [NSFont systemFontOfSize:12 weight:NSFontWeightRegular];
         subLabel.textColor = (model->state == ASCOLTO_MODEL_ERROR) ? NSColor.systemRedColor : AscoltoTheme.muted;
         subLabel.frame = NSMakeRect(18, y + 38, wide - 230, 18);
         [_localRows addSubview:subLabel];
-        
-        if (isSelected) {
+
+        if (isSelected && (model->state == ASCOLTO_MODEL_INCLUDED || model->state == ASCOLTO_MODEL_READY)) {
             NSImageView* check = [[NSImageView alloc] initWithFrame:NSMakeRect(wide - 18 - 72, y + 26, 18, 18)];
             check.image = [AscoltoTheme symbolNamed:@"checkmark.circle.fill" pointSize:18 weight:NSFontWeightMedium];
             check.contentTintColor = AscoltoTheme.primary;
             [_localRows addSubview:check];
-            
+
             NSTextField* inUse = [NSTextField labelWithString:ASTR(@"In use")];
             inUse.font = [NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold];
             inUse.textColor = AscoltoTheme.primary;
@@ -861,7 +851,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
             progLabel.alignment = NSTextAlignmentRight;
             progLabel.frame = NSMakeRect(wide - 18 - 74 - 14 - 100, y + 16, 100, 16);
             [_localRows addSubview:progLabel];
-            
+
             AscoltoFillView* track = [[AscoltoFillView alloc] initWithFrame:NSMakeRect(wide - 18 - 74 - 14 - 100, y + 38, 100, 4)];
             track.fillColor = AscoltoTheme.rule;
             track.cornerRadius = 2.0;
@@ -873,7 +863,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
             bar.topLeftOrigin = YES;
             [track addSubview:bar];
             [_localRows addSubview:track];
-            
+
             AscoltoButton* cancelBtn = [AscoltoButton title:ASTR(@"Cancel") style:AscoltoButtonStylePlain target:self action:@selector(localModelAction:)];
             cancelBtn.identifier = [NSString stringWithFormat:@"cancel:%s", model->id];
             cancelBtn.accessibilityLabel = [NSString stringWithFormat:@"%@: %@", ASTR(@"Cancel"), displayName];
@@ -887,7 +877,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
             useBtn.accessibilityLabel = [NSString stringWithFormat:@"%@: %@", ASTR(@"Use"), displayName];
             useBtn.frame = NSMakeRect(wide - 18 - 84 - 8 - 68, y + 18, 68, 32);
             [_localRows addSubview:useBtn];
-            
+
             AscoltoButton* removeBtn = [AscoltoButton title:ASTR(@"Remove") style:AscoltoButtonStylePlain target:self action:@selector(localModelAction:)];
             removeBtn.identifier = [NSString stringWithFormat:@"remove:%s", model->id];
             /* The bundled engine is not removable. */
@@ -905,28 +895,28 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
             dlBtn.enabled = model->state != ASCOLTO_MODEL_UNSUPPORTED && model->state != ASCOLTO_MODEL_CHECKING;
             [_localRows addSubview:dlBtn];
         }
-        
+
         y += cardH + gap;
     }
-    
+
     if (!_showExperimental) {
         AscoltoFillView* expRow = [[AscoltoFillView alloc] initWithFrame:NSMakeRect(0, y, wide, 52)];
         expRow.fillColor = AscoltoTheme.subtle;
         expRow.cornerRadius = 10.0;
         expRow.topLeftOrigin = YES;
         [_localRows addSubview:expRow];
-        
+
         NSTextField* expLabel = [NSTextField labelWithString:ASTR(@"Experimental models (from 36 GB)")];
         expLabel.font = [NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold];
         expLabel.textColor = AscoltoTheme.ink;
         expLabel.frame = NSMakeRect(18, y + 16, wide - 60, 20);
         [_localRows addSubview:expLabel];
-        
+
         NSImageView* chevron = [[NSImageView alloc] initWithFrame:NSMakeRect(wide - 18 - 14, y + 18, 14, 14)];
         chevron.image = [AscoltoTheme symbolNamed:@"chevron.right" pointSize:13 weight:NSFontWeightSemibold];
         chevron.contentTintColor = AscoltoTheme.muted;
         [_localRows addSubview:chevron];
-        
+
         AscoltoButton* expBtn = [AscoltoButton title:@"" style:AscoltoButtonStyleText target:self action:@selector(toggleExperimentalModels:)];
         expBtn.frame = NSMakeRect(0, y, wide, 52);
         expBtn.identifier = @"experimentalModels";
@@ -939,7 +929,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
         expHeader.textColor = AscoltoTheme.muted;
         expHeader.frame = NSMakeRect(4, y, wide - 40, 20);
         [_localRows addSubview:expHeader];
-        
+
         NSButton* chevronBtn = [NSButton buttonWithImage:[AscoltoTheme symbolNamed:@"chevron.down" pointSize:12 weight:NSFontWeightSemibold] target:self action:@selector(toggleExperimentalModels:)];
         chevronBtn.bordered = NO;
         chevronBtn.frame = NSMakeRect(wide - 24, y, 20, 20);
@@ -947,7 +937,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
         chevronBtn.accessibilityLabel = ASTR(@"Experimental models (from 36 GB)");
         [_localRows addSubview:chevronBtn];
         y += 24;
-        
+
         int bits = (_nemotronBits == 16) ? 16 : 8;
         const char* nemotronId = ascolto_nemotron_id(bits);
         ascolto_model_snapshot_t* nemoModel = NULL;
@@ -955,7 +945,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
             if (!strcmp(snapshot.models[m].id, nemotronId)) { nemoModel = &snapshot.models[m]; break; }
         }
         BOOL isNemoSelected = nemoModel && !strcmp(nemoModel->id, snapshot.selected);
-        
+
         AscoltoFillView* nemoCard = [[AscoltoFillView alloc] initWithFrame:NSMakeRect(0, y, wide, 98)];
         nemoCard.fillColor = AscoltoTheme.card;
         nemoCard.borderColor = isNemoSelected ? AscoltoTheme.primary : AscoltoTheme.rule;
@@ -963,13 +953,13 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
         nemoCard.cornerRadius = 10.0;
         nemoCard.topLeftOrigin = YES;
         [_localRows addSubview:nemoCard];
-        
+
         NSTextField* nemoTitle = [NSTextField labelWithString:@"Nemotron 3.5 Transcribe"];
         nemoTitle.font = [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold];
         nemoTitle.textColor = AscoltoTheme.ink;
         nemoTitle.frame = NSMakeRect(18, y + 12, wide - 230, 20);
         [_localRows addSubview:nemoTitle];
-        
+
         NSSegmentedControl* precision = [NSSegmentedControl segmentedControlWithLabels:@[@"8 bit", @"16 bit"] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(selectNemotronBits:)];
         precision.identifier = @"nemotronPrecision";
         precision.accessibilityLabel = @"Nemotron weight precision";
@@ -978,7 +968,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
         [precision setTag:16 forSegment:1];
         precision.selectedSegment = (bits == 16) ? 1 : 0;
         [_localRows addSubview:precision];
-        
+
         NSString* nemoSub = (bits == 16) ? @"BF16 · cache SSD 4 GiB · latenza elevata · 67 GB"
                                          : @"Q8_0 · cache SSD 4 GiB · CPU / Metal · 36 GB";
         if (nemoModel && nemoModel->message[0]) nemoSub = @(nemoModel->message);
@@ -987,14 +977,14 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
         nemoSubLabel.textColor = (nemoModel && nemoModel->state == ASCOLTO_MODEL_ERROR) ? NSColor.systemRedColor : AscoltoTheme.muted;
         nemoSubLabel.frame = NSMakeRect(18, y + 68, wide - 230, 18);
         [_localRows addSubview:nemoSubLabel];
-        
+
         if (nemoModel) {
-            if (isNemoSelected) {
+            if (isNemoSelected && nemoModel->state == ASCOLTO_MODEL_READY) {
                 NSImageView* check = [[NSImageView alloc] initWithFrame:NSMakeRect(wide - 18 - 72, y + 38, 18, 18)];
                 check.image = [AscoltoTheme symbolNamed:@"checkmark.circle.fill" pointSize:18 weight:NSFontWeightMedium];
                 check.contentTintColor = AscoltoTheme.primary;
                 [_localRows addSubview:check];
-                
+
                 NSTextField* inUse = [NSTextField labelWithString:ASTR(@"In use")];
                 inUse.font = [NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold];
                 inUse.textColor = AscoltoTheme.primary;
@@ -1010,7 +1000,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
                 progLabel.alignment = NSTextAlignmentRight;
                 progLabel.frame = NSMakeRect(wide - 18 - 74 - 14 - 100, y + 28, 100, 16);
                 [_localRows addSubview:progLabel];
-                
+
                 AscoltoFillView* track = [[AscoltoFillView alloc] initWithFrame:NSMakeRect(wide - 18 - 74 - 14 - 100, y + 48, 100, 4)];
                 track.fillColor = AscoltoTheme.rule;
                 track.cornerRadius = 2.0;
@@ -1022,7 +1012,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
                 bar.topLeftOrigin = YES;
                 [track addSubview:bar];
                 [_localRows addSubview:track];
-                
+
                 AscoltoButton* cancelBtn = [AscoltoButton title:ASTR(@"Cancel") style:AscoltoButtonStylePlain target:self action:@selector(localModelAction:)];
                 cancelBtn.identifier = [NSString stringWithFormat:@"cancel:%s", nemoModel->id];
                 cancelBtn.accessibilityLabel = [NSString stringWithFormat:@"%@: %@", ASTR(@"Cancel"), @(nemoModel->name)];
@@ -1034,7 +1024,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
                 useBtn.accessibilityLabel = [NSString stringWithFormat:@"%@: %@", ASTR(@"Use"), @(nemoModel->name)];
                 useBtn.frame = NSMakeRect(wide - 18 - 84 - 8 - 68, y + 32, 68, 32);
                 [_localRows addSubview:useBtn];
-                
+
                 AscoltoButton* removeBtn = [AscoltoButton title:ASTR(@"Remove") style:AscoltoButtonStylePlain target:self action:@selector(localModelAction:)];
                 removeBtn.identifier = [NSString stringWithFormat:@"remove:%s", nemoModel->id];
                 removeBtn.accessibilityLabel = [NSString stringWithFormat:@"%@: %@", ASTR(@"Remove"), @(nemoModel->name)];

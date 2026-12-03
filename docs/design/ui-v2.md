@@ -144,9 +144,7 @@ This note holds the rules the screens do not show.
 - Removed from the menu: latest phrase, local queue, Activity and the archive /
   recovery submenu. Check that each recovery action still has a home before
   deleting it.
-- Shortcuts are menu key equivalents, not global hotkeys. Live translation moves
-  from Option-Command-L (today) to **Command-L**; Option-Command-L opens the
-  live panel.
+- With the status menu open, **Command-L** toggles **Translate into Italian** and **Option-Command-L** opens **Live transcript**.
 - Quitting while recording confirms, with Cancel as default, and drains audio
   before closing artifacts.
 - Onboarding has three steps: welcome and privacy, permissions, live

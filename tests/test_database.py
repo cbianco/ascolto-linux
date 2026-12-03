@@ -374,6 +374,25 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(self.scalar('SELECT count(*) FROM export_outbox'), 0)
         self.assertEqual(self.scalar('SELECT count(*) FROM artifacts WHERE sha256 IS NOT NULL'), 2)
 
+    def test_export_recovery_updates_registered_paths_through_directory_alias(self):
+        session = self.session()
+        self.db.append_utterance(session, 'SYS', 0, 1000, 'Published words', 'SPEAKER_1')
+        archive = self.root / 'archive'
+        archive.mkdir()
+        alias = self.root / 'linked-archive'
+        alias.symlink_to(archive, target_is_directory=True)
+        for kind, file in (('transcript_md', 'call.md'), ('transcript_jsonl', 'call.jsonl')):
+            self.db.connection.execute(
+                "INSERT INTO artifacts(session_id,kind,path,state,created_at_ms) VALUES(?,?,?,'pending',0)",
+                (session, kind, str(alias/file)))
+        self.db.publish_exports(session, alias/'call.md', alias/'call.jsonl')
+        rows = list(self.db.connection.execute("SELECT path,state,sha256 FROM artifacts WHERE session_id=?", (session,)))
+        self.assertEqual({row['path'] for row in rows}, {str(alias/'call.md'), str(alias/'call.jsonl')})
+        for row in rows:
+            self.assertEqual(row['state'], 'ready')
+            self.assertIn('Published words', Path(row['path']).read_text())
+            self.assertEqual(row['sha256'], hashlib.sha256(Path(row['path']).read_bytes()).hexdigest())
+
     def test_integer_offsets_reject_floating_point(self):
         session = self.session()
         with self.assertRaises(sqlite3.IntegrityError):

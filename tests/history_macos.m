@@ -282,10 +282,17 @@ static NSArray<NSView*> *call_cards(id calls) {
   return cards;
 }
 
+static void wait_for_call_list(AscoltoCallsViewController *calls) {
+  NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:8];
+  while ([[calls valueForKey:@"loading"] boolValue] && deadline.timeIntervalSinceNow > 0) pump_run_loop(.02);
+  assert(![[calls valueForKey:@"loading"] boolValue]);
+}
+
 static void search_calls(AscoltoCallsViewController *calls, NSString *text) {
   NSTextField *search = [calls valueForKey:@"search"];
   search.stringValue = text ?: @"";
   [calls controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:search]];
+  wait_for_call_list(calls);
 }
 
 /* One call, one row: a local retranscription version links to its source
@@ -2381,13 +2388,16 @@ static void verify_delete_flat_legacy(const char *directory) {
 static void verify_delete_shared_root(const char *directory) {
   NSFileManager *files = NSFileManager.defaultManager;
   NSString *root = [@(directory) stringByAppendingPathComponent:@"former-root"];
-  NSString *data = [root stringByAppendingPathComponent:@"Data"];
-  assert([files createDirectoryAtPath:data withIntermediateDirectories:YES attributes:nil error:NULL]);
-  NSString *foreign = [data stringByAppendingPathComponent:@"someone-elses.json"];
-  NSString *notes = [root stringByAppendingPathComponent:@"notes.txt"];
+  NSMutableArray<NSString *> *foreign = [NSMutableArray array];
+  for (NSString *name in @[@"Data", @"Audio", @"Recap-history"]) {
+    NSString *child = [root stringByAppendingPathComponent:name];
+    assert([files createDirectoryAtPath:child withIntermediateDirectories:YES attributes:nil error:NULL]);
+    NSString *path = [child stringByAppendingPathComponent:@"someone-elses.txt"];
+    assert([@"Unrelated document" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+    [foreign addObject:path];
+  }
   NSString *transcript = [root stringByAppendingPathComponent:@"transcript.md"];
-  for (NSString *path in @[foreign, notes, transcript])
-    assert([@"# Fixture\n" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+  assert([@"Transcript" writeToFile:transcript atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
   sqlite3 *db = open_database(directory);
   int64_t session = insert_session(db, "Root condivisa", local_day_ms(-4, 9, 0),
                                    local_day_ms(-4, 9, 5), "{}");
@@ -2406,15 +2416,14 @@ static void verify_delete_shared_root(const char *directory) {
   while (!done && limit.timeIntervalSinceNow > 0) pump_run_loop(0.05);
   assert(done && deleted);
   assert(![files fileExistsAtPath:transcript]);
-  assert([files fileExistsAtPath:notes]);
-  assert([files fileExistsAtPath:foreign]);
+  for (NSString *path in foreign)
+    assert([[NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL] isEqual:@"Unrelated document"]);
   assert(moved.count == 1);
   for (NSString *path in moved) assert([files removeItemAtPath:path error:NULL]);
   puts("Delete in a shared root keeps unowned files... PASS");
 }
 
-/* A delete that cannot finish puts back what already reached the Trash, so the
- * call stays complete and can be deleted again. */
+/* A failed row transaction leaves every original file in place. */
 static void verify_delete_restores_on_failure(const char *directory) {
   NSFileManager *files = NSFileManager.defaultManager;
   NSString *folder = [@(directory) stringByAppendingPathComponent:@"restore-call"];
@@ -2431,8 +2440,7 @@ static void verify_delete_restores_on_failure(const char *directory) {
   insert_artifact(db, session, "recap_md", recap.fileSystemRepresentation, "ready");
   sqlite3_close(db);
 
-  /* The row delete fails after the files already moved: a fixture trigger is the
-     deterministic stand-in for a busy or broken database. */
+  /* Abort the deletion after the filesystem plan is journaled in its transaction. */
   sqlite3 *blocked = open_database(directory);
   assert(!sqlite3_exec(blocked,
       "CREATE TRIGGER fixture_block_delete BEFORE DELETE ON sessions "
@@ -2457,7 +2465,113 @@ static void verify_delete_restores_on_failure(const char *directory) {
   assert([files fileExistsAtPath:recap]);
   assert([files fileExistsAtPath:notes]);
   assert(stored_title(directory, session) != nil);
-  puts("Failed delete restores the files it already moved... PASS");
+  puts("Failed database delete preserves every original file... PASS");
+}
+
+static int count_rows(sqlite3 *db, NSString *query) {
+  sqlite3_stmt *statement = NULL;
+  assert(sqlite3_prepare_v2(db, query.UTF8String, -1, &statement, NULL) == SQLITE_OK);
+  assert(sqlite3_step(statement) == SQLITE_ROW);
+  int value = sqlite3_column_int(statement, 0);
+  sqlite3_finalize(statement);
+  return value;
+}
+
+static void verify_pending_trash_recovery(const char *directory) {
+  NSString *config = [@(directory) stringByAppendingPathComponent:@"config.json"];
+  NSString *folder = [@(directory) stringByAppendingPathComponent:@"trash-replay"];
+  NSFileManager *files = NSFileManager.defaultManager;
+  assert([files createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL]);
+  NSString *tag = NSUUID.UUID.UUIDString;
+  NSMutableArray<NSString *> *paths = [NSMutableArray array];
+  sqlite3 *db = open_database(directory);
+  int64_t session = insert_session(db, "Trash journal", 100, 200, "{}");
+  for (NSString *suffix in @[@"a", @"b", @"c"]) {
+    NSString *path = [folder stringByAppendingPathComponent:[tag stringByAppendingString:suffix]];
+    assert([suffix writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+    insert_artifact(db, session, "transcript_md", path.fileSystemRepresentation, "ready");
+    [paths addObject:path];
+  }
+  NSString *away = [folder stringByAppendingString:@"-unavailable"];
+  assert([files moveItemAtPath:folder toPath:away error:NULL]);
+  __block BOOL refused = NO;
+  AscoltoDeleteCall(config, session, ^(BOOL ok, NSArray<NSString*>* destinations) {
+    assert(!ok && !destinations.count); refused = YES;
+  });
+  NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:10];
+  while (!refused && limit.timeIntervalSinceNow > 0) pump_run_loop(0.02);
+  assert(refused && stored_title(directory, session));
+  assert([files moveItemAtPath:away toPath:folder error:NULL]);
+  /* Capture the real serialized plan, then reopen with the same durable state
+     as a process interrupted after one of its three Trash moves. */
+  assert(!sqlite3_exec(db, "CREATE TABLE fixture_saved_trash(key TEXT,value TEXT); "
+      "CREATE TRIGGER fixture_capture_trash AFTER INSERT ON native_settings "
+      "WHEN NEW.key GLOB 'macos.trash.*' BEGIN INSERT INTO fixture_saved_trash VALUES(NEW.key,NEW.value); END;",
+      NULL, NULL, NULL));
+  sqlite3_close(db);
+  __block NSArray<NSString *> *moved = nil;
+  AscoltoDeleteCall(config, session, ^(BOOL ok, NSArray<NSString *> *destinations) {
+    assert(ok); moved = destinations;
+  });
+  limit = [NSDate dateWithTimeIntervalSinceNow:10];
+  while (!moved && limit.timeIntervalSinceNow > 0) pump_run_loop(0.02);
+  assert(moved.count == 3);
+  NSMutableDictionary* trash = [NSMutableDictionary dictionary];
+  for (NSString *path in moved) trash[path.lastPathComponent] = path;
+  for (NSUInteger i = 0; i < paths.count; i += 2)
+    assert([files moveItemAtPath:trash[paths[i].lastPathComponent] toPath:paths[i] error:NULL]);
+  assert([@"Replacement" writeToFile:paths[1] atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+  db = open_database(directory);
+  int64_t survivor = insert_session(db, "Another call", 300, 400, "{}");
+  insert_artifact(db, survivor, "transcript_md", paths[2].fileSystemRepresentation, "ready");
+  assert(!sqlite3_exec(db, "DROP TRIGGER fixture_capture_trash; INSERT INTO native_settings "
+      "SELECT key,value FROM fixture_saved_trash; DROP TABLE fixture_saved_trash", NULL, NULL, NULL));
+  sqlite3_close(db);
+
+  /* All files on an unavailable volume stay pending across a reopen. */
+  assert([files moveItemAtPath:folder toPath:away error:NULL]);
+  __block NSArray *pending = nil;
+  AscoltoRetryPendingTrash(config, ^(NSArray<NSString*>* p){ pending = p; });
+  limit = [NSDate dateWithTimeIntervalSinceNow:10];
+  while (!pending && limit.timeIntervalSinceNow > 0) pump_run_loop(0.02);
+  assert(pending.count == 3);
+  assert([files moveItemAtPath:away toPath:folder error:NULL]);
+  pending = nil;
+  AscoltoRetryPendingTrash(config, ^(NSArray<NSString*>* p){ pending = p; });
+  limit = [NSDate dateWithTimeIntervalSinceNow:10];
+  while (!pending && limit.timeIntervalSinceNow > 0) pump_run_loop(0.02);
+  assert(pending && !pending.count);
+  assert(![files fileExistsAtPath:paths[0]]);
+  assert([[NSString stringWithContentsOfFile:paths[1] encoding:NSUTF8StringEncoding error:NULL] isEqual:@"Replacement"]);
+  assert([[NSString stringWithContentsOfFile:paths[2] encoding:NSUTF8StringEncoding error:NULL] isEqual:@"c"]);
+  db = open_database(directory);
+  assert(count_rows(db, @"SELECT count(*) FROM native_settings WHERE key GLOB 'macos.trash.*'") == 0);
+  sqlite3_close(db);
+  for (NSString *path in moved) if ([files fileExistsAtPath:path]) assert([files removeItemAtPath:path error:NULL]);
+  puts("An interrupted Trash plan resumes, preserving replacements and re-registered files... PASS");
+}
+
+static void verify_delete_busy_family(const char *directory) {
+  NSString *config = [@(directory) stringByAppendingPathComponent:@"config.json"];
+  sqlite3 *db = open_database(directory);
+  int64_t parent = insert_session(db, "Source", 100, 200, "{}");
+  char metadata[128];
+  snprintf(metadata, sizeof(metadata), "{\"native_transcription_source_session\":%lld}", (long long)parent);
+  int64_t child = insert_session(db, "Version", 100, 200, metadata);
+  char sql[512];
+  snprintf(sql, sizeof(sql), "INSERT INTO native_transcription_jobs(session_id,state,model_id,language,keywords,"
+      "diarizer_threshold,mic_path,sys_path,queued_at_ms,owner) VALUES(%lld,'running','whistle','auto','',"
+      "0.5,'/tmp/fixture-mic','/tmp/fixture-sys',100,'test')", (long long)child);
+  assert(!sqlite3_exec(db, sql, NULL, NULL, NULL));
+  sqlite3_close(db);
+  __block BOOL done = NO;
+  AscoltoDeleteCall(config, parent, ^(BOOL ok, NSArray<NSString*>* moved) {
+    assert(!ok && !moved.count); done = YES;
+  });
+  NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:10];
+  while (!done && limit.timeIntervalSinceNow > 0) pump_run_loop(0.02);
+  assert(done && stored_title(directory, parent) && stored_title(directory, child));
+  puts("Deletion preserves a source with an active child writer... PASS");
 }
 
 /* A caption at the end of a large live file must still reach its turn: the old
@@ -2482,6 +2596,11 @@ static void verify_long_live_file(const char *directory) {
         "\"language\":\"en\",\"translation\":{\"target_language\":\"it\","
         "\"text\":\"riempitivo\",\"status\":\"ok\"}}\n", index * 0.001, index * 0.001 + 0.001];
   [body appendString:translation_segment_line(300.0, 305.0, @"The final decision.", @"La decisione finale.")];
+  /* Two speakers overlap; their workers finish the second MIC turn and a
+   * historical SYS event before publishing the first MIC turn. */
+  [body appendString:@"{\"event\":\"live_translation\",\"channel\":\"MIC\",\"start_s\":500,\"end_s\":501,\"translation\":{\"text\":\"mic-later\"}}\n"];
+  [body appendString:@"{\"event\":\"live_translation\",\"start_s\":400,\"end_s\":401,\"translation\":{\"text\":\"legacy-system\"}}\n"];
+  [body appendString:@"{\"event\":\"live_translation\",\"channel\":\"MIC\",\"start_s\":400,\"end_s\":401,\"translation\":{\"text\":\"mic-earlier\"}}\n"];
   assert([body writeToFile:live atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
   assert([files attributesOfItemAtPath:live error:NULL].fileSize > 4 * 1024 * 1024);
 
@@ -2490,6 +2609,10 @@ static void verify_long_live_file(const char *directory) {
                                    local_day_ms(-6, 9, 6), "{}");
   int64_t others = insert_speaker(db, session, "SPEAKER_1");
   insert_utterance(db, session, others, 300000, 305000, "The final decision.");
+  int64_t mic = insert_speaker_channel(db, session, "MIC", "ME");
+  insert_utterance_channel(db, session, mic, "MIC", 400000, 401000, "First microphone turn.", "en");
+  insert_utterance_channel(db, session, others, "SYS", 400000, 401000, "Other speaker overlaps.", "en");
+  insert_utterance_channel(db, session, mic, "MIC", 500000, 501000, "Second microphone turn.", "en");
   insert_artifact(db, session, "transcript_md", transcript.fileSystemRepresentation, "ready");
   insert_artifact(db, session, "audio_m4a", audio.fileSystemRepresentation, "ready");
   sqlite3_close(db);
@@ -2509,7 +2632,39 @@ static void verify_long_live_file(const char *directory) {
   for (AscoltoCallTurn *turn in detail.turns)
     if (turn.startMS == 300000) paired = turn.translation;
   assert([paired isEqual:@"La decisione finale."]);
+  assert(detail.turns.count == 4);
+  assert([detail.turns[1].translation isEqual:@"mic-earlier"]);
+  assert([detail.turns[2].translation isEqual:@"legacy-system"]);
+  assert([detail.turns[3].translation isEqual:@"mic-later"]);
   puts("Long live file: the last caption still reaches its turn... PASS");
+}
+
+static void verify_archive_pages(AscoltoCallsViewController *calls, const char *directory) {
+  sqlite3 *db = open_database(directory);
+  assert(sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) == SQLITE_OK);
+  for (int i = 0; i < 205; i++) insert_session(db, "Paging fixture", 100, 200, NULL);
+  int64_t oldest = insert_session(db, "Paging oldest", 0, 100, NULL);
+  insert_utterance(db, oldest, insert_speaker(db, oldest, "ME"), 10, 20, "Unique archive needle");
+  assert(sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK);
+  sqlite3_close(db);
+  search_calls(calls, @"Paging");
+  NSMutableSet *identifiers = [NSMutableSet set];
+  while (true) {
+    for (NSView *card in call_cards(calls)) [identifiers addObject:card.identifier];
+    assert(identifiers.count == call_cards(calls).count);
+    NSButton *more = (NSButton *)view_with_identifier(calls.view, @"callListMore");
+    if (!more) break;
+    [more performClick:nil];
+    wait_for_call_list(calls);
+  }
+  assert(identifiers.count == 206);
+  search_calls(calls, @"ARCHIVE needle");
+  assert(call_cards(calls).count == 1 && detail_card_for(calls, oldest));
+  open_detail_card(calls, oldest);
+  pump_run_loop(.3);
+  assert(view_has_text([calls valueForKey:@"detailContainer"], @"Unique archive needle"));
+  click_tab([calls valueForKey:@"detailContainer"], @"detailBack");
+  search_calls(calls, @"");
 }
 
 static void verify_rename_and_delete(AscoltoSettingsWindow *mainWindow,
@@ -2936,25 +3091,34 @@ static void verify_call_detail(AscoltoSettingsWindow *mainWindow,
     click_tab(detail, @"detailTabSummary");
     regenerate = (NSButton *)view_with_identifier(detail, @"regenerateSummary");
     assert(regenerate && regenerate.enabled);
+    NSOperationQueue *providerQueue = [calls valueForKey:@"providerQueue"];
+    providerQueue.suspended = YES;
     [regenerate performClick:nil];
-    assert([[calls valueForKey:@"summaryRunning"] boolValue]);
-    NSTask *pending = [calls valueForKey:@"summaryTask"];
-    assert(pending);
+    assert(providerQueue.operationCount == 1);
     regenerate = (NSButton *)view_with_identifier(detail, @"regenerateSummary");
     assert(regenerate && !regenerate.enabled);
     assert(view_with_identifier(detail, @"recapProgress"));
     assert(view_has_text(detail, @"Generazione del riassunto in corso"));
     write_detail_preview(mainWindow, window, @"call-detail-regenerating.png", previews);
     [regenerate performClick:nil];
-    assert([calls valueForKey:@"summaryTask"] == pending);
-    assert([[calls valueForKey:@"summaryRunning"] boolValue]);
+    assert(providerQueue.operationCount == 1);
+
+    [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+    open_detail_card(calls, files_session);
+    pump_run_loop(0.3);
+    assert(!view_with_identifier(detail, @"recapProgress"));
+    assert([(NSButton *)view_with_identifier(detail, @"regenerateSummary") isEnabled]);
+    providerQueue.suspended = NO;
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:20];
-    while ([[calls valueForKey:@"summaryRunning"] boolValue] && deadline.timeIntervalSinceNow > 0)
-      pump_run_loop(0.05);
-    assert(![[calls valueForKey:@"summaryRunning"] boolValue]);
-    assert([[calls valueForKey:@"summaryMessage"] length] > 0);
-    regenerate = (NSButton *)view_with_identifier(detail, @"regenerateSummary");
-    assert(regenerate && regenerate.enabled);
+    NSDictionary *messages = [calls valueForKey:@"summaryMessages"];
+    while (!messages[@(session)] && deadline.timeIntervalSinceNow > 0) pump_run_loop(0.05);
+    NSString *resultMessage = messages[@(session)];
+    assert(resultMessage.length && !view_has_text(detail, resultMessage));
+    [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+    open_detail_card(calls, session);
+    pump_run_loop(0.3);
+    assert(view_has_text(detail, resultMessage));
+    assert([(NSButton *)view_with_identifier(detail, @"regenerateSummary") isEnabled]);
     assert(!view_with_identifier(detail, @"recapProgress"));
 
     /* Back returns to the grouped list. */
@@ -3509,6 +3673,12 @@ static void verify_speaker_rename(AscoltoSettingsWindow *mainWindow,
    * column read the new name, with one shared colour. */
   [speaker_button(detail, @"SPEAKER_1") performClick:nil];
   pump_run_loop(0.1);
+  type_speaker_name(calls, window, @"luca");
+  press_speaker_key(calls, window, @"\r", 36);
+  wait_for_speaker_rows(directory, session, @"luca", 1);
+  pump_run_loop(.4);
+  [speaker_button(detail, @"luca") performClick:nil];
+  pump_run_loop(.1);
   type_speaker_name(calls, window, @"Luca");
   press_speaker_key(calls, window, @"\r", 36);
   wait_for_speaker_rows(directory, session, @"Luca", 1);
@@ -3526,24 +3696,27 @@ static void verify_speaker_rename(AscoltoSettingsWindow *mainWindow,
   assert(columnLabels.count == 4);
   assert([columnColours[[columnLabels indexOfObject:@"Luca"]] isEqual:colours[0]]);
   assert(speaker_utterance_rows(directory, session, @"Luca") == 2);
-  /* The generated transcript is republished from the renamed rows at once:
-     the Markdown names the new speaker and no export request is left. */
+  /* A successful edit is visible on disk before a restart or recap. */
   {
     sqlite3 *db = open_database(directory);
-    sqlite3_busy_timeout(db, 2000);
     char query[200];
     snprintf(query, sizeof(query), "SELECT count(*) FROM export_outbox WHERE session_id=%lld",
              (long long)session);
     assert(scalar(db, query) == 0);
-    sqlite3_stmt *statement = NULL;
-    snprintf(query, sizeof(query), "SELECT path FROM artifacts WHERE session_id=%lld AND kind='transcript_md'",
-             (long long)session);
-    assert(sqlite3_prepare_v2(db, query, -1, &statement, NULL) == SQLITE_OK);
-    assert(sqlite3_step(statement) == SQLITE_ROW);
-    NSString *markdown = [NSString stringWithContentsOfFile:@((const char *)sqlite3_column_text(statement, 0))
-                                                   encoding:NSUTF8StringEncoding error:NULL];
-    sqlite3_finalize(statement);
-    assert([markdown containsString:@"Luca"]);
+    sqlite3_stmt *files;
+    assert(sqlite3_prepare_v2(db, "SELECT path FROM artifacts WHERE session_id=?1 "
+                                  "AND kind IN ('transcript_md','transcript_jsonl')",
+                              -1, &files, NULL) == SQLITE_OK);
+    sqlite3_bind_int64(files, 1, session);
+    int checked = 0;
+    while (sqlite3_step(files) == SQLITE_ROW) {
+      NSString *path = @((const char *)sqlite3_column_text(files, 0));
+      NSString *content = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+      assert([content containsString:@"Luca"] && ![content containsString:@"SPEAKER_1"]);
+      checked++;
+    }
+    assert(checked == 2);
+    sqlite3_finalize(files);
     sqlite3_close(db);
   }
 
@@ -3753,14 +3926,7 @@ static NSString *session_folder(sqlite3 *db, int64_t session) {
   return path;
 }
 
-static int count_rows(sqlite3 *db, NSString *query) {
-  sqlite3_stmt *statement = NULL;
-  assert(sqlite3_prepare_v2(db, query.UTF8String, -1, &statement, NULL) == SQLITE_OK);
-  assert(sqlite3_step(statement) == SQLITE_ROW);
-  int value = sqlite3_column_int(statement, 0);
-  sqlite3_finalize(statement);
-  return value;
-}
+
 
 static void verify_cloud_retranscription(AscoltoSettingsWindow *mainWindow,
                                          AscoltoCallsViewController *calls,
@@ -3902,6 +4068,39 @@ static void verify_cloud_retranscription(AscoltoSettingsWindow *mainWindow,
     pump_run_loop(0.6);
     click_tab(detail, @"detailTabTranscript");
     assert(view_with_identifier(detail, @"cloudRetranscribe"));
+
+    /* Close the window while this confirmed upload is still queued. No provider
+     * process may receive the request, and another call never shows its progress. */
+    NSOperationQueue *providerQueue = [calls valueForKey:@"providerQueue"];
+    providerQueue.suspended = YES;
+    [(NSButton *)view_with_identifier(detail, @"cloudRetranscribe") performClick:nil];
+    NSButton *confirmUpload = (NSButton *)view_with_identifier(content, @"cloudConfirm");
+    assert(confirmUpload);
+    [confirmUpload performClick:nil];
+    NSOperation *pendingUpload = providerQueue.operations.firstObject;
+    assert(pendingUpload && view_with_identifier(detail, @"cloudStatus"));
+    [confirmUpload performClick:nil];
+    assert(providerQueue.operationCount == 1);
+    [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+    open_detail_card(calls, noAudioSession);
+    pump_run_loop(0.3);
+    click_tab(detail, @"detailTabTranscript");
+    assert(!view_with_identifier(detail, @"cloudStatus"));
+    assert(view_has_text(detail, @"Audio non conservato"));
+    [calls stopLoading];
+    assert(pendingUpload.cancelled);
+    providerQueue.suspended = NO;
+    [pendingUpload waitUntilFinished];
+    db = open_database(directory);
+    assert(count_rows(db, @"SELECT count(*) FROM recap_jobs") == jobsBefore);
+    sqlite3_close(db);
+    [calls reload];
+    [(NSButton *)view_with_identifier(detail, @"detailBack") performClick:nil];
+    open_detail_card(calls, session);
+    pump_run_loop(0.3);
+    click_tab(detail, @"detailTabTranscript");
+    assert(view_with_identifier(detail, @"cloudRetranscribe"));
+    assert(!view_with_identifier(detail, @"cloudStatus"));
 
     /* A finished run attaches its files to this same call: the transcript shows
      * them under the canonical turns and the list keeps one card. */
@@ -4543,6 +4742,8 @@ static void verify_live_panel_search(AscoltoMenuController *controller,
   assert(panel.visible && !panel.isKeyWindow);
   searchBar = [live valueForKey:@"searchBar"];
   assert(searchBar.hidden);
+
+  [searchClose performClick:nil];
 
   [close performClick:nil];
   panel.appearance = nil;
@@ -5574,6 +5775,19 @@ int main(int argc, const char **argv) {
       search_calls(calls, @"versione riveduta");
       assert(call_cards(calls).count == 1);
       assert([call_cards(calls).firstObject.accessibilityLabel isEqual:@"Design review"]);
+      NSView *matchedCard = call_cards(calls).firstObject;
+      NSClickGestureRecognizer *openMatch = (NSClickGestureRecognizer *)matchedCard.gestureRecognizers.firstObject;
+      [NSApp sendAction:openMatch.action to:openMatch.target from:matchedCard];
+      pump_run_loop(.3);
+      NSView *matchDetail = [calls valueForKey:@"detailContainer"];
+      assert(view_has_text(matchDetail, @"Questa è la versione riveduta del testo."));
+      NSPopUpButton *versionsMenu = (NSPopUpButton *)view_with_identifier(matchDetail, @"transcriptVersion");
+      assert(versionsMenu.numberOfItems == 2 && [versionsMenu.selectedItem.representedObject longLongValue] == version_session);
+      [versionsMenu selectItemAtIndex:0];
+      [NSApp sendAction:versionsMenu.action to:versionsMenu.target from:versionsMenu];
+      pump_run_loop(.3);
+      assert(view_has_text(matchDetail, @"Parliamo del budget per il lancio."));
+      click_tab(matchDetail, @"detailBack");
       NSDateComponents *day = [[NSDateComponents alloc] init];
       day.year = 2026; day.month = 10; day.day = 5; day.hour = 12;
       NSDate *octoberFifth = [NSCalendar.currentCalendar dateFromComponents:day];
@@ -5695,7 +5909,10 @@ int main(int argc, const char **argv) {
         if (history_check_enabled("delete_flat_legacy")) verify_delete_flat_legacy(directory);
         if (history_check_enabled("delete_shared_root")) verify_delete_shared_root(directory);
         if (history_check_enabled("delete_restores_on_failure")) verify_delete_restores_on_failure(directory);
+        if (history_check_enabled("pending_trash_recovery")) verify_pending_trash_recovery(directory);
+        if (history_check_enabled("delete_busy_family")) verify_delete_busy_family(directory);
         if (history_check_enabled("long_live_file")) verify_long_live_file(directory);
+        if (history_check_enabled("archive_pages")) verify_archive_pages(calls, directory);
         /* Ticket 06: each runtime records where it sat on the recording. */
         if (history_check_enabled("live_translation_offset")) verify_live_translation_offset(&app, directory);
       }

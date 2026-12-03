@@ -22,6 +22,7 @@
 /* Permission callbacks can outlive a capture controller. Keep their state at
    process scope and never let a callback dereference a stopped controller. */
 static _Atomic bool mic_permission_pending;
+static _Atomic bool tap_audio_observed;
 
 /* Record the exact HAL operation that stalls, without holding a log/file lock. */
 #define TRACE_HAL(status, operation) do { \
@@ -57,10 +58,6 @@ typedef struct {
     /* Retained AudioObjectPropertyListenerBlock; a plain pointer keeps the struct memset-safe. */
     void* rate_listener;
     _Atomic bool running;
-    /* Measured on what the tap actually delivered: digital silence here means
-       the stream is muted or not permitted, not that the room is quiet. */
-    float peak;
-    long peak_frames;
 } ca_sys_tap_t;
 
 struct ascolto_macos_capture_s {
@@ -74,6 +71,7 @@ struct ascolto_macos_capture_s {
     pthread_cond_t ring_cond;
     ascolto_capture_buffer_t* buffer;
     uint64_t capture_epoch_ns;
+    bool uses_process_tap;
     bool producers_stopped;
     bool session_draining;
     bool worker_busy;
@@ -145,9 +143,11 @@ static void capture_pause_hook(void* context, bool paused) {
     pthread_mutex_unlock(&cap->ring_lock);
 }
 
-static void ring_reset(ascolto_macos_capture_t* cap) {
+static void ring_reset(ascolto_macos_capture_t* cap, bool uses_process_tap) {
     pthread_mutex_lock(&cap->ring_lock);
     ascolto_capture_buffer_reset(cap->buffer);
+    cap->uses_process_tap = uses_process_tap;
+    if (uses_process_tap) atomic_store(&tap_audio_observed, false);
     cap->capture_epoch_ns = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime());
     pthread_mutex_unlock(&cap->ring_lock);
 }
@@ -214,17 +214,6 @@ static OSStatus sys_tap_io_proc(
             if (start_sample >= 0) start_sample += out_frames;
             out_frames = 0;
         }
-    }
-    for (int i = 0; i < out_frames; i++) {
-        float v = out_16k[i] < 0 ? -out_16k[i] : out_16k[i];
-        if (v > tap->peak) tap->peak = v;
-    }
-    tap->peak_frames += out_frames;
-    if (tap->peak_frames >= (long)(ASCOLTO_SAMPLE_RATE * 5)) {
-        ascolto_diagnostic("sys tap peak=%.5f over_ms=%.0f", tap->peak,
-                          (double)tap->peak_frames * 1000.0 / ASCOLTO_SAMPLE_RATE);
-        tap->peak = 0.0f;
-        tap->peak_frames = 0;
     }
     tap->resample_phase = pos - (double)in_frames;
     if (tap->resample_phase < 0.0) tap->resample_phase = 0.0;
@@ -468,9 +457,6 @@ static int start_ca_sys_tap(ca_sys_tap_t* tap, ascolto_live_app_t* app, ascolto_
             return -4;
         }
 
-        pthread_mutex_lock(&app->lock);
-        app->sys_audio_permission_ok = true;
-        pthread_mutex_unlock(&app->lock);
         return 0;
     }
 }
@@ -483,11 +469,6 @@ static void stop_ca_sys_tap(ca_sys_tap_t* tap) {
         TRACE_HAL(status, AudioDeviceStop(tap->agg_device_id, tap->io_proc_id));
         TRACE_HAL(status, AudioDeviceDestroyIOProcID(tap->agg_device_id, tap->io_proc_id));
         tap->io_proc_id = NULL;
-        /* The IOProc no longer runs: report the tail of the last peak window. */
-        if (tap->peak_frames > 0) {
-            ascolto_diagnostic("sys tap peak=%.5f over_ms=%.0f", tap->peak,
-                               (double)tap->peak_frames * 1000.0 / ASCOLTO_SAMPLE_RATE);
-        }
     }
     remove_rate_listener(tap);
     if (tap->agg_device_id != kAudioObjectUnknown) {
@@ -499,6 +480,21 @@ static void stop_ca_sys_tap(ca_sys_tap_t* tap) {
         tap->tap_id = kAudioObjectUnknown;
     }
 }
+
+ascolto_permission_state_t ascolto_macos_audio_capture_permission_state(void) {
+    return atomic_load(&tap_audio_observed) ? ASCOLTO_PERMISSION_GRANTED
+                                            : ASCOLTO_PERMISSION_NOT_DETERMINED;
+}
+
+bool ascolto_macos_request_audio_capture_permission(void) {
+    /* Starting the aggregate device requests audio-only access. The temporary
+       tap has no capture context, so its I/O callback discards every buffer. */
+    ca_sys_tap_t tap = {0};
+    if (start_ca_sys_tap(&tap, NULL, NULL) != 0) return false;
+    stop_ca_sys_tap(&tap);
+    return true;
+}
+
 
 static void aq_input_callback(
     void* inUserData,
@@ -616,6 +612,9 @@ static void* capture_worker_thread_fn(void* arg) {
         ascolto_macos_capture_t* cap = arg;
         float sys_chunk[320], mic_chunk[320];
         double missing_since = 0;
+        float sys_peak = 0;
+        int peak_frames = 0;
+        uint64_t measured_epoch = 0;
         for (;;) {
             pthread_mutex_lock(&cap->ring_lock);
             int n = 0;
@@ -645,12 +644,29 @@ static void* capture_worker_thread_fn(void* arg) {
             int64_t dropped = ascolto_capture_buffer_dropped(cap->buffer);
             int64_t padded_mic = ascolto_capture_buffer_padded(cap->buffer, ASCOLTO_CHANNEL_MIC);
             int64_t padded_sys = ascolto_capture_buffer_padded(cap->buffer, ASCOLTO_CHANNEL_SYS);
+            bool uses_tap = cap->uses_process_tap;
+            uint64_t epoch = cap->capture_epoch_ns;
             pthread_mutex_unlock(&cap->ring_lock);
+            if (measured_epoch != epoch) {
+                sys_peak = 0;
+                peak_frames = 0;
+                measured_epoch = epoch;
+            }
+            float chunk_peak = ascolto_audio_peak(sys_chunk, n);
+            if (uses_tap && chunk_peak > 0) atomic_store(&tap_audio_observed, true);
             pthread_mutex_lock(&cap->app->lock);
+            cap->app->sys_audio_permission_ok = atomic_load(&tap_audio_observed);
             cap->app->capture_dropped_samples = dropped;
             cap->app->capture_padded_samples[0] = padded_mic;
             cap->app->capture_padded_samples[1] = padded_sys;
             pthread_mutex_unlock(&cap->app->lock);
+            sys_peak = fmaxf(sys_peak, chunk_peak);
+            peak_frames += n;
+            if (peak_frames >= 5 * ASCOLTO_SAMPLE_RATE) {
+                ascolto_diagnostic("SYS capture peak=%.5f samples=%d", sys_peak, peak_frames);
+                sys_peak = 0;
+                peak_frames = 0;
+            }
             /* Feed matching 20ms intervals, SYS first, outside the callback queue lock. */
             ascolto_live_app_feed_audio(cap->app, ASCOLTO_CHANNEL_SYS, sys_chunk, n);
             ascolto_live_app_feed_audio(cap->app, ASCOLTO_CHANNEL_MIC, mic_chunk, n);
@@ -741,7 +757,7 @@ static void* capture_monitor_thread_fn(void* arg) {
             pthread_mutex_unlock(&app->lock);
             if (st == ASCOLTO_STATE_RECORDING && permissions_ready && generation == observed_generation &&
                 generation != cap->suspended_generation && !cap->stop_requested) {
-                if (!cap->mic_stream.running && !cap->sys_tap.running) ring_reset(cap);
+                if (!cap->mic_stream.running && !cap->sys_tap.running) ring_reset(cap, true);
                 AVAuthorizationStatus authorization = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
                 /* Both producers share host timestamps; MIC can start before the SYS tap. */
                 if (authorization == AVAuthorizationStatusAuthorized && !cap->mic_stream.running) {
@@ -757,7 +773,7 @@ static void* capture_monitor_thread_fn(void* arg) {
                 bool was_running = (cap->mic_stream.running || cap->sys_tap.running);
                 if (cap->mic_stream.running) stop_aq_stream(&cap->mic_stream);
                 if (cap->sys_tap.running) stop_ca_sys_tap(&cap->sys_tap);
-                if (was_running) ring_reset(cap);
+                if (was_running) ring_reset(cap, true);
             }
 
             pthread_mutex_unlock(&cap->stream_lock);

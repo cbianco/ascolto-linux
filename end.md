@@ -1,22 +1,17 @@
-# Live translation v1 — implementation complete
+# Live transcription and translation on macOS
 
-Status: implemented on `main`. This file marks the end of the live translation
-MVP requested in this session.
+The floating panel shows original microphone and system-audio turns during calls. Apple Translation adds optional Italian text.
 
 ## What works
 
-- The macOS live path now detects completed SYS turns with an energy VAD,
-  transcribes them with Whistle, splits the text into sentences, translates
-  English to Italian with the bundled Apple Translation helper, and publishes
-  captions to a floating panel.
-- The mic is not translated. Translation is one-way: other participants (SYS)
-  to Italian for the Ascolto user.
+- Each channel detects completed turns and transcribes them with Whistle. When
+  enabled, Apple Translation translates the text into Italian on the Mac.
 - The panel is a non-activating floating `NSPanel` with a scrollable caption
   history. It stays open after stop and reports translation failures without
   stopping capture or post-call transcription.
-- The menu bar has `Traduzione live` with `Option-Command-L`. Enabling it
-  persists the preference and starts translation for the current recording;
-  disabling it stops the live worker.
+- In the open status menu, **Command-L** toggles **Translate into Italian**.
+  **Option-Command-L** opens **Live transcript**. Original captions remain
+  available when translation is off.
 - Each call writes:
 
   ```text
@@ -42,11 +37,10 @@ MVP requested in this session.
    ```
 
 2. Start or join a call with English system audio.
-3. Click the menu bar icon and enable `Traduzione live`, or press
-   `Option-Command-L`.
-4. Read the floating panel and inspect the call folder's
-   `Live-translation/` directory.
-5. Disable the toggle, or stop the call, to close the artifact.
+3. Open the status menu and press **Option-Command-L** to show the transcript.
+4. Open the status menu and press **Command-L** to enable Italian translation.
+   Toggle it off and check that original captions continue on both channels.
+5. Stop the call and inspect the two files in its `Live-translation/` folder.
 
 The Apple Translation helper requires macOS 26 with English and Italian
 language packs installed. If the helper is unavailable, the original text is
@@ -55,9 +49,9 @@ still captured and the translation status is `unavailable`.
 ## Architecture
 
 ```text
-SYS PCM -> capture consumer -> canonical PCM files and post-call job
+MIC/SYS PCM -> capture consumer -> canonical PCM files and post-call job
                  |
-                 +-> bounded live queue -> live worker
+                 +-> bounded queue per channel -> live worker
                                              |-> VAD turn
                                              |-> Whistle ASR
                                              |-> sentence splitter
@@ -71,9 +65,9 @@ The core primitives live in `include/ascolto/live_translation.h` and
 helper transport is `src/macos/translation.c`; the menu and panel are in
 `src/menubar_macos.m`.
 
-## Verification
+## Verification recorded for the original v1 implementation
 
-Passing:
+The following results describe the original SYS-only MVP. Current build and test commands are documented in [Development](docs/DEVELOPMENT.md).
 
 - `make test-live-translation` — 333 deterministic checks for VAD, queue,
   sentence splitting, pipeline, worker drain and overflow.
@@ -94,7 +88,7 @@ work:
 
 Both fail on the previous commit as well.
 
-## Review
+## Original v1 review
 
 Standards: no hard violations found. C11, `-Wall -Wextra`, no new warnings,
 explicit ownership and lock boundaries, and the capture/post-call invariants are

@@ -50,9 +50,11 @@ retention of the compressed final archive. Failed/cancelled jobs retain sources.
   allowed. Ad-hoc bundles cannot prompt for Screen & System Audio Recording:
   sign with a stable identity for the normal flow, or add the app manually.
   Grants are bound to the signing identity, so ad-hoc rebuilds can prompt again.
-  The system-audio status accepts either grant: the screen-capture preflight, or
-  "System Audio Recording Only", read through the private `TCCAccessPreflight`
-  because macOS has no public query for it.
+  The call-audio action starts and stops a private Core Audio aggregate device.
+  Its permission check discards incoming buffers. Settings reports a confirmed
+  audio-only grant after the recording consumer observes system audio from the
+  tap. Silence leaves the status undetermined. Reading Settings does not start
+  a tap. [Apple's audio tap sample](https://developer.apple.com/documentation/coreaudio/capturing-system-audio-with-core-audio-taps)
 
 ## Source boundaries
 

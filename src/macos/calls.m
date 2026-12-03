@@ -68,6 +68,61 @@
 @implementation AscoltoRetranscriptionPreparation
 @end
 
+/* Each confirmed provider request owns one process. Cancellation can arrive while
+ * it waits for a worker slot, during launch, or while it is reading the reply. */
+@interface AscoltoCallProviderTask : NSOperation
+@property (nonatomic, copy) NSString* configPath;
+@property (nonatomic, copy) NSData* request;
+@property (nonatomic, strong) NSTask* process;
+@property (nonatomic, copy) NSDictionary* result;
+@end
+
+@implementation AscoltoCallProviderTask
+- (void)main {
+    @autoreleasepool {
+        char script[2300], python[2300];
+        if (self.cancelled || ascolto_ai_worker_paths("ai_providers.py", script, sizeof(script), python, sizeof(python))) return;
+        NSTask* task = [NSTask new];
+        task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/env"];
+        task.arguments = @[@"PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", @"PYTHONDONTWRITEBYTECODE=1",
+                           @(python), @"-B", @(script), @"--config", self.configPath];
+        NSPipe* input = [NSPipe pipe];
+        NSPipe* output = [NSPipe pipe];
+        task.standardInput = input;
+        task.standardOutput = output;
+        task.standardError = NSFileHandle.fileHandleWithNullDevice;
+        @try {
+            @synchronized (self) {
+                if (self.cancelled || ![task launchAndReturnError:NULL]) return;
+                self.process = task;
+            }
+            if (!self.cancelled) [input.fileHandleForWriting writeData:self.request];
+            [input.fileHandleForWriting closeFile];
+            NSData* data = [output.fileHandleForReading readDataToEndOfFile];
+            [task waitUntilExit];
+            if (data.length) {
+                id reply = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+                if ([reply isKindOfClass:NSDictionary.class]) self.result = reply;
+            }
+        } @catch (NSException* exception) {
+            (void)exception;
+            if (task.running) [task terminate];
+        } @finally {
+            @synchronized (self) { self.process = nil; }
+        }
+    }
+}
+
+- (void)cancel {
+    [super cancel];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @synchronized (self) {
+            if (self.process.running) [self.process terminate];
+        }
+    });
+}
+@end
+
 static bool retranscriptionCancelled(void* context) {
     return [(__bridge AscoltoRetranscriptionPreparation*)context cancelled];
 }
@@ -86,7 +141,7 @@ static NSString* ascolto_processing_text(AscoltoCallRecord* record) {
 static NSString* ascolto_status_text(AscoltoCallRecord* record) {
     NSString* processing = ascolto_processing_text(record);
     if (processing.length) return processing;
-    if (record.recapPath.length) return ASTR(@"Recap ready");
+    if (record.recapPath.length) return record.recapProvisional ? ASTR(@"Provisional summary") : ASTR(@"Recap ready");
     if (record.translationTurns > 0) return ASTR(@"Translated");
     if (record.transcriptPath.length) return ASTR(@"Transcribed");
     return ASTR(@"Audio only");
@@ -367,10 +422,6 @@ static NSImage* verticalEllipsisImage(void) {
 
 static NSString* ascolto_trimmed(NSString* text) {
     return [(text ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-}
-
-static BOOL ascolto_file_exists(NSString* path) {
-    return path.length > 0 && [NSFileManager.defaultManager fileExistsAtPath:path];
 }
 
 /* Day heading shared by the header meta and the activity rows. */
@@ -1053,6 +1104,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 @property (nonatomic, assign) int64_t revealImageID;
 @property (nonatomic, assign) int64_t revealImageSession;
 @property (nonatomic, strong) NSTimer* actionMessageTimer;
+@property (nonatomic, copy) NSArray<NSString*>* pendingTrash;
 @property (nonatomic, strong) NSView* listPage;
 @property (nonatomic, strong) NSStackView* listStack;
 @property (nonatomic, strong) NSTextField* search;
@@ -1062,15 +1114,15 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 @property (nonatomic, strong) AscoltoButton* setupButton;
 @property (nonatomic, strong) NSView* detailContainer;
 @property (nonatomic, strong) NSArray<AscoltoCallRecord*>* calls;
-@property (nonatomic, strong) NSArray<NSString*>* haystacks;
+@property (nonatomic, copy) NSString* loadedSearch;
+@property (nonatomic, assign) BOOL hasMoreCalls;
+@property (nonatomic, assign) NSUInteger detailGeneration;
 @property (nonatomic, strong) AscoltoCallRecord* selected;
 @property (nonatomic, strong) NSTimer* setupTimer;
 @property (nonatomic, strong) NSDate* processingReloadAt;
 @property (nonatomic, assign) int64_t pendingOpenSession;
 @property (nonatomic, strong) NSDateFormatter* mediumDateFormatter;
-@property (nonatomic, strong) NSDateFormatter* shortDateFormatter;
 @property (nonatomic, strong) NSDateFormatter* shortTimeFormatter;
-@property (nonatomic, strong) NSDateFormatter* weekdayFormatter;
 @property (nonatomic, strong) NSDateFormatter* weekTimeFormatter;
 @property (nonatomic, strong) NSDateFormatter* groupKeyFormatter;
 @property (nonatomic, assign) BOOL loading;
@@ -1080,9 +1132,10 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 @property (nonatomic, assign) NSInteger detailTab;
 @property (nonatomic, strong) AscoltoCallDetail* detail;
 @property (nonatomic, strong) NSArray<NSString*>* detailTabTitles;
-@property (nonatomic, strong) NSString* summaryMessage;
-@property (nonatomic, strong) NSTask* summaryTask;
-@property (nonatomic, assign) BOOL summaryRunning;
+@property (nonatomic, strong) NSOperationQueue* providerQueue;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber*, AscoltoCallProviderTask*>* summaryTasks;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber*, AscoltoCallProviderTask*>* cloudTasks;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber*, NSString*>* summaryMessages;
 /* Playback of the open call's kept audio (Transcript tab only). */
 @property (nonatomic, strong) AscoltoCallPlayer* player;
 @property (nonatomic, assign) int64_t playerSessionID;
@@ -1120,7 +1173,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 @property (nonatomic, strong) NSTextField* selectionCount;
 @property (nonatomic, strong) NSButton* selectionDelete;
 /* Quiet failure line under the header; never a modal error after an action. */
-@property (nonatomic, copy) NSString* actionMessage;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber*, NSString*>* actionMessages;
 /* The header's overflow menu confirms the copy beside its button, then fades. */
 @property (nonatomic, strong) NSTimer* diagnosticsCopiedTimer;
 @property (nonatomic, strong) NSDate* diagnosticsCopiedAt;
@@ -1160,12 +1213,6 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 /* Optional cloud retranscription of the open call: the confirmation over the
  * window, then the worker that uploads the saved audio. */
 @property (nonatomic, strong) NSView* cloudOverlay;
-@property (nonatomic, strong) NSTask* cloudTask;
-/* The running cloud request belongs to one call; a controller-wide flag showed
-   its progress on whichever call happened to be open. */
-@property (nonatomic, assign) int64_t cloudRunningSession;
-/* A message belongs to the call it was produced for. */
-@property (nonatomic, assign) int64_t actionMessageSession;
 /* Archive folder import from the Call list header. */
 @property (nonatomic, strong) AscoltoButton* importButton;
 @property (nonatomic, strong) NSProgressIndicator* importProgress;
@@ -1179,6 +1226,12 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 - (instancetype)init {
     self = [super initWithNibName:nil bundle:nil];
     if (!self) return nil;
+    _providerQueue = [NSOperationQueue new];
+    _providerQueue.qualityOfService = NSQualityOfServiceUtility;
+    _cloudTasks = [NSMutableDictionary dictionary];
+    _summaryTasks = [NSMutableDictionary dictionary];
+    _summaryMessages = [NSMutableDictionary dictionary];
+    _actionMessages = [NSMutableDictionary dictionary];
     _following = YES;
     _currentTurn = -1;
     _translationMode = 1;
@@ -1196,14 +1249,9 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     self.mediumDateFormatter = [NSDateFormatter new];
     self.mediumDateFormatter.dateStyle = NSDateFormatterMediumStyle;
     self.mediumDateFormatter.timeStyle = NSDateFormatterNoStyle;
-    self.shortDateFormatter = [NSDateFormatter new];
-    self.shortDateFormatter.dateStyle = NSDateFormatterShortStyle;
-    self.shortDateFormatter.timeStyle = NSDateFormatterNoStyle;
     self.shortTimeFormatter = [NSDateFormatter new];
     self.shortTimeFormatter.dateStyle = NSDateFormatterNoStyle;
     self.shortTimeFormatter.timeStyle = NSDateFormatterShortStyle;
-    self.weekdayFormatter = [NSDateFormatter new];
-    self.weekdayFormatter.dateFormat = [NSDateFormatter dateFormatFromTemplate:@"EEEE" options:0 locale:nil];
     self.weekTimeFormatter = [NSDateFormatter new];
     self.weekTimeFormatter.dateFormat = [NSDateFormatter dateFormatFromTemplate:@"EEE HH:mm" options:0 locale:nil];
     self.groupKeyFormatter = [NSDateFormatter new];
@@ -1217,6 +1265,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 
 
 - (void)stopLoading {
+    self.loadGeneration++;
     self.loading = NO;
     [self.setupTimer invalidate];
     self.setupTimer = nil;
@@ -1234,14 +1283,9 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     self.renaming = NO;
     self.titleField = nil;
     [self stopPlayer];
-    NSTask* task = self.summaryTask;
-    self.summaryTask = nil;
-    self.summaryRunning = NO;
-    if (task.running) [task terminate];
-    NSTask* cloud = self.cloudTask;
-    self.cloudTask = nil;
-    self.cloudRunningSession = 0;
-    if (cloud.running) [cloud terminate];
+    [self.providerQueue cancelAllOperations];
+    [self.cloudTasks removeAllObjects];
+    [self.summaryTasks removeAllObjects];
     /* Closing the window ends an uncommitted audio preparation only: a job
      * already in the queue keeps running. */
     self.transcriptionPreparation.cancelled = YES;
@@ -1564,20 +1608,33 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 - (void)reload {
     NSDictionary* values = self.snapshot ? self.snapshot() : @{};
     NSString* config = values[@"configPath"];
+    if (config.length) [self retryPendingTrash:nil];
     [self startSetupTimer];
     [self refreshSetup];
-    if (!config.length) { [self renderCalls:@[]]; return; }
-    /* Overlapping reloads each carry their own generation: the newest request
-       wins even when an older answer arrives last, which a shared flag lost. */
+    [self loadPageForConfig:config append:NO];
+}
+
+- (void)loadMoreCalls:(id)sender {
+    if (self.loading || !self.hasMoreCalls) return;
+    NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
+    [self loadPageForConfig:config append:YES];
+}
+
+- (void)loadPageForConfig:(NSString*)config append:(BOOL)append {
+    NSString* search = [self.search.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSUInteger generation = ++self.loadGeneration;
     self.loading = YES;
-    self.loadGeneration = self.loadGeneration + 1;
-    NSUInteger generation = self.loadGeneration;
+    NSInteger limit = 50;
+    if (!append && [self.loadedSearch isEqual:search]) limit = MAX(limit, (NSInteger)self.calls.count);
     __weak AscoltoCallsViewController* weakSelf = self;
-    AscoltoLoadRecentCalls(config, 200, ^(NSArray<AscoltoCallRecord*>* calls) {
-        AscoltoCallsViewController* strongSelf = weakSelf;
-        if (!strongSelf || generation != strongSelf.loadGeneration) return;
-        strongSelf.loading = NO;
-        [strongSelf renderCalls:calls];
+    AscoltoLoadCallPage(config, search, append ? self.calls.lastObject : nil, limit,
+                        ^(NSArray<AscoltoCallRecord*>* page, BOOL hasMore) {
+        AscoltoCallsViewController* owner = weakSelf;
+        if (!owner || generation != owner.loadGeneration) return;
+        owner.loading = NO;
+        owner.hasMoreCalls = hasMore;
+        owner.loadedSearch = search;
+        [owner renderCalls:append ? [owner.calls arrayByAddingObjectsFromArray:page] : page];
     });
 }
 
@@ -1589,22 +1646,6 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         [weakSelf refreshSetup];
     }];
     [NSRunLoop.mainRunLoop addTimer:self.setupTimer forMode:NSRunLoopCommonModes];
-}
-
-/* Title, every localized date and the committed transcript text are searched;
- * local retranscription versions are part of their source call. */
-- (NSString*)haystackForRecord:(AscoltoCallRecord*)call {
-    NSMutableString* text = [NSMutableString stringWithString:call.title ?: @""];
-    if (call.transcriptText.length) [text appendFormat:@" %@", call.transcriptText];
-    if (call.started) {
-        [text appendFormat:@" %@ %@ %@ %@", [self.mediumDateFormatter stringFromDate:call.started],
-            [self.shortDateFormatter stringFromDate:call.started], [self.shortTimeFormatter stringFromDate:call.started],
-            [self.weekdayFormatter stringFromDate:call.started]];
-        NSCalendar* calendar = NSCalendar.currentCalendar;
-        if ([calendar isDateInToday:call.started]) [text appendFormat:@" %@", ASTR(@"Today")];
-        else if ([calendar isDateInYesterday:call.started]) [text appendFormat:@" %@", ASTR(@"Yesterday")];
-    }
-    return text.lowercaseString;
 }
 
 - (void)openSession:(int64_t)sessionID {
@@ -1627,9 +1668,6 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         for (AscoltoCallRecord* call in calls)
             if (call.sessionID == pending) { [self selectCall:call]; break; }
     }
-    NSMutableArray<NSString*>* haystacks = [NSMutableArray arrayWithCapacity:calls.count];
-    for (AscoltoCallRecord* call in calls) [haystacks addObject:[self haystackForRecord:call]];
-    self.haystacks = haystacks;
     [self renderList];
     /* A reload after regeneration keeps the open detail on its fresh record. */
     if (!self.selected) return;
@@ -1642,23 +1680,6 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         [self loadDetailFor:call];
         return;
     }
-}
-
-- (NSArray<AscoltoCallRecord*>*)filtered {
-    NSString* query = [self.search.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
-    if (!query.length) return self.calls ?: @[];
-    NSArray<NSString*>* terms = [query componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-    NSMutableArray<AscoltoCallRecord*>* result = [NSMutableArray array];
-    for (NSUInteger index = 0; index < self.calls.count; index++) {
-        NSString* haystack = index < self.haystacks.count ? self.haystacks[index] : @"";
-        BOOL matches = YES;
-        for (NSString* term in terms) {
-            if (!term.length) continue;
-            if (![haystack containsString:term]) { matches = NO; break; }
-        }
-        if (matches) [result addObject:self.calls[index]];
-    }
-    return result;
 }
 
 - (NSString*)groupIdentifierForDate:(NSDate*)date {
@@ -1711,13 +1732,22 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     self.detailContainer.hidden = self.selected == nil;
     if (self.selected) return;
 
+    if (self.pendingTrash.count) {
+        NSButton* retry = [NSButton buttonWithTitle:ASTR(@"Retry moving remaining files to Trash")
+            target:self action:@selector(retryPendingTrash:)];
+        retry.identifier = @"retryPendingTrash";
+        retry.toolTip = [self.pendingTrash componentsJoinedByString:@"\n"];
+        retry.accessibilityHelp = retry.toolTip;
+        [self.listStack addArrangedSubview:retry];
+    }
+
     NSDictionary* values = self.snapshot ? self.snapshot() : @{};
     NSInteger state = [values[@"state"] integerValue];
     BOOL live = state == ASCOLTO_STATE_RECORDING || state == ASCOLTO_STATE_STOPPING;
     int64_t liveSession = [values[@"recordingSessionID"] longLongValue];
     BOOL searching = self.search.stringValue.length > 0;
     NSMutableArray<AscoltoCallRecord*>* visible = [NSMutableArray array];
-    for (AscoltoCallRecord* call in [self filtered]) {
+    for (AscoltoCallRecord* call in self.calls) {
         /* The recording card is this call while it runs, never a second row. */
         if (live && liveSession > 0 && call.sessionID == liveSession) continue;
         [visible addObject:call];
@@ -1780,6 +1810,11 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         [card.widthAnchor constraintEqualToAnchor:self.listStack.widthAnchor].active = YES;
         previousCard = card;
     }
+    if (self.hasMoreCalls) {
+        NSButton* more = [NSButton buttonWithTitle:ASTR(@"Show more calls") target:self action:@selector(loadMoreCalls:)];
+        more.identifier = @"callListMore";
+        [self.listStack addArrangedSubview:more];
+    }
     if (!visible.count && live && searching) {
         NSTextField* empty = [AscoltoTheme label:ASTR(@"No call matches this search.")
                                             font:[AscoltoTheme mediumFontOfSize:15] color:AscoltoTheme.muted];
@@ -1791,8 +1826,12 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 }
 
 - (void)controlTextDidChange:(NSNotification*)notification {
-    if (notification.object == self.titleField || notification.object == self.speakerField) return;
-    [self renderList];
+    if (notification.object != self.search) return;
+    NSUInteger generation = ++self.loadGeneration;
+    self.loading = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (generation == self.loadGeneration) [self reload];
+    });
 }
 
 /* Return saves the title, Escape restores the previous one. The speaker field
@@ -2005,7 +2044,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     return [self cardWithScroll:^(NSStackView* stack) {
         AscoltoCallsViewController* owner = weakSelf;
         if (!owner) return;
-        NSTextField* heading = [AscoltoTheme label:ASTR(@"Summary") font:[AscoltoTheme semiboldFontOfSize:16] color:AscoltoTheme.ink];
+        NSTextField* heading = [AscoltoTheme label:(call.recapProvisional ? ASTR(@"Provisional summary") : ASTR(@"Summary")) font:[AscoltoTheme semiboldFontOfSize:16] color:AscoltoTheme.ink];
         [heading setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
         [heading setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
         AscoltoButton* regenerate = [AscoltoButton title:ASTR(@"Regenerate summary") style:AscoltoButtonStylePlain target:owner action:@selector(regenerateSummary:)];
@@ -2016,7 +2055,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         regenerate.imageHugsTitle = YES;
         regenerate.imageScaling = NSImageScaleProportionallyDown;
         regenerate.alignment = NSTextAlignmentCenter;
-        regenerate.enabled = !owner.summaryRunning;
+        regenerate.enabled = owner.summaryTasks[@(call.sessionID)] == nil;
         [regenerate.heightAnchor constraintEqualToConstant:32].active = YES;
         [regenerate.widthAnchor constraintGreaterThanOrEqualToConstant:190].active = YES;
         NSView* spacer = [[NSView alloc] initWithFrame:NSZeroRect];
@@ -2028,7 +2067,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         [stack addArrangedSubview:headingRow];
         [stack.widthAnchor constraintEqualToAnchor:headingRow.widthAnchor].active = YES;
         NSView* previous = headingRow;
-        if (owner.detail.recapStale && !owner.summaryRunning) {
+        if (owner.detail.recapStale && owner.summaryTasks[@(call.sessionID)] == nil) {
             NSTextField* stale = [AscoltoTheme label:ASTR(@"The transcript was corrected after this summary.")
                                                 font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
             stale.identifier = @"recapStale";
@@ -2036,7 +2075,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
             [stack addArrangedSubview:stale];
             previous = stale;
         }
-        if (owner.summaryRunning) {
+        if (owner.summaryTasks[@(call.sessionID)] != nil) {
             NSProgressIndicator* progress = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0, 0, 16, 16)];
             progress.style = NSProgressIndicatorStyleSpinning;
             progress.controlSize = NSControlSizeSmall;
@@ -2054,9 +2093,10 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
             [stack addArrangedSubview:row];
             previous = row;
         }
-        if (owner.summaryMessage.length) {
+        NSString* summaryMessage = owner.summaryMessages[@(call.sessionID)];
+        if (summaryMessage.length) {
             [stack setCustomSpacing:14 afterView:previous];
-            NSTextField* message = [owner detailLabel:owner.summaryMessage toStack:stack font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
+            NSTextField* message = [owner detailLabel:summaryMessage toStack:stack font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
             previous = message;
         }
         NSString* markdown = owner.detail.recapMarkdown ?: @"";
@@ -2286,7 +2326,8 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     BOOL noAudio = ![self hasKeptAudio];
     BOOL cloud = [self cloudTranscriptionOffered];
     NSPopUpButton* versions = [self transcriptVersionMenu];
-    if (!versions && !translated && !noAudio && !cloud && !self.cloudTaskRunning) return nil;
+    BOOL running = self.cloudTasks[@(self.selected.sessionID)] != nil;
+    if (!versions && !translated && !noAudio && !cloud && !running) return nil;
     NSView* row = [[NSView alloc] initWithFrame:NSZeroRect];
     row.identifier = @"transcriptHeader";
     row.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2327,7 +2368,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     /* One trailing control: the cloud action, its own progress, or the note of
      * a call whose audio was not kept. */
     NSView* trailing = nil;
-    if (self.cloudTaskRunning) {
+    if (running) {
         NSTextField* status = [AscoltoTheme label:ASTR(@"Cloud transcription in progress…") font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
         status.identifier = @"cloudStatus";
         status.alignment = NSTextAlignmentRight;
@@ -2398,32 +2439,23 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [self loadDetailFor:call];
 }
 
-/* Offered only for a finished call with kept audio while cloud transcription is
- * enabled, and never twice at once. */
+/* The quiet message line of the open call; each call keeps its own. */
+- (NSString*)actionMessage {
+    return self.selected ? self.actionMessages[@(self.selected.sessionID)] : nil;
+}
+
+- (void)setActionMessage:(NSString*)message {
+    if (!self.selected) return;
+    self.actionMessages[@(self.selected.sessionID)] = message;
+}
+
 - (void)clearActionMessage {
-    self.actionMessage = nil;
-    self.actionMessageSession = 0;
-}
-
-/* A cloud request in flight belongs to one call only. */
-- (BOOL)cloudRunningFor:(AscoltoCallRecord*)call {
-    return call && self.cloudRunningSession == call.sessionID;
-}
-
-- (BOOL)cloudTaskRunning {
-    return self.cloudRunningSession != 0;
-}
-
-/* The message shown for one call: another call's error never appears on it. */
-- (NSString*)messageFor:(AscoltoCallRecord*)call {
-    if (!self.actionMessage.length) return nil;
-    if (!call || self.actionMessageSession == 0) return self.actionMessage;
-    return self.actionMessageSession == call.sessionID ? self.actionMessage : nil;
+    [self.actionMessages removeObjectForKey:@(self.selected.sessionID)];
 }
 
 - (BOOL)cloudTranscriptionOffered {
-    if (!self.selected || [self cloudRunningFor:self.selected]) return NO;
-    if (!self.detail.cloudTranscriptionAllowed || !self.detail.cloudTranscriptionProvider.length ||
+    if (!self.selected || self.cloudTasks[@(self.selected.sessionID)]) return NO;
+    if (!self.detail.cloudTranscriptionAllowed || !self.detail.cloudTranscriptionProviderCode.length || !self.detail.cloudTranscriptionProvider.length ||
         !self.detail.cloudTranscriptionModelID.length) return NO;
     if (![@[@"completed", @"failed"] containsObject:self.selected.machineState ?: @""]) return NO;
     if ([self isRecordingCall:self.selected]) return NO;
@@ -2808,8 +2840,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 }
 
 - (NSString*)fileTime:(NSString*)path {
-    NSDictionary* attributes = path.length ? [NSFileManager.defaultManager attributesOfItemAtPath:path error:NULL] : nil;
-    NSDate* modified = attributes[NSFileModificationDate];
+    NSDate* modified = path.length ? self.detail.modifiedDates[path] : nil;
     if (!modified) return nil;
     return [self dayAndTime:modified];
 }
@@ -2916,11 +2947,11 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
                               @"symbol": @"exclamationmark.circle.fill"}];
         }
         NSString* summaryDetail = [self fileTime:call.recapPath] ?: @"";
-        BOOL recap = ascolto_file_exists(call.recapPath);
+        BOOL recap = (call.recapPath.length > 0);
         [rows addObject:@{@"title": ASTR(@"Recap"),
                           @"detail": summaryDetail,
-                          @"status": recap ? ASTR(@"Summary completed") : ASTR(@"Not generated"),
-                          @"tone": @(recap ? AscoltoToneSuccess : AscoltoToneNeutral),
+                          @"status": recap ? (call.recapProvisional ? ASTR(@"Provisional summary") : ASTR(@"Summary completed")) : ASTR(@"Not generated"),
+                          @"tone": @(recap && !call.recapProvisional ? AscoltoToneSuccess : AscoltoToneNeutral),
                           @"symbol": recap ? @"checkmark.circle.fill" : @"circle.dashed"}];
         NSView* previous = heading;
         for (NSDictionary* row in rows) {
@@ -2944,7 +2975,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 }
 
 - (BOOL)transcriptExistsFor:(AscoltoCallRecord*)call {
-    return ascolto_file_exists(call.transcriptPath);
+    return (call.transcriptPath.length > 0);
 }
 
 /* Kept audio is a saved archive on disk, not a database row: playback, skips
@@ -3038,7 +3069,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     if (self.player.failed) {
         /* A broken recording reports itself instead of advancing a clock. */
         [self.player stop];
-        self.actionMessage = ASTR(@"The saved audio could not be played. The transcript is still readable.");
+        self.actionMessages[@(self.playerSessionID)] = ASTR(@"The saved audio could not be played. The transcript is still readable.");
         [self renderDetail];
         return;
     }
@@ -3202,7 +3233,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     NSMutableArray<NSString*>* candidates = [NSMutableArray array];
     for (NSString* kind in @[@"audio_m4a", @"audio_mic_flac", @"audio_sys_flac", @"transcript_md", @"recap_md"])
         if (artifacts[kind].length) [candidates addObject:artifacts[kind]];
-    if (ascolto_file_exists(call.translationPath)) [candidates addObject:call.translationPath];
+    if (call.translationPath.length) [candidates addObject:call.translationPath];
     for (NSString* path in candidates) {
         NSString* name = path.lastPathComponent;
         if (!name.length || [names containsObject:name]) continue;
@@ -3512,7 +3543,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     meta.identifier = self.renaming ? @"detailRenameHint" : @"detailMeta";
     [header addArrangedSubview:meta];
     [header setCustomSpacing:20 afterView:meta];
-    NSString* callMessage = [self messageFor:self.selected];
+    NSString* callMessage = self.actionMessages[@(call.sessionID)];
     if (callMessage.length) {
         NSTextField* message = [AscoltoTheme label:callMessage font:[AscoltoTheme captionFont]
                                              color:[AscoltoTheme toneInk:AscoltoToneRequired]];
@@ -3711,7 +3742,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         AscoltoCallsViewController* strongSelf = weakSelf;
         if (!strongSelf) return;
         if (!saved) {
-            strongSelf.actionMessage = ASTR(@"The call could not be renamed.");
+            strongSelf.actionMessages[@(call.sessionID)] = ASTR(@"The call could not be renamed.");
             [strongSelf reload];
             return;
         }
@@ -3952,7 +3983,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     NSString* name = [self editedSpeakerName];
     [self dismissSpeakerEditor];
     if (!call || !label.length || !channel.length || !name.length) return;
-    if ([name caseInsensitiveCompare:AscoltoSpeakerName(label)] == NSOrderedSame) return;
+    if ([name isEqualToString:AscoltoSpeakerName(label)]) return;
     NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
     [self clearActionMessage];
     __weak AscoltoCallsViewController* weakSelf = self;
@@ -3962,7 +3993,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         AscoltoCallsViewController* strongSelf = weakSelf;
         if (!strongSelf || !strongSelf.selected || strongSelf.selected.sessionID != call.sessionID) return;
         if (!saved) {
-            strongSelf.actionMessage = ASTR(@"The speaker could not be renamed.");
+            strongSelf.actionMessages[@(call.sessionID)] = ASTR(@"The speaker could not be renamed.");
             [strongSelf renderDetail];
             return;
         }
@@ -3975,6 +4006,9 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 - (void)dismissCloudConfirmation {
     [self.cloudOverlay removeFromSuperview];
     self.cloudOverlay = nil;
+    self.cloudSessionID = 0;
+    self.cloudProviderCode = nil;
+    self.cloudModelID = nil;
 }
 
 /* What the confirmation showed is what gets sent, checked again by the worker. */
@@ -4116,77 +4150,18 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 }
 
 - (void)cloudCancel:(id)sender {
-    [self cloudSelectionCleared];
     (void)sender;
     [self dismissCloudConfirmation];
 }
 
 - (void)cloudSend:(id)sender {
     (void)sender;
+    NSDictionary* request = [self cloudTranscriptionRequest];
     AscoltoCallRecord* call = self.selected;
-    if (!call || [self cloudRunningFor:call] || self.cloudSessionID <= 0) { [self dismissCloudConfirmation]; return; }
+    BOOL confirmed = self.cloudOverlay && call && self.cloudSessionID == call.sessionID &&
+                     self.cloudProviderCode.length && self.cloudModelID.length;
     [self dismissCloudConfirmation];
-    [self startCloudTranscriptionForCall:call];
-}
-
-/* The worker uploads this call's saved audio to the provider selected in
- * Settings and registers its result on this same session, in the background.
- * No second call is created and the local transcript is not replaced. */
-- (void)startCloudTranscriptionForCall:(AscoltoCallRecord*)call {
-    NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
-    char script[2300], python[2300];
-    if (!config.length || ascolto_ai_worker_paths("ai_providers.py", script, sizeof(script), python, sizeof(python))) {
-        self.actionMessage = ASTR(@"Cloud transcription is unavailable in this build.");
-        self.actionMessageSession = call.sessionID;
-        [self renderDetail];
-        return;
-    }
-    NSData* input = [NSJSONSerialization dataWithJSONObject:[self cloudTranscriptionRequest]
-                                                   options:0 error:NULL];
-    [self cloudSelectionCleared];
-    NSTask* task = [[NSTask alloc] init];
-    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/env"];
-    task.arguments = @[@"PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", @"PYTHONDONTWRITEBYTECODE=1", @(python), @"-B", @(script), @"--config", config];
-    NSPipe* inPipe = [NSPipe pipe];
-    NSPipe* outPipe = [NSPipe pipe];
-    task.standardInput = inPipe;
-    task.standardOutput = outPipe;
-    task.standardError = [NSFileHandle fileHandleWithNullDevice];
-    self.cloudTask = task;
-    self.cloudRunningSession = call.sessionID;
-    [self clearActionMessage];
-    [self renderDetail];
-    __weak AscoltoCallsViewController* weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSData* output = nil;
-        @try {
-            if ([task launchAndReturnError:NULL]) {
-                [inPipe.fileHandleForWriting writeData:input];
-                [inPipe.fileHandleForWriting closeFile];
-                output = [outPipe.fileHandleForReading readDataToEndOfFile];
-                [task waitUntilExit];
-            }
-        } @catch (NSException* exception) {
-            (void)exception;
-        }
-        NSDictionary* result = output ? [NSJSONSerialization JSONObjectWithData:output options:0 error:NULL] : nil;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            AscoltoCallsViewController* strongSelf = weakSelf;
-            if (!strongSelf || strongSelf.cloudTask != task) return;
-            strongSelf.cloudTask = nil;
-            if (strongSelf.cloudRunningSession == call.sessionID) strongSelf.cloudRunningSession = 0;
-            if ([result[@"ok"] boolValue]) {
-                /* The result belongs to this call: re-read it, never a new row. */
-                [strongSelf loadDetailFor:call];
-                return;
-            }
-            NSString* message = [result[@"message"] isKindOfClass:NSString.class] ? result[@"message"] : nil;
-            strongSelf.actionMessage = message.length ? message
-                : ASTR(@"Cloud transcription failed. The previous transcript is preserved.");
-            strongSelf.actionMessageSession = call.sessionID;
-            [strongSelf renderDetail];
-        });
-    });
+    if (confirmed) [self startProviderRequest:request forCall:call];
 }
 
 - (void)dismissDeleteConfirmation {
@@ -4356,12 +4331,23 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 }
 
 /* Destructive actions confirm over the whole window, as on the board. */
+- (BOOL)canDeleteCall:(AscoltoCallRecord*)call {
+    if (!call || [self isRecordingCall:call]) return NO;
+    NSNumber* key = @(call.sessionID);
+    if (!self.summaryTasks[key] && !self.cloudTasks[key] && self.preparingTranscriptionSession != call.sessionID) return YES;
+    self.actionMessages[key] = ASTR(@"Finish the active operation before deleting this call.");
+    [self renderDetail];
+    return NO;
+}
+
 - (void)confirmDelete:(id)sender {
     NSArray<AscoltoCallRecord*>* many = [sender isEqual:self.selectionDelete] ? [self checkedCalls] : nil;
     AscoltoCallRecord* call = many.count ? many.firstObject
         : [sender isKindOfClass:NSMenuItem.class] && [[sender representedObject] isKindOfClass:AscoltoCallRecord.class]
         ? [sender representedObject] : self.selected;
-    if (!call || [self isRecordingCall:call]) return;
+    if (many.count > 1) {
+        for (AscoltoCallRecord* each in many) if (![self canDeleteCall:each]) return;
+    } else if (![self canDeleteCall:call]) return;
     if (self.renaming) { self.renaming = NO; self.titleField = nil; [self renderDetail]; }
     [self dismissDeleteConfirmation];
     self.deleteTarget = call;
@@ -4450,13 +4436,25 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [self dismissDeleteConfirmation];
 }
 
+- (void)retryPendingTrash:(id)sender {
+    (void)sender;
+    NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
+    __weak AscoltoCallsViewController* weakSelf = self;
+    AscoltoRetryPendingTrash(config, ^(NSArray<NSString*>* paths) {
+        AscoltoCallsViewController* owner = weakSelf;
+        if (!owner || [paths isEqual:owner.pendingTrash ?: @[]]) return;
+        owner.pendingTrash = paths;
+        [owner renderList];
+    });
+}
+
 - (void)performDelete:(id)sender {
     (void)sender;
     NSArray<AscoltoCallRecord*>* many = self.deleteTargets;
     AscoltoCallRecord* call = self.deleteTarget ?: self.selected;
     [self dismissDeleteConfirmation];
     if (many.count > 1) { [self deleteCheckedCalls:many]; return; }
-    if (!call || [self isRecordingCall:call]) return;
+    if (![self canDeleteCall:call]) return;
     NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
     [self clearActionMessage];
     __weak AscoltoCallsViewController* weakSelf = self;
@@ -4468,7 +4466,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         if (!deleted) {
             /* A card's delete reports on that call, where the retry is. */
             if (!open) [strongSelf selectCall:call];
-            strongSelf.actionMessage = ASTR(@"The call could not be moved to the Trash.");
+            strongSelf.actionMessages[@(call.sessionID)] = ASTR(@"The call could not be moved to the Trash.");
             [strongSelf renderDetail];
             return;
         }
@@ -4500,9 +4498,10 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
     int64_t sessionID = call.sessionID;
     __weak AscoltoCallsViewController* weakSelf = self;
+    NSUInteger generation = ++self.detailGeneration;
     AscoltoLoadCallDetailVersion(config, sessionID, self.shownVersion, ^(AscoltoCallDetail* detail) {
         AscoltoCallsViewController* strongSelf = weakSelf;
-        if (!strongSelf || !strongSelf.selected || strongSelf.selected.sessionID != sessionID) return;
+        if (!strongSelf || strongSelf.selected.sessionID != sessionID || strongSelf.detailGeneration != generation) return;
         strongSelf.detail = detail;
         [strongSelf renderDetail];
         [strongSelf revealPendingImage];
@@ -4515,17 +4514,16 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [self dismissSpeakerEditor];
     self.renaming = NO;
     self.titleField = nil;
-    [self clearActionMessage];
     self.selected = record;
     self.detail = nil;
-    /* The call being recorded opens on the live transcript, not the recap. */
-    self.detailTab = [self isRecordingCall:record] ? 1 : 0;
+    /* The call being recorded opens on the live transcript, not the recap; a
+     * search match in a transcript opens that transcript. */
+    self.detailTab = [self isRecordingCall:record] || record.matchedTranscriptID ? 1 : 0;
     self.liveTranscriptSignature = nil;
     self.detailPause = nil;
     self.detailStop = nil;
-    self.summaryMessage = nil;
     self.translationMode = 1;
-    self.shownVersion = 0;
+    self.shownVersion = record.matchedTranscriptID;
     [self stopPlayer];
     [self renderList];
     [self renderDetail];
@@ -4603,56 +4601,50 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 - (void)regenerateSummary:(id)sender {
     (void)sender;
     AscoltoCallRecord* call = self.selected;
-    if (!call || self.summaryRunning) return;
+    if (call) [self startProviderRequest:@{@"action": @"recap", @"session_id": @(call.sessionID)} forCall:call];
+}
+
+- (void)startProviderRequest:(NSDictionary*)request forCall:(AscoltoCallRecord*)call {
+    NSNumber* session = @(call.sessionID);
+    BOOL cloud = [request[@"action"] isEqual:@"transcription"];
+    NSMutableDictionary* tasks = cloud ? self.cloudTasks : self.summaryTasks;
+    NSMutableDictionary* messages = cloud ? self.actionMessages : self.summaryMessages;
+    if (tasks[session]) return;
     NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
-    if (!config.length) { self.summaryMessage = ASTR(@"Select an AI provider and model in Settings to generate summaries."); [self renderDetail]; return; }
-    char script[2300], python[2300];
-    if (ascolto_ai_worker_paths("ai_providers.py", script, sizeof(script), python, sizeof(python))) {
-        self.summaryMessage = ASTR(@"AI summaries are unavailable in this build.");
+    NSString* fallback = cloud ? ASTR(@"Cloud transcription failed. The previous transcript is preserved.")
+                               : ASTR(@"AI summaries are unavailable in this build.");
+    if (!config.length) {
+        messages[session] = cloud ? fallback : ASTR(@"Select an AI provider and model in Settings to generate summaries.");
         [self renderDetail];
         return;
     }
-    NSData* input = [NSJSONSerialization dataWithJSONObject:@{@"action": @"recap", @"session_id": @(call.sessionID)} options:0 error:NULL];
-    NSTask* task = [[NSTask alloc] init];
-    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/env"];
-    task.arguments = @[@"PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", @"PYTHONDONTWRITEBYTECODE=1", @(python), @"-B", @(script), @"--config", config];
-    NSPipe* inPipe = [NSPipe pipe];
-    NSPipe* outPipe = [NSPipe pipe];
-    task.standardInput = inPipe;
-    task.standardOutput = outPipe;
-    task.standardError = [NSFileHandle fileHandleWithNullDevice];
-    self.summaryTask = task;
-    self.summaryRunning = YES;
-    self.summaryMessage = nil;
-    [self renderDetail];
+    AscoltoCallProviderTask* task = [AscoltoCallProviderTask new];
+    task.configPath = config;
+    task.request = [NSJSONSerialization dataWithJSONObject:request options:0 error:NULL];
+    tasks[session] = task;
+    [messages removeObjectForKey:session];
     __weak AscoltoCallsViewController* weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSData* output = nil;
-        @try {
-            if ([task launchAndReturnError:NULL]) {
-                [inPipe.fileHandleForWriting writeData:input];
-                [inPipe.fileHandleForWriting closeFile];
-                output = [outPipe.fileHandleForReading readDataToEndOfFile];
-                [task waitUntilExit];
-            }
-        } @catch (NSException* exception) {
-            (void)exception;
-        }
-        NSDictionary* result = output ? [NSJSONSerialization JSONObjectWithData:output options:0 error:NULL] : nil;
+    __weak AscoltoCallProviderTask* weakTask = task;
+    task.completionBlock = ^{
         dispatch_async(dispatch_get_main_queue(), ^{
-            AscoltoCallsViewController* strongSelf = weakSelf;
-            if (!strongSelf || strongSelf.summaryTask != task) return;
-            strongSelf.summaryTask = nil;
-            strongSelf.summaryRunning = NO;
-            if ([result[@"ok"] boolValue]) {
-                strongSelf.summaryMessage = ASTR(@"The summary was updated.");
-                [strongSelf reload];
+            AscoltoCallsViewController* owner = weakSelf;
+            AscoltoCallProviderTask* finished = weakTask;
+            NSMutableDictionary* currentTasks = cloud ? owner.cloudTasks : owner.summaryTasks;
+            if (!finished || currentTasks[session] != finished) return;
+            [currentTasks removeObjectForKey:session];
+            NSMutableDictionary* callMessages = cloud ? owner.actionMessages : owner.summaryMessages;
+            if ([finished.result[@"ok"] boolValue]) {
+                if (!cloud) callMessages[session] = ASTR(@"The summary was updated.");
+                [owner reload];
             } else {
-                strongSelf.summaryMessage = result[@"message"] ?: ASTR(@"AI summaries are unavailable in this build.");
+                NSString* message = finished.result[@"message"];
+                callMessages[session] = [message isKindOfClass:NSString.class] && message.length ? message : fallback;
             }
-            [strongSelf renderDetail];
+            if (owner.selected.sessionID == call.sessionID) [owner renderDetail];
         });
-    });
+    };
+    [self.providerQueue addOperation:task];
+    [self renderDetail];
 }
 
 - (NSString*)callDiagnosticsFor:(AscoltoCallRecord*)call {
@@ -4670,9 +4662,9 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [lines addObject:[NSString stringWithFormat:@"Transcription model: %@", self.detail.transcriptionModelID.length ? self.detail.transcriptionModelID : @"unknown"]];
     [lines addObject:[NSString stringWithFormat:@"Participants: %ld", (long)call.participants]];
     [lines addObject:[NSString stringWithFormat:@"Turns: %ld", (long)(self.detail ? self.detail.turnCount : 0)]];
-    [lines addObject:[NSString stringWithFormat:@"Transcript: %@", ascolto_file_exists(call.transcriptPath) ? @"present" : @"absent"]];
-    [lines addObject:[NSString stringWithFormat:@"Summary: %@", ascolto_file_exists(call.recapPath) ? @"present" : @"absent"]];
-    [lines addObject:[NSString stringWithFormat:@"Live translation: %@", ascolto_file_exists(call.translationPath) ? @"present" : @"absent"]];
+    [lines addObject:[NSString stringWithFormat:@"Transcript: %@", (call.transcriptPath.length > 0) ? @"present" : @"absent"]];
+    [lines addObject:[NSString stringWithFormat:@"Summary: %@", (call.recapPath.length > 0) ? @"present" : @"absent"]];
+    [lines addObject:[NSString stringWithFormat:@"Live translation: %@", (call.translationPath.length > 0) ? @"present" : @"absent"]];
     BOOL audio = [self hasKeptAudio];
     [lines addObject:[NSString stringWithFormat:@"Audio kept: %@", audio ? @"yes" : @"no"]];
     [lines addObject:[NSString stringWithFormat:@"Generated: %@", [iso stringFromDate:NSDate.date]]];
@@ -4731,13 +4723,11 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     [self dismissCloudConfirmation];
     self.renaming = NO;
     self.titleField = nil;
-    [self clearActionMessage];
     self.selected = nil;
     self.detail = nil;
     self.detailPause = nil;
     self.detailStop = nil;
     self.liveTranscriptSignature = nil;
-    self.summaryMessage = nil;
     [self renderList];
 }
 
@@ -4992,12 +4982,6 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     self.retranscriptionLanguageLabel = nil;
     self.retranscriptionConfirm = nil;
     self.retranscriptionSession = 0;
-}
-
-- (void)cloudSelectionCleared {
-    self.cloudSessionID = 0;
-    self.cloudProviderCode = nil;
-    self.cloudModelID = nil;
 }
 
 - (void)retranscriptionCancel:(id)sender {

@@ -4,6 +4,8 @@
 The commands below describe macOS verification and tooling.
 
 - `make test`: builds everything, runs all 10 test suites (`./bin/ascolto-harness test`, 19 checks), including eight acoustic rooms and capture queue/original-audio verification, plus four concurrency/timeline regressions (`./bin/ascolto-regression`), portable queue/complete-audio checks, CLI/socket/archive regressions (`./bin/ascolto-control-test`), and the UI smoke test (`./bin/ascolto --smoke-test`). CoreAudio checks and fixture synthesis require access to macOS services outside a restricted sandbox.
+- `make test-live-runtime` feeds the same English clip to the microphone and system-audio workers, runs Whistle locally and checks both original captions. Make generates the clip with the macOS speech service on a fresh checkout.
+- `make test-translation` exercises the installed and missing language-pack responses with an offline helper. It also runs the Apple helper when the SDK supports it. The on-device translation check prints a skip when the English-to-Italian pack is unavailable.
 - `make room-bench`: exercises the production live pipeline with deterministic headphones, speaker bleed, quiet replies, local interruptions, irregular callback sizes, long turns, and three remote speakers. Writes input WAVs, transcripts, and `tests/room-results/metrics.jsonl`; fails on altered PCM, processing errors or incomplete audio timelines.
   Keyword recovery, extra MIC text and speaker counts are reported observations:
   the model receives speaker playback unchanged, and each audio request can
@@ -13,8 +15,10 @@ The commands below describe macOS verification and tooling.
 - `make test-permissions`: opt-in verification that the Microphone and call
   audio actions ask macOS for access instead of only opening System Settings.
   It drives the real menu actions and checks `tccd` logs; the app quits after a
-  few seconds, dismissing unanswered prompts. On a machine where the permission
-  is already allowed the check passes without exercising the prompt.
+  few seconds, dismissing unanswered prompts. An explicit grant passes directly.
+  An undetermined state requires a matching, non-preflight TCC request for
+  the app. A screen capture request cannot satisfy the call audio check.
+  `make test-permission-states` exercises these rules using offline logs.
 - `make run`: packages, signs with `CODESIGN_IDENTITY` (ad-hoc `-` by
   default), and launches `bin/Ascolto.app`.
   Use `make run CODESIGN_IDENTITY="Developer ID Application: Name (TEAMID)"`
@@ -89,10 +93,16 @@ opened and cancelled, and a finished run is represented by the worker's real
 output files and artifact rows. The suite runs with
 `ASCOLTO_SILENT_AUDIO=1`: the player keeps its real timeline on the wall clock
 but never opens an audio device, so the tests make no sound.
-`make dmg` assembles the bundle and writes `dist/Ascolto-<version>.dmg`: the app
-with an `Applications` shortcut, compressed, ad-hoc signed like the bundle. The
-permission prompt still appears on the first launch of the copy, because the
-signature is local rather than a Developer ID.
+`make dmg` writes `dist/Ascolto-<version>.dmg` with the signed app and an
+`Applications` shortcut. The first release build downloads the Apple Silicon
+CPython distribution and dependency wheels pinned in `scripts/dmg-runtime.sha256`.
+It verifies each download and caches it in `build/dmg-runtime`. Set
+`ASCOLTO_DMG_CACHE` to reuse a populated cache offline. The DMG build installs
+the wheels in its staging copy, checks the interpreter, native dependencies
+and TLS certificates, and signs the app and image with `CODESIGN_IDENTITY`
+(ad hoc by default). `make bundle` continues to use the local development
+environment. When updating the worker requirements, update the pinned wheels
+and their upstream SHA-256 digests in the same change.
 
 See [LOCAL_STT.md](LOCAL_STT.md) for opt-in native runtime and production-pipeline
 verification with preinstalled weights and synthetic speech.

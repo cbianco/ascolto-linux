@@ -5,9 +5,6 @@
 #import <Foundation/Foundation.h>
 #include "ascolto.h"
 
-#include <dlfcn.h>
-#include <CoreAudio/CATapDescription.h>
-#include <CoreAudio/AudioHardwareTapping.h>
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <libproc.h>
@@ -517,51 +514,6 @@ void ascolto_macos_request_microphone_permission(void) {
             ascolto_diagnostic("Microphone permission request completed granted=%d", granted);
         }];
     }
-}
-
-/* Tap creation is the documented way to find out whether audio capture is
-   allowed: it is exactly what the capture itself does, it needs no private TCC
-   symbol, and macOS shows the audio-only prompt when consent is missing. The
-   screen-capture preflight is not consulted: it reports a different service and
-   reads as granted while the tap delivers silence. */
-static bool probe_audio_tap(void) {
-    @autoreleasepool {
-        CATapDescription* desc = [[CATapDescription alloc] initMonoGlobalTapButExcludeProcesses:@[]];
-        desc.UUID = [NSUUID UUID];
-        desc.name = @"Ascolto audio capture check";
-        desc.privateTap = YES;
-        desc.muteBehavior = CATapUnmuted;
-        AudioObjectID tap = kAudioObjectUnknown;
-        OSStatus status = AudioHardwareCreateProcessTap(desc, &tap);
-        bool granted = status == noErr && tap != kAudioObjectUnknown;
-        if (granted) AudioHardwareDestroyProcessTap(tap);
-        return granted;
-    }
-}
-
-ascolto_permission_state_t ascolto_macos_audio_capture_permission_state(void) {
-    static ascolto_permission_state_t cached = ASCOLTO_PERMISSION_NOT_DETERMINED;
-    static CFAbsoluteTime checked_at = 0;
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_lock(&lock);
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    /* Creating a tap is cheap but not free, and the answer changes only when
-       the user acts, so the probe is cached briefly. */
-    if (checked_at == 0 || now - checked_at > 10.0) {
-        cached = probe_audio_tap() ? ASCOLTO_PERMISSION_GRANTED : ASCOLTO_PERMISSION_NOT_DETERMINED;
-        checked_at = now;
-    }
-    ascolto_permission_state_t state = cached;
-    pthread_mutex_unlock(&lock);
-    return state;
-}
-
-/* Asking is the same call without a cached answer: the first creation attempt
-   is what makes macOS prompt, and a granted tap is destroyed immediately. */
-void ascolto_macos_request_audio_capture_permission(char* bundle_path, size_t cap) {
-    (void)bundle_path; (void)cap;
-    bool granted = probe_audio_tap();
-    ascolto_diagnostic("Audio capture consent request granted=%d", granted);
 }
 
 void ascolto_macos_request_calendar_permission(void) {

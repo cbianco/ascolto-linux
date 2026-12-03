@@ -6,8 +6,9 @@ Records calls and turns them into text, on the user's own machine.
 
 **Live transcript**:
 Provisional text of what both the user and the **Others** say, available while the
-call is still in progress. It is produced whether or not translation is on, and
-the **Canonical transcript** replaces it when the call ends.
+call is still in progress. Each channel keeps its own speaker label. It is
+produced whether or not translation is on, and the **Canonical transcript**
+replaces it when the call ends.
 _Avoid_: live translation (when meaning the text itself), real-time transcript
 
 **Canonical transcript**:

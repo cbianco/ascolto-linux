@@ -49,7 +49,7 @@ APP_VERSION := 2.0
 # and a Swift toolchain. Without them the app, its capture and its local
 # transcription still build and bundle, and the live panel says translation is
 # unavailable rather than hiding the feature behind a broken build.
-SWIFT_TRANSLATION := $(shell xcrun --sdk macosx --show-sdk-version 2>/dev/null | awk -F. '{print ($$1+0 >= 26) ? "yes" : "no"}')
+SWIFT_TRANSLATION := $(shell xcrun --find swiftc >/dev/null 2>&1 && xcrun --sdk macosx --show-sdk-version 2>/dev/null | awk -F. '{print ($$1+0 >= 26) ? "yes" : "no"}')
 TRANSLATE_HELPER := $(if $(filter yes,$(SWIFT_TRANSLATION)),$(BIN_DIR)/ascolto-translate,)
 BUNDLE_STAMP := $(APP_BUNDLE)/Contents/.packaged
 SIGN_STAMP := build/macos/codesign-identity
@@ -65,17 +65,16 @@ FORCE:
 all: build bundle
 
 deps: build/echo/libspeexdsp.a
-	@mkdir -p vendor/needle models
-	@test -f vendor/needle/needle.h || curl -fL https://huggingface.co/Cactus-Compute/needle3/resolve/main/macos-arm64/needle.h -o vendor/needle/needle.h
-	@test -f vendor/needle/libneedle.a || curl -fL https://huggingface.co/Cactus-Compute/needle3/resolve/main/macos-arm64/libneedle.a -o vendor/needle/libneedle.a
-	@test -f models/whistle.cact || curl -fL https://huggingface.co/Cactus-Compute/whistle/resolve/main/whistle.cact -o models/whistle.cact
+	@./scripts/fetch_whistle.sh macos-arm64
+
+fixtures:
+	@./scripts/gen_fixtures.sh
+
+tests/fixtures/english_sample.wav: scripts/gen_fixtures.sh
+	@./scripts/gen_fixtures.sh english
 
 $(OBJ_DIR)/src/echo.o: OBJCFLAGS += -Ibuild/echo/speexdsp/include -Ibuild/echo/native
 $(APP_BIN) $(HARNESS) $(REGRESSION) $(BIN_DIR)/ascolto-control-test $(BIN_DIR)/ascolto-history-test $(BIN_DIR)/ascolto-local-stt-pipeline: build/echo/libspeexdsp.a
-
-fixtures:
-	@chmod +x scripts/gen_fixtures.sh
-	@./scripts/gen_fixtures.sh
 
 $(CONTROL): tools/ascoltoctl.c
 	@mkdir -p $(BIN_DIR)
@@ -125,7 +124,7 @@ assets/Ascolto.icns: assets/ascolto-app-icon.png scripts/build_app_icon.sh
 
 $(SIGN_STAMP): FORCE
 	@mkdir -p $(@D)
-	@printf '%s\n' "$(CODESIGN_IDENTITY)" > $@.tmp
+	@printf '%s\n' "$(CODESIGN_IDENTITY)" "$(TRANSLATE_HELPER)" > $@.tmp
 	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
 
 $(BUNDLE_STAMP): $(APP_BIN) models/whistle.cact $(RUNTIME_FILES) assets/chatgpt-logo.svg assets/Ascolto.icns $(LOCAL_STT_LIBS) $(wildcard .venv/.ascolto-runtime-ready) Makefile.macos build/echo/SPEEXDSP-LICENSE.txt $(SIGN_STAMP) $(TRANSLATE_HELPER)
@@ -156,6 +155,7 @@ $(BUNDLE_STAMP): $(APP_BIN) models/whistle.cact $(RUNTIME_FILES) assets/chatgpt-
 		'  <key>CFBundleExecutable</key><string>Ascolto</string>' \
 		'  <key>CFBundleIdentifier</key><string>com.cristianbianco.ascolto</string>' \
 		'  <key>CFBundleName</key><string>Ascolto</string>' \
+		"  <key>LSMinimumSystemVersion</key><string>$$(vtool -show-build $(APP_BIN) | awk '/minos / {version=$$2} END {print (version+0 >= 26 ? version : "26.0")}')</string>" \
 		'  <key>CFBundleDisplayName</key><string>Ascolto</string>' \
 		'  <key>CFBundleIconFile</key><string>Ascolto</string>' \
 		'  <key>CFBundlePackageType</key><string>APPL</string>' \
@@ -172,7 +172,7 @@ $(BUNDLE_STAMP): $(APP_BIN) models/whistle.cact $(RUNTIME_FILES) assets/chatgpt-
 	@codesign --force --deep --sign "$(CODESIGN_IDENTITY)" $(APP_BUNDLE) || { rm -f "$@"; exit 1; }
 	@codesign --verify --deep --strict $(APP_BUNDLE) || { rm -f "$@"; exit 1; }
 
-test: build bundle test-portable test-history test-player
+test: build bundle test-portable test-history test-player test-permission-states
 	@test -f tests/fixtures/spk3_turn1.wav || $(MAKE) fixtures
 	./$(HARNESS) test
 	./$(REGRESSION)
@@ -187,8 +187,12 @@ test-capture: bundle
 	python3 scripts/test_capture.py
 
 .PHONY: test-permissions
+.PHONY: test-permission-states
+test-permission-states:
+	bash tests/permission_states.sh
+
 test-permissions: bundle
-	@sh scripts/test_permissions.sh
+	@bash scripts/test_permissions.sh
 
 .PHONY: test-translation
 bin/ascolto-translation-test: src/macos/translation.c tests/translation.c include/ascolto/translation.h
@@ -196,7 +200,13 @@ bin/ascolto-translation-test: src/macos/translation.c tests/translation.c includ
 	$(CC) -std=c11 -Wall -Wextra -O2 -Iinclude src/macos/translation.c tests/translation.c -o $@
 
 test-translation: $(TRANSLATE_HELPER) bin/ascolto-translation-test
-	./bin/ascolto-translation-test $(TRANSLATE_HELPER)
+	@ASCOLTO_TEST_TRANSLATION_PACK=installed ./bin/ascolto-translation-test tests/translation_helper_fixture.py
+	@rc=0; ASCOLTO_TEST_TRANSLATION_PACK=supported ./bin/ascolto-translation-test tests/translation_helper_fixture.py || rc=$$?; test $$rc -eq 77
+ifneq ($(TRANSLATE_HELPER),)
+	@./bin/ascolto-translation-test $(TRANSLATE_HELPER) || test $$? -eq 77
+else
+	@echo "SKIP Apple Translation integration: the build has no translation helper"
+endif
 
 .PHONY: test-live-translation
 bin/ascolto-live-translation-test: src/live_translation.c src/audio_processing.c tests/live_translation.c include/ascolto/live_translation.h
@@ -212,7 +222,7 @@ bin/ascolto-live-runtime-test: tests/live_runtime.c $(call objects,$(SESSION_SRC
 	$(CC) $(OBJCFLAGS) -c tests/live_runtime.c -o build/macos/tests/live_runtime.o
 	$(CC) -Iinclude $(call objects,$(SESSION_SRCS)) $(call objects,$(CAPTURE_SRCS)) src/wav_audio.c build/macos/tests/live_runtime.o $(LDFLAGS) -o $@
 
-test-live-runtime: bin/ascolto-live-runtime-test models/whistle.cact $(TRANSLATE_HELPER) tests/fixtures/english_sample.wav
+test-live-runtime: bin/ascolto-live-runtime-test models/whistle.cact tests/fixtures/english_sample.wav
 	./bin/ascolto-live-runtime-test
 
 # Real-time replay of a dual-channel call through the live runtime; not part of
@@ -236,8 +246,9 @@ probe: build
 	./$(HARNESS) probe-engine
 
 # Distribution image: `make dmg` assembles the bundle first, then packages it.
+.PHONY: dmg
 dmg: bundle
-	@sh scripts/make_dmg.sh $(APP_BUNDLE) dist
+	@sh scripts/make_dmg.sh $(APP_BUNDLE) dist "$(CODESIGN_IDENTITY)"
 
 run: bundle
 	open $(APP_BUNDLE)
@@ -254,7 +265,7 @@ test-player: bin/ascolto-player-test
 	./bin/ascolto-player-test
 
 .PHONY: test-settings
-bin/ascolto-settings-test: src/macos/activity.m src/macos/activity.h src/local_stt.c src/local_stt_manifest.inc include/ascolto/local_stt.h src/macos/settings.m src/macos/settings_pages.inc src/macos/settings.h src/macos/theme.m src/macos/theme.h src/macos/strings.m src/macos/strings.h src/macos/history.m src/macos/history.h src/macos/calls.m src/macos/calls.h src/macos/live_text.m src/macos/live_panel.h src/macos/player.m src/macos/player.h src/macos/onboarding.m src/macos/onboarding.h src/ai_settings.c src/storage.c src/database.c src/database_schema.inc src/filesystem.c src/macos/retranscribe.c src/deferred_store.c src/live_translation.c include/ascolto/live_translation.h src/diagnostics.c tests/settings_macos.m
+bin/ascolto-settings-test: src/macos/activity.m src/macos/activity.h src/local_stt.c src/local_stt_manifest.inc include/ascolto/local_stt.h src/macos/settings.m src/macos/settings_pages.inc src/macos/settings.h src/macos/theme.m src/macos/theme.h src/macos/strings.m src/macos/strings.h src/macos/history.m src/macos/history.h src/macos/calls.m src/macos/calls.h src/macos/live_text.m src/macos/live_panel.h src/macos/player.m src/macos/player.h src/macos/onboarding.m src/macos/onboarding.h src/ai_settings.c src/storage.c src/database.c src/database_schema.inc src/filesystem.c src/macos/retranscribe.c src/deferred_store.c src/live_translation.c include/ascolto/live_translation.h src/diagnostics.c tests/settings_macos.m src/audio_processing.c include/ascolto/audio_processing.h
 	@mkdir -p bin
 	$(CC) $(OBJCFLAGS) src/macos/activity.m src/macos/settings.m src/macos/theme.m src/macos/strings.m src/macos/history.m src/macos/calls.m src/macos/image_capture.m src/macos/live_text.m src/macos/player.m src/macos/onboarding.m src/local_stt.c src/ai_settings.c src/storage.c src/database.c src/filesystem.c src/macos/retranscribe.c src/deferred_store.c src/live_translation.c src/audio_processing.c src/diagnostics.c tests/settings_macos.m -lcurl -lsqlite3 -lpthread -framework Quartz -framework UniformTypeIdentifiers -framework UserNotifications -framework Cocoa -framework AudioToolbox -framework CoreFoundation -framework AVFoundation -o $@
 
@@ -270,7 +281,7 @@ bin/ascolto-app-icon-test: tests/app_icon_macos.m src/macos/app_icon.h
 test-app-icon: bundle bin/ascolto-app-icon-test
 	./bin/ascolto-app-icon-test "$(abspath $(APP_BUNDLE))" build/app-icon-runtime.png
 
-bin/ascolto-activity-test: src/macos/player.m src/macos/onboarding.m src/macos/settings.m src/macos/settings_pages.inc src/macos/settings.h src/macos/theme.m src/macos/theme.h src/macos/strings.m src/macos/strings.h src/macos/history.m src/macos/history.h src/macos/calls.m src/macos/calls.h src/macos/live_text.m src/macos/live_panel.h src/local_stt.c src/macos/activity.m src/macos/activity.h tests/activity_macos.m src/ai_settings.c src/storage.c src/database.c src/filesystem.c src/live_translation.c include/ascolto/live_translation.h src/diagnostics.c
+bin/ascolto-activity-test: src/macos/player.m src/macos/onboarding.m src/macos/settings.m src/macos/settings_pages.inc src/macos/settings.h src/macos/theme.m src/macos/theme.h src/macos/strings.m src/macos/strings.h src/macos/history.m src/macos/history.h src/macos/calls.m src/macos/calls.h src/macos/live_text.m src/macos/live_panel.h src/local_stt.c src/macos/activity.m src/macos/activity.h tests/activity_macos.m src/ai_settings.c src/storage.c src/database.c src/filesystem.c src/live_translation.c include/ascolto/live_translation.h src/diagnostics.c src/audio_processing.c include/ascolto/audio_processing.h src/macos/player.h src/macos/onboarding.h
 	@mkdir -p bin
 	$(CC) $(OBJCFLAGS) src/macos/settings.m src/macos/theme.m src/macos/strings.m src/macos/history.m src/macos/calls.m src/macos/image_capture.m src/macos/live_text.m src/macos/player.m src/macos/onboarding.m src/local_stt.c src/macos/activity.m src/ai_settings.c src/storage.c src/database.c src/filesystem.c src/live_translation.c src/audio_processing.c src/diagnostics.c tests/activity_macos.m -lcurl -lsqlite3 -lpthread -framework Quartz -framework UniformTypeIdentifiers -framework UserNotifications -framework Cocoa -framework AVFoundation -o $@
 

@@ -11,7 +11,9 @@ and the boundaries between the two implementations.
 
 ## Requirements
 
-- Apple Silicon Mac with an SDK and runtime supporting CoreAudio process taps.
+- Apple Silicon Mac with macOS 26 or later for the distributed app. The pinned
+  Whistle SDK declares macOS 26.0 as its deployment target. Building the native
+  app from source requires an SDK with Core Audio process taps.
 - Xcode Command Line Tools (`clang`, `make`, and `codesign`).
 - `ffmpeg` available in `/opt/homebrew/bin`, `/usr/local/bin`, or `PATH`.
 - Microphone and system audio capture permissions; Accessibility and Calendar
@@ -124,7 +126,7 @@ backup and SQLite snapshot before copying files, verifies file hashes, updates
 artifact paths without changing session/utterance IDs, and only then removes old
 copies. Missing transcripts are reported and left untouched. The backup remains.
 
-Prepare the Python runtime before packaging:
+Prepare the development bundle and run its worker tests:
 
 ```sh
 make recap-deps
@@ -134,10 +136,11 @@ make test-ai test-recap test-integration test-settings
 
 The app includes the workers, schema and prepared virtual environment under
 `Contents/Resources`. It resolves them relative to its executable, including
-when launched with `/` as its working directory. This local bundle still uses
-the host Python installation referenced by the virtual environment; it is not a
-standalone redistributable Python distribution. Bootstrap uses only Python's
-standard library. Provider features require the packaged dependencies.
+when launched with `/` as its working directory. The development bundle uses
+the host Python installation referenced by its virtual environment. For
+distribution, run `make dmg`. The disk image includes a standalone Apple
+Silicon CPython and the worker dependencies, so recipients can use the
+installed app without a separate Python installation.
 
 ## Legacy cloud recap and TTS
 
