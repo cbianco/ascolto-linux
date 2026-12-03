@@ -265,7 +265,9 @@ versions to the Trash and then removes the call; the call being recorded has no
 trash action at all. Both writes run on the history queue through
 `ascolto_storage_session_title` and `ascolto_storage_session_delete`.
 Dettagli lists participants, the transcription model and only the files that
-exist on disk, so a deleted artifact never appears. The transcript tab renders
+exist on disk, so a deleted artifact never appears. Each file name is a link
+in the accent colour with its full path as the tooltip; a click opens it in its
+default app. The transcript tab renders
 the committed turns in time order, each with a speaker avatar, name and start
 time; a speaker keeps one pastel colour across turns and the Dettagli column.
 Archives without committed rows still show their saved Markdown. A call

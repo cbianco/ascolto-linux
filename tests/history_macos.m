@@ -848,6 +848,60 @@ static void test_transcript_versions(void) {
   window.contentViewController = nil;
 }
 
+/* The Details card lists each saved file as a link that opens it. */
+static void test_detail_file_links(void) {
+  [NSApplication sharedApplication];
+  char directory[] = "/tmp/ascolto-file-links-XXXXXX";
+  assert(mkdtemp(directory));
+  char config[600];
+  snprintf(config, sizeof(config), "%s/config.json", directory);
+  ascolto_db_t *store = NULL;
+  assert(!ascolto_storage_open(config, &store));
+  ascolto_db_close(store);
+  NSString *folder = [@(directory) stringByAppendingPathComponent:@"linked-call"];
+  assert([NSFileManager.defaultManager createDirectoryAtPath:folder
+          withIntermediateDirectories:YES attributes:nil error:NULL]);
+  NSString *transcript = [folder stringByAppendingPathComponent:@"transcript.md"];
+  NSString *recap = [folder stringByAppendingPathComponent:@"recap.md"];
+  write_text(transcript.fileSystemRepresentation, "# Linked\n");
+  write_text(recap.fileSystemRepresentation, "# Recap\n");
+  sqlite3 *db = open_database(directory);
+  int64_t now = ascolto_db_now_ms();
+  int64_t call = insert_session(db, "Linked call", now - 3600000, now - 60000, NULL);
+  insert_utterance(db, call, insert_speaker(db, call, "SPEAKER_1"), 0, 1000, "Testo");
+  insert_artifact(db, call, "transcript_md", transcript.fileSystemRepresentation, "ready");
+  insert_artifact(db, call, "recap_md", recap.fileSystemRepresentation, "ready");
+  sqlite3_close(db);
+
+  AscoltoCallsViewController *calls = [AscoltoCallsViewController new];
+  NSString *configPath = @(config);
+  calls.snapshot = ^NSDictionary * { return @{@"configPath": configPath}; };
+  __block NSString *opened = nil;
+  calls.openPath = ^(NSString *path) { opened = path; };
+  NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1080, 720)
+      styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+  window.contentViewController = calls;
+  [calls reload];
+  pump_run_loop(0.4);
+  [calls openSession:call];
+  pump_run_loop(0.4);
+  NSView *container = [calls valueForKey:@"detailContainer"];
+  NSMutableArray<NSView *> *links = [NSMutableArray array];
+  collect_views_with_identifier(container, @"detailFile", links);
+  assert(links.count == 2);
+  NSButton *first = (NSButton *)links[0];
+  NSButton *second = (NSButton *)links[1];
+  assert([first isKindOfClass:NSButton.class] && [second isKindOfClass:NSButton.class]);
+  assert([first.title isEqual:@"transcript.md"] && [first.toolTip isEqual:transcript]);
+  assert([second.title isEqual:@"recap.md"] && [second.toolTip isEqual:recap]);
+  [second performClick:nil];
+  assert([opened isEqual:recap]);
+  [first performClick:nil];
+  assert([opened isEqual:transcript]);
+  window.contentViewController = nil;
+  printf("Detail file links passed\n");
+}
+
 static void write_detail_preview(AscoltoSettingsWindow *mainWindow, NSWindow *window,
                                  NSString *name, NSString *previews) {
   [mainWindow layoutSharedWindow];
@@ -4890,6 +4944,7 @@ int main(int argc, const char **argv) {
                                                     error:NULL];
     test_call_readiness();
     test_transcript_versions();
+    test_detail_file_links();
     puts("Transcript versions: a retranscribed call opens on its newest completed "
          "version and the menu switches back to the first transcription PASS");
     puts("Call readiness: the card reads In attesa di trascrizione, Trascrizione 42% and "

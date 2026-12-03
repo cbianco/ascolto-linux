@@ -11,6 +11,16 @@
 /* Top-left origin so the list starts at the top of the scroll area. */
 @interface AscoltoCallsDocument : NSView
 @end
+/* A borderless button that reads as a link: the pointer becomes a hand. */
+@interface AscoltoFileLink : NSButton
+@end
+
+@implementation AscoltoFileLink
+- (void)resetCursorRects {
+    [self addCursorRect:self.bounds cursor:NSCursor.pointingHandCursor];
+}
+@end
+
 @implementation AscoltoCallsDocument
 - (BOOL)isFlipped { return YES; }
 @end
@@ -3064,19 +3074,48 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     return identifier;
 }
 
+/* Full paths of the call's saved files, one per file name, in reading order. */
 - (NSArray<NSString*>*)existingFilesFor:(AscoltoCallRecord*)call {
-    NSMutableArray<NSString*>* names = [NSMutableArray array];
+    NSMutableArray<NSString*>* paths = [NSMutableArray array];
+    NSMutableSet<NSString*>* names = [NSMutableSet set];
     /* The history queue already checked which files are readable. */
     NSDictionary<NSString*, NSString*>* artifacts = self.detail.readableArtifacts ?: @{};
-    for (NSString* kind in @[@"audio_m4a", @"audio_mic_flac", @"audio_sys_flac", @"transcript_md", @"recap_md"]) {
-        NSString* path = artifacts[kind];
-        if (!path.length) continue;
+    NSMutableArray<NSString*>* candidates = [NSMutableArray array];
+    for (NSString* kind in @[@"audio_m4a", @"audio_mic_flac", @"audio_sys_flac", @"transcript_md", @"recap_md"])
+        if (artifacts[kind].length) [candidates addObject:artifacts[kind]];
+    if (ascolto_file_exists(call.translationPath)) [candidates addObject:call.translationPath];
+    for (NSString* path in candidates) {
         NSString* name = path.lastPathComponent;
-        if (name.length && ![names containsObject:name]) [names addObject:name];
+        if (!name.length || [names containsObject:name]) continue;
+        [names addObject:name];
+        [paths addObject:path];
     }
-    if (ascolto_file_exists(call.translationPath) && ![names containsObject:call.translationPath.lastPathComponent])
-        [names addObject:call.translationPath.lastPathComponent];
-    return names;
+    return paths;
+}
+
+/* A saved file shown as a link: the name in the accent colour, the full path
+ * as its tooltip, and a click opens it in its default app. */
+- (NSButton*)detailFileLink:(NSString*)path {
+    NSButton* link = [AscoltoFileLink buttonWithTitle:path.lastPathComponent target:self action:@selector(openDetailFile:)];
+    link.identifier = @"detailFile";
+    link.bordered = NO;
+    link.focusRingType = NSFocusRingTypeNone;
+    link.alignment = NSTextAlignmentLeft;
+    link.toolTip = path;
+    link.accessibilityHelp = path;
+    link.cell.representedObject = path;
+    link.cell.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    link.attributedTitle = [[NSAttributedString alloc] initWithString:path.lastPathComponent attributes:@{
+        NSFontAttributeName: [AscoltoTheme bodyFont],
+        NSForegroundColorAttributeName: AscoltoTheme.accent,
+    }];
+    [link setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    return link;
+}
+
+- (void)openDetailFile:(NSButton*)sender {
+    NSString* path = sender.cell.representedObject;
+    if ([path isKindOfClass:NSString.class] && path.length && self.openPath) self.openPath(path);
 }
 
 - (NSView*)avatarForName:(NSString*)name index:(NSInteger)index {
@@ -3202,7 +3241,10 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     }
     for (NSUInteger index = 0; index < files.count; index++) {
         [stack setCustomSpacing:index ? 5 : 6 afterView:previous];
-        previous = [self detailLabel:files[index] toStack:stack font:[AscoltoTheme bodyFont] color:AscoltoTheme.ink];
+        NSButton* link = [self detailFileLink:files[index]];
+        [stack addArrangedSubview:link];
+        [link.widthAnchor constraintLessThanOrEqualToAnchor:stack.widthAnchor].active = YES;
+        previous = link;
     }
     return card;
 }
