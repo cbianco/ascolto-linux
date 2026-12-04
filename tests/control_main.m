@@ -1,6 +1,9 @@
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
 #include "ascolto/macos_control.h"
+#include "ascolto/retranscribe.h"
+#include "ascolto/deferred_store.h"
+#import "../src/macos/player.h"
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -29,6 +32,98 @@ static NSDictionary *query(const char *path, const char *command) {
     while ((count = read(client, bytes, sizeof(bytes))) > 0) [data appendBytes:bytes length:(NSUInteger)count];
     close(client);
     return [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+}
+
+/* Recover real AAC streams from an asymmetric capture and open both with the playback decoder. */
+static void recover_channels(ascolto_config_t *config, NSString *folder, int micFrames, int sysFrames, BOOL checkCommand) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *audio = [folder stringByAppendingPathComponent:@"Audio"];
+    NSString *data = [folder stringByAppendingPathComponent:@"Data"];
+    for (NSString *dir in @[audio, data])
+        assert([fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL]);
+    NSString *md = [folder stringByAppendingPathComponent:@"transcript.md"];
+    NSString *jsonl = [data stringByAppendingPathComponent:@"transcript.jsonl"];
+    assert([@"Synthetic transcript" writeToFile:md atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+    NSString *archive = [audio stringByAppendingPathComponent:@"recording.m4a"];
+    ascolto_db_session_t call = {.started_at_ms=ascolto_db_now_ms(), .capture_backend="coreaudio"};
+    int64_t session = 0;
+    assert(!ascolto_storage_session(config->config_path, &call, md.fileSystemRepresentation, jsonl.fileSystemRepresentation, &session));
+    assert(!ascolto_storage_artifact(config->config_path, session, "audio_m4a", archive.fileSystemRepresentation, "pending"));
+    NSArray *raw = @[[audio stringByAppendingPathComponent:@".mic.f32"], [audio stringByAppendingPathComponent:@".sys.f32"]];
+    int frames[] = {micFrames, sysFrames};
+    for (int ch = 0; ch < 2; ch++) {
+        FILE *out = fopen([raw[ch] fileSystemRepresentation], "wb"); assert(out);
+        for (int i = 0; i < frames[ch]; i++) {
+            float sample = .2f * sinf(2 * M_PI * 440 * i / 16000);
+            assert(fwrite(&sample, sizeof(sample), 1, out) == 1);
+        }
+        assert(!fclose(out));
+    }
+    assert(!ascolto_archive_finalize(config, [raw[0] fileSystemRepresentation], [raw[1] fileSystemRepresentation],
+                                     archive.fileSystemRepresentation, md.fileSystemRepresentation));
+    ascolto_archive_wait();
+    for (NSString *path in raw) assert(![fm fileExistsAtPath:path]);
+    NSArray *names = @[@"microphone.m4a", @"call.m4a"];
+    for (int ch = 0; ch < 2; ch++) {
+        NSURL *url = [NSURL fileURLWithPath:[audio stringByAppendingPathComponent:names[ch]]];
+        AVAudioFile *file = [[AVAudioFile alloc] initForReading:url error:NULL];
+        assert(file.length == 16000 && file.processingFormat.channelCount == 1);
+        AVAudioPCMBuffer *pcm = [[AVAudioPCMBuffer alloc] initWithPCMFormat:file.processingFormat frameCapacity:16000];
+        assert([file readIntoBuffer:pcm error:NULL] && pcm.frameLength == 16000);
+        double energy = 0;
+        for (int i = 12000; i < 16000; i++) energy += pow(pcm.floatChannelData[0][i], 2);
+        if (frames[ch] == 16000) assert(energy > 10);
+        else assert(energy < .001);
+    }
+    ascolto_db_t *store = NULL;
+    assert(!ascolto_storage_open(config->config_path, &store));
+    sqlite3_stmt *rows = NULL;
+    assert(!sqlite3_prepare_v2(ascolto_db_sqlite(store),
+        "SELECT count(*),sum(state='ready') FROM artifacts WHERE session_id=? AND kind LIKE 'audio_%'", -1, &rows, NULL));
+    sqlite3_bind_int64(rows, 1, session);
+    assert(sqlite3_step(rows) == SQLITE_ROW && sqlite3_column_int(rows, 0) == 2 && sqlite3_column_int(rows, 1) == 2);
+    sqlite3_finalize(rows); ascolto_db_close(store);
+    NSArray *paths = @[[audio stringByAppendingPathComponent:names[0]], [audio stringByAppendingPathComponent:names[1]]];
+    assert([AscoltoCallPlayer renderPaths:paths from:.5 frames:4000].frameLength == 4000);
+    assert(!ascolto_storage_state(config->config_path, session, "completed", NULL));
+    ascolto_local_models_snapshot_t catalog = {0};
+    snprintf(catalog.models[0].id, sizeof(catalog.models[0].id), "whistle");
+    catalog.models[0].state = ASCOLTO_MODEL_INCLUDED;
+    int64_t jobID = 0;
+    char error[80] = "";
+    assert(!ascolto_retranscribe_enqueue(config->config_path, &catalog, session, "whistle", "it",
+                                         NULL, NULL, &jobID, error, sizeof(error)));
+    ascolto_deferred_store_t *queue = NULL;
+    ascolto_deferred_job_t job = {0};
+    assert(!ascolto_deferred_store_open(config->config_path, &queue));
+    assert(!ascolto_deferred_get(queue, jobID, &job) && job.sample_count == 16000);
+    ascolto_deferred_job_clear(&job);
+    ascolto_deferred_store_close(queue);
+    if (!checkCommand) return;
+    for (int old = 0; old <= 1; old++) {
+        if (old) {
+            /* Convert the fixture to the pre-upgrade layout using a genuine stereo encode. */
+            NSTask *task = [NSTask new]; task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/env"];
+            task.arguments = @[@"ffmpeg", @"-nostdin", @"-v", @"error", @"-i", [audio stringByAppendingPathComponent:names[0]],
+                               @"-ac", @"2", archive];
+            assert([task launchAndReturnError:NULL]); [task waitUntilExit]; assert(task.terminationStatus == 0);
+            for (NSString *name in names) assert([fm removeItemAtPath:[audio stringByAppendingPathComponent:name] error:NULL]);
+        }
+        NSString *work = [audio stringByAppendingPathComponent:@"recording_recap"];
+        NSString *source = [work stringByAppendingPathComponent:@"source.json"];
+        NSString *command = [NSString stringWithFormat:@"PREPARE_RECAP %@\n", md];
+        assert([query(config->control_socket, command.UTF8String)[@"ok"] boolValue]);
+        for (int i = 0; i < 500 && ![fm fileExistsAtPath:source]; i++) usleep(10000);
+        NSData *bytes = [NSData dataWithContentsOfFile:source]; assert(bytes);
+        NSDictionary *manifest = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:NULL];
+        assert(old ? manifest[@"archive"] != nil : [manifest[@"channels"] count] == 2);
+        for (NSString *flac in @[@"mic.flac", @"sys.flac"]) {
+            NSURL *url = [NSURL fileURLWithPath:[work stringByAppendingPathComponent:flac]];
+            AVAudioFile *file = [[AVAudioFile alloc] initForReading:url error:NULL];
+            assert(file.length >= 16000 && file.processingFormat.channelCount == 1);
+        }
+        assert([fm removeItemAtPath:source error:NULL]);
+    }
 }
 
 int main(void) {
@@ -131,6 +226,13 @@ int main(void) {
                 [query(config.control_socket, "LOCAL_QUEUE_RETRY 9junk\n")[@"ok"] boolValue]) failures++;
             ascolto_deferred_stop(app->deferred_worker);
             app->deferred_worker = NULL;
+        }
+        snprintf(app->config.recap_python, sizeof(app->config.recap_python), "python3");
+        ascolto_live_app_publish_snapshot(app);
+        int lengths[][2] = {{0, 16000}, {8000, 16000}, {16000, 0}, {16000, 8000}};
+        for (int i = 0; i < 4; i++) {
+            NSString *folder = [@(directory) stringByAppendingPathComponent:[NSString stringWithFormat:@"Recovered-%d", i]];
+            recover_channels(&config, folder, lengths[i][0], lengths[i][1], i == 3);
         }
         ascolto_control_stop(control);
         if (!access(config.control_socket, F_OK)) failures++;

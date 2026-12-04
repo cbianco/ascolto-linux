@@ -12,7 +12,15 @@ import tempfile
 root = Path(__file__).resolve().parent.parent
 app = root / "bin/Ascolto.app/Contents/MacOS/Ascolto"
 
-with tempfile.TemporaryDirectory(prefix="ascolto-capture-") as directory:
+def verified_system_peak(diagnostics):
+    measurements = re.findall(r"SYS capture final peak=([0-9.]+) samples=(\d+)", diagnostics)
+    peaks = [float(peak) for peak, frames in measurements if int(frames) > 0]
+    if not peaks or max(peaks) < 0.05:
+        raise SystemExit(f"System tap recorded no system audio: {peaks}")
+    return max(peaks)
+
+
+def run(directory):
     # A stored legacy call audio device (any non-zero AudioDeviceID, here an
     # arbitrary input id) once made SYS record an input instead of the tap.
     for name, delay, inventory_delay, permission_delay, rounds, tap_subdevice, stored_sys in (
@@ -89,28 +97,24 @@ with tempfile.TemporaryDirectory(prefix="ascolto-capture-") as directory:
             diagnostics = (case_directory / "diagnostics.log").read_text()
             if "Capture waiting for permission test delay" not in diagnostics or "HAL begin" in diagnostics:
                 raise SystemExit("Hardware capture must remain closed during permission wait")
-        if tap_subdevice:
+        if plays_system_sound:
             diagnostics = (case_directory / "diagnostics.log").read_text()
+            peak = verified_system_peak(diagnostics)
+            print(f"[{name}] system tap peak max={peak:.5f}")
             layout = [line for line in diagnostics.splitlines() if "sys tap layout" in line]
             if not layout:
                 raise SystemExit("Missing system tap layout diagnostics")
-            if " tap_buffer=1 " not in layout[-1]:
+            if tap_subdevice and " tap_buffer=1 " not in layout[-1]:
                 raise SystemExit(f"Tap buffer does not follow the sub-device inputs: {layout[-1]}")
-            peaks = [float(value) for value in re.findall(r"sys tap peak=([0-9.]+)", diagnostics)]
-            # The tap plays a system sound; the sub-device microphone only hears it faintly.
-            if not peaks or max(peaks) < 0.05:
-                raise SystemExit(f"System tap recorded no system audio: {peaks}")
-            print(f"[{name}] system tap peak max={max(peaks):.5f}")
             print(f"[{name}] {layout[-1]}")
         if stored_sys:
-            diagnostics = (case_directory / "diagnostics.log").read_text()
-            if "sys tap layout" not in diagnostics:
-                raise SystemExit("A stored call audio device bypassed the system tap")
-            peaks = [float(value) for value in re.findall(r"sys tap peak=([0-9.]+)", diagnostics)]
-            if not peaks or max(peaks) < 0.05:
-                raise SystemExit(f"System tap recorded no system audio: {peaks}")
             with sqlite3.connect(case_directory / "ascolto.sqlite3") as database:
                 stored = database.execute("SELECT sys_device_ref FROM app_settings").fetchone()[0]
             if stored != "default":
                 raise SystemExit(f"Stored call audio device was not reset: {stored}")
-            print(f"[{name}] system tap peak max={max(peaks):.5f}, sys_device_ref={stored}")
+            print(f"[{name}] sys_device_ref={stored}")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="ascolto-capture-") as directory:
+        run(directory)

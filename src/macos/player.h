@@ -36,7 +36,7 @@
 - (void)skipBy:(NSTimeInterval)seconds;
 /* Releases the output and the timer; the position stays where it was. */
 - (void)stop;
-/* Renders the first frames of the same playback graph offline, at the output's
+/* Renders frames of the same playback graph offline, at the output's
  * stereo format, without an audio device: tests check what each ear hears. */
-+ (AVAudioPCMBuffer*)renderPaths:(NSArray<NSString*>*)paths frames:(uint32_t)frames;
++ (AVAudioPCMBuffer*)renderPaths:(NSArray<NSString*>*)paths from:(NSTimeInterval)seconds frames:(uint32_t)frames;
 @end

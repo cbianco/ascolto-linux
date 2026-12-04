@@ -13,6 +13,7 @@ from ascolto_diagnostics import cancel_job, snapshot
 from ascolto_runtime import archive_status, handle_request, reconcile_jobs, _session
 from ascolto_job_diagnostics import JobDiagnostics, DiagnosticStorageError, read_diagnostics, diagnostic_path
 from ascolto_database import Database
+from test_capture import verified_system_peak
 import test_integration as fixtures
 
 
@@ -120,6 +121,23 @@ class DiagnosticsTests(unittest.TestCase):
             (self.folder/'call.wav').chmod(0o600)
             (self.folder/'call.wav').unlink()
             self.assertFalse(snapshot(db, self.config)['calls'][0]['local_transcription']['can_retranscribe'])
+
+            mic, sys = self.folder/'microphone.m4a', self.folder/'call.m4a'
+            db.register_artifact(original, 'audio_mic_flac', str(mic))
+            db.register_artifact(original, 'audio_sys_flac', str(sys))
+            mic.touch()
+            self.assertFalse(snapshot(db, self.config)['calls'][0]['local_transcription']['can_retranscribe'])
+            sys.touch()
+            self.assertTrue(snapshot(db, self.config)['calls'][0]['local_transcription']['can_retranscribe'])
+            mic.unlink()
+            self.assertFalse(snapshot(db, self.config)['calls'][0]['local_transcription']['can_retranscribe'])
+
+    def test_short_capture_uses_drained_peak(self):
+        self.assertEqual(verified_system_peak('SYS capture final peak=0.34200 samples=64000'), .342)
+        for log in ('SYS capture peak=0.34200', 'SYS capture final peak=0.00000 samples=64000',
+                    'SYS capture final peak=0.34200 samples=0'):
+            with self.assertRaises(SystemExit):
+                verified_system_peak(log)
 
     def test_missing_historical_model_and_language_remain_unknown(self):
         original = self.session()

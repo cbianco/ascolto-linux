@@ -299,10 +299,26 @@ int main(void) {
         CHECK(fabs(right[0] + .5) < 1e-6 && fabs(right[11999] + .5) < 1e-6 && right[12000] == 0 && right[15999] == 0);
         CHECK(!fclose(mic)); CHECK(!fclose(sys));
         CHECK(versions(channels_call) == 1); ascolto_deferred_job_clear(&job);
+        CHECK(!ascolto_deferred_cancel(store, id));
         /* A call whose call side is missing has nothing reliable to decode. */
         CHECK(!unlink(sys_audio));
         CHECK(ascolto_retranscribe_enqueue(config, &catalog, channels, "whistle", "it", NULL, NULL, &id, error, sizeof(error)) != SQLITE_OK);
         CHECK(versions(channels_call) == 1);
+        char fallback[1300];
+        snprintf(fallback, sizeof(fallback), "%s/legacy.wav", channel_audio);
+        wav(fallback, 2, 16000);
+        side.kind = "audio_m4a"; side.path = fallback;
+        CHECK(!ascolto_db_artifact_put(database, &side));
+        for (unsigned attempt = 0; attempt < 4; attempt++) {
+            const char *missing = attempt < 2 ? sys_audio : mic_audio;
+            channel_wav(mic_audio, 4096, 16000); channel_wav(sys_audio, 4096, 16000);
+            if (attempt % 2 == 0) CHECK(!unlink(missing));
+            else { FILE *bad = fopen(missing, "w"); CHECK(bad && fputs("invalid recording", bad) >= 0 && !fclose(bad)); }
+            CHECK(!ascolto_retranscribe_enqueue(config, &catalog, channels, "whistle", "it", NULL, NULL, &id, error, sizeof(error)));
+            CHECK(!ascolto_deferred_get(store, id, &job)); verify_channels(&job, false);
+            ascolto_deferred_job_clear(&job);
+            CHECK(!ascolto_deferred_cancel(store, id));
+        }
     }
     /* Mono archives are ambiguous; never invent channel identity. */
     char mono_call[1024], mono_audio[1200]; snprintf(mono_call, sizeof(mono_call), "%s/Mono-call", root); CHECK(!mkdir(mono_call, 0700));

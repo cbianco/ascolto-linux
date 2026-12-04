@@ -141,6 +141,7 @@ static NSString* ascolto_processing_text(AscoltoCallRecord* record) {
 static NSString* ascolto_status_text(AscoltoCallRecord* record) {
     NSString* processing = ascolto_processing_text(record);
     if (processing.length) return processing;
+    if (record.audioSaveFailed) return ASTR(@"Audio saving failed");
     if (record.recapPath.length) return record.recapProvisional ? ASTR(@"Provisional summary") : ASTR(@"Recap ready");
     if (record.translationTurns > 0) return ASTR(@"Translated");
     if (record.transcriptPath.length) return ASTR(@"Transcribed");

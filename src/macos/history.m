@@ -1,4 +1,5 @@
 #import "history.h"
+#import "ready_notifier.h"
 #import "strings.h"
 #import <sqlite3.h>
 #include <errno.h>
@@ -264,6 +265,7 @@ static NSArray<AscoltoCallTurn*>* load_cloud_turns(NSString* path, NSString** mo
  * Activity tab owns that state. */
 static void ascolto_record_processing(AscoltoCallRecord* record, NSString* job, int64_t processed,
                                       int64_t total, NSString* audio) {
+    record.audioSaveFailed = [audio isEqual:@"failed"];
     record.processingStage = @"";
     record.processingPercent = 0;
     if ([job isEqual:@"queued"]) {
@@ -384,8 +386,7 @@ static void load_calls(NSString* config, NSString* search, AscoltoCallRecord* af
             "(SELECT j.state FROM native_transcription_jobs j WHERE j.session_id=s.id),"
             "(SELECT j.processed_frames FROM native_transcription_jobs j WHERE j.session_id=s.id),"
             "(SELECT j.sample_count FROM native_transcription_jobs j WHERE j.session_id=s.id),"
-            "(SELECT CASE WHEN EXISTS(SELECT 1 FROM artifacts a WHERE a.session_id=s.id AND a.state='pending'"
-            " AND a.kind IN ('audio_m4a','audio_mic_flac','audio_sys_flac')) THEN 'pending' END) "
+            ASCOLTO_AUDIO_STATE_SQL " "
             "FROM page JOIN sessions s ON s.id=page.id ORDER BY s.started_at_ms DESC,s.id DESC";
         NSString* query = [@(terms.count ? filtered : plain) stringByAppendingString:@(sql)];
         sqlite3_stmt* statement = NULL;

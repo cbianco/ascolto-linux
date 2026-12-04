@@ -955,26 +955,31 @@ void ascolto_deferred_finalize_job(ascolto_live_app_t *app, const ascolto_deferr
     bool archived = false, has_turns = false, retranscription = false;
     sqlite3_stmt *q = NULL;
     sqlite3 *db = ascolto_db_sqlite(ascolto_deferred_store_database(store));
-    /* A ready archive in either form: both channel files (new calls) or the
-       stereo M4A a job queued before the upgrade may already have written.
-       Every ready path must still be readable. */
-    if (!rc) rc = sqlite3_prepare_v2(db, "SELECT (SELECT count(*) FROM artifacts WHERE session_id=?1 AND state='ready' AND kind IN ('audio_mic_flac','audio_sys_flac'))=2 OR EXISTS(SELECT 1 FROM artifacts WHERE session_id=?1 AND kind='audio_m4a' AND state='ready'),EXISTS(SELECT 1 FROM utterances WHERE session_id=?1),coalesce(json_extract(?2,'$.native_transcription_source_session'),0)>0,(SELECT group_concat(path,char(10)) FROM artifacts WHERE session_id=?1 AND state='ready' AND kind IN ('audio_m4a','audio_mic_flac','audio_sys_flac'))", -1, &q, NULL);
-    char ready_paths[4096] = "";
-    if (rc == SQLITE_OK) {
+    /* An upgrade can leave both representations registered. Check each whole
+       representation independently before discarding the surviving raw capture. */
+    if (!rc) rc = sqlite3_prepare_v2(db,
+        "SELECT EXISTS(SELECT 1 FROM utterances WHERE session_id=?1),"
+        "coalesce(json_extract(?2,'$.native_transcription_source_session'),0)>0,a.kind,a.path "
+        "FROM (SELECT 1) LEFT JOIN artifacts a ON a.session_id=?1 AND a.state='ready' "
+        "AND a.kind IN ('audio_m4a','audio_mic_flac','audio_sys_flac')", -1, &q, NULL);
+    if (!rc) {
         sqlite3_bind_int64(q, 1, job->session_id);
         sqlite3_bind_text(q, 2, job->metadata_json ? job->metadata_json : "{}", -1, SQLITE_STATIC);
-        if (sqlite3_step(q) == SQLITE_ROW) {
-            archived = sqlite3_column_int(q, 0); has_turns = sqlite3_column_int(q, 1); retranscription = sqlite3_column_int(q, 2);
-            const char *paths = (const char *)sqlite3_column_text(q, 3);
-            if (paths && strlen(paths) < sizeof(ready_paths)) snprintf(ready_paths, sizeof(ready_paths), "%s", paths);
-            else if (paths) archived = false;
+        bool mic = false, sys = false, stereo = false;
+        int step;
+        while ((step = sqlite3_step(q)) == SQLITE_ROW) {
+            has_turns = sqlite3_column_int(q, 0);
+            retranscription = sqlite3_column_int(q, 1);
+            const char *kind = (const char *)sqlite3_column_text(q, 2);
+            const char *path = (const char *)sqlite3_column_text(q, 3);
+            struct stat file;
+            if (!kind || !path || stat(path, &file) || !S_ISREG(file.st_mode) || access(path, R_OK)) continue;
+            if (!strcmp(kind, "audio_m4a")) stereo = true;
+            if (!strcmp(kind, "audio_mic_flac")) mic = true;
+            if (!strcmp(kind, "audio_sys_flac")) sys = true;
         }
-        else rc = -1;
-    }
-    for (char *path = ready_paths, *next; archived && *path; path = next) {
-        next = strchr(path, '\n');
-        if (next) *next++ = '\0'; else next = path + strlen(path);
-        if (access(path, R_OK)) archived = false;
+        if (step != SQLITE_DONE) rc = step;
+        archived = stereo || (mic && sys);
     }
     sqlite3_finalize(q);
     ascolto_deferred_store_close(store);

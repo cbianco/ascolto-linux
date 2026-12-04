@@ -305,6 +305,8 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"Rename speaker": @"Rinomina parlante",
             @"Waiting to transcribe": @"In attesa di trascrizione",
             @"Transcribing %ld%%": @"Trascrizione %ld%%",
+            @"Audio saving failed": @"Salvataggio audio non riuscito",
+            @"Call processing failed": @"Elaborazione della chiamata non riuscita",
             @"Compressing audio": @"Compressione audio",
             @"Transcript ready": @"Trascrizione pronta",
             @"Transcription failed": @"Trascrizione non riuscita",

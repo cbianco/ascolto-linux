@@ -17,15 +17,13 @@
 typedef struct {
     int64_t started, ended;
     char *backend, *title, *meeting, *app, *vocabulary, *metadata;
-    /* audio is the stereo archive, or the microphone file when the call keeps
-       its two channel files (audio_sys then names the call side). */
-    char *audio, *audio_sys, *transcript, *keywords;
+    char *mic, *sys, *stereo, *transcript, *keywords;
     double threshold;
 } source_t;
 
 static void source_clear(source_t *s) {
     free(s->backend); free(s->title); free(s->meeting); free(s->app);
-    free(s->vocabulary); free(s->metadata); free(s->audio); free(s->audio_sys);
+    free(s->vocabulary); free(s->metadata); free(s->mic); free(s->sys); free(s->stereo);
     free(s->transcript); free(s->keywords);
 }
 static void bind_text(sqlite3_stmt *q, int n, const char *s) {
@@ -93,13 +91,12 @@ static int load_source(ascolto_db_t *database, int64_t id, source_t *s) {
     sqlite3_stmt *q = NULL;
     int rc = sqlite3_prepare_v2(db,
         "SELECT started_at_ms,coalesce(ended_at_ms,0),capture_backend,coalesce(call_title,''),coalesce(meeting_title,''),coalesce(source_app,''),vocabulary_snapshot_json,metadata_json,"
-        "coalesce((SELECT path FROM artifacts WHERE session_id=s.id AND kind='audio_mic_flac' AND state='ready' ORDER BY id DESC LIMIT 1),"
-        " (SELECT path FROM artifacts WHERE session_id=s.id AND kind='audio_m4a' AND state='ready' ORDER BY id DESC LIMIT 1)),"
+        "(SELECT path FROM artifacts WHERE session_id=s.id AND kind='audio_mic_flac' AND state='ready' ORDER BY id DESC LIMIT 1),"
         "(SELECT path FROM artifacts WHERE session_id=s.id AND kind='transcript_md' ORDER BY id DESC LIMIT 1),"
         "coalesce((SELECT diarizer_threshold FROM native_transcription_jobs WHERE session_id=s.id ORDER BY id DESC LIMIT 1),json_extract(metadata_json,'$.diarizer_threshold')),"
         "(SELECT keywords FROM native_transcription_jobs WHERE session_id=s.id ORDER BY id DESC LIMIT 1),"
-        "CASE WHEN EXISTS(SELECT 1 FROM artifacts WHERE session_id=s.id AND kind='audio_mic_flac' AND state='ready') THEN"
-        " (SELECT path FROM artifacts WHERE session_id=s.id AND kind='audio_sys_flac' AND state='ready' ORDER BY id DESC LIMIT 1) END "
+        "(SELECT path FROM artifacts WHERE session_id=s.id AND kind='audio_sys_flac' AND state='ready' ORDER BY id DESC LIMIT 1),"
+        "(SELECT path FROM artifacts WHERE session_id=s.id AND kind='audio_m4a' AND state='ready' ORDER BY id DESC LIMIT 1) "
         "FROM sessions s WHERE id=?", -1, &q, NULL);
     if (rc) return rc;
     sqlite3_bind_int64(q, 1, id);
@@ -107,7 +104,7 @@ static int load_source(ascolto_db_t *database, int64_t id, source_t *s) {
     if (rc == SQLITE_ROW) {
         s->started = sqlite3_column_int64(q, 0); s->ended = sqlite3_column_int64(q, 1);
         char **strings[] = {&s->backend, &s->title, &s->meeting, &s->app,
-            &s->vocabulary, &s->metadata, &s->audio, &s->transcript};
+            &s->vocabulary, &s->metadata, &s->mic, &s->transcript};
         rc = SQLITE_OK;
         for (int i = 0; i < 8; i++) {
             const char *value = (const char *)sqlite3_column_text(q, i + 2);
@@ -121,7 +118,9 @@ static int load_source(ascolto_db_t *database, int64_t id, source_t *s) {
             if (!s->keywords) rc = SQLITE_NOMEM;
         }
         const char *sys = (const char *)sqlite3_column_text(q, 12);
-        if (sys) { s->audio_sys = strdup(sys); if (!s->audio_sys) rc = SQLITE_NOMEM; }
+        if (sys) { s->sys = strdup(sys); if (!s->sys) rc = SQLITE_NOMEM; }
+        const char *stereo = (const char *)sqlite3_column_text(q, 13);
+        if (stereo) { s->stereo = strdup(stereo); if (!s->stereo) rc = SQLITE_NOMEM; }
     } else if (rc == SQLITE_DONE) rc = SQLITE_NOTFOUND;
     sqlite3_finalize(q);
     if (rc) return rc;
@@ -331,7 +330,10 @@ int ascolto_retranscribe_enqueue(const char *config,
     if (rc) goto done;
     rc = load_source(database, source_id, &source);
     if (rc) goto done;
-    if (!source.audio || source.audio[0] != '/' || !source.transcript || source.transcript[0] != '/') {
+    bool pair = source.mic && source.sys && source.mic[0] == '/' && source.sys[0] == '/' &&
+        !access(source.mic, R_OK) && !access(source.sys, R_OK);
+    const char *selected = pair ? source.mic : source.stereo;
+    if (!selected || selected[0] != '/' || !source.transcript || source.transcript[0] != '/') {
         code = "source_audio_missing"; rc = SQLITE_NOTFOUND; goto done;
     }
     char call[PATH_MAX];
@@ -366,7 +368,14 @@ int ascolto_retranscribe_enqueue(const char *config,
     if (directory(audio_dir) || directory(version_data)) { rc = SQLITE_CANTOPEN; goto done; }
     int64_t samples = 0;
     code = "decode_failed";
-    rc = decode(source.audio, source.audio_sys, mic, sys, cancelled, context, &samples, &code);
+    rc = decode(selected, pair ? source.sys : NULL, mic, sys, cancelled, context, &samples, &code);
+    if (rc && pair && source.stereo && source.stereo[0] == '/' && rc != SQLITE_INTERRUPT && strcmp(code, "storage_error")) {
+        unlink(mic); unlink(sys);
+        selected = source.stereo;
+        pair = false;
+        code = "decode_failed";
+        rc = decode(selected, NULL, mic, sys, cancelled, context, &samples, &code);
+    }
     if (rc) goto done;
     code = "storage_error";
     if (sync_directory(audio_dir) || sync_directory(version_data) || sync_directory(version) ||
@@ -382,14 +391,14 @@ int ascolto_retranscribe_enqueue(const char *config,
     if (rc) goto done;
     /* Recheck the authoritative archive reference after the long decode. */
     sqlite3_stmt *q = NULL;
-    rc = sqlite3_prepare_v2(db, source.audio_sys
+    rc = sqlite3_prepare_v2(db, pair
         ? "SELECT 1 FROM artifacts a JOIN artifacts b ON b.session_id=a.session_id WHERE a.session_id=?1"
           " AND a.kind='audio_mic_flac' AND a.state='ready' AND a.path=?2"
           " AND b.kind='audio_sys_flac' AND b.state='ready' AND b.path=?3"
         : "SELECT 1 FROM artifacts WHERE session_id=?1 AND kind='audio_m4a' AND state='ready' AND path=?2", -1, &q, NULL);
     if (!rc) {
-        sqlite3_bind_int64(q, 1, source_id); bind_text(q, 2, source.audio);
-        if (source.audio_sys) bind_text(q, 3, source.audio_sys);
+        sqlite3_bind_int64(q, 1, source_id); bind_text(q, 2, selected);
+        if (pair) bind_text(q, 3, source.sys);
         rc = sqlite3_step(q) == SQLITE_ROW ? SQLITE_OK : SQLITE_NOTFOUND;
     }
     sqlite3_finalize(q);

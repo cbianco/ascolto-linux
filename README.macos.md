@@ -104,7 +104,9 @@ local speaker evidence recorded separately. ChatGPT sign-in supports text only.
 No provider or model fallback occurs.
 
 Each new call has a timestamped, title-based folder containing `transcript.md`
-and the latest final `recap.md`. `Audio/` contains `recording.m4a`; `Data/` contains
+and the latest final `recap.md`. New recordings store `Audio/microphone.m4a` and
+`Audio/call.m4a`. Earlier calls use `Audio/recording.m4a`. The player, local
+retranscription and `PREPARE_RECAP` can read either layout. `Data/` contains
 `transcript.jsonl` and the latest `recap.json`. Immutable AI attempts remain in
 `Recap-history/job-<id>/`; optional cloud transcripts use
 `Data/Transcription-history/job-<id>/`. Linux uses the same layout with separate

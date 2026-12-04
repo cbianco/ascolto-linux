@@ -1256,6 +1256,17 @@ static int archive_artifacts(const char *config, const char *transcript,
     rc = ascolto_db_begin(db);
   for (int i = 0; !rc && session && i < count; i++)
     rc = artifact(db, session, kinds[i], paths[i], state);
+  if (!rc && session && count == 2 && !strcmp(state, "ready")) {
+    sqlite3_stmt *obsolete = NULL;
+    rc = sqlite3_prepare_v2(ascolto_db_sqlite(db),
+        "DELETE FROM artifacts WHERE session_id=? AND kind='audio_m4a' AND state='pending'",
+        -1, &obsolete, NULL);
+    if (!rc) {
+      sqlite3_bind_int64(obsolete, 1, session);
+      if (sqlite3_step(obsolete) != SQLITE_DONE) rc = sqlite3_errcode(ascolto_db_sqlite(db));
+    }
+    sqlite3_finalize(obsolete);
+  }
   if (session && count > 1)
     rc = rc ? (ascolto_db_rollback(db), rc) : ascolto_db_commit(db);
   ascolto_db_close(db);

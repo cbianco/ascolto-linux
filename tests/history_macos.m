@@ -718,6 +718,21 @@ static void test_call_readiness(void) {
   settle();
   assert(posted.count == 1);
 
+  /* A completed transcript can have failed audio, or deliberately have no audio. */
+  for (int save = 0; save <= 1; ++save) {
+    int64_t session = insert_session(db, save ? "Audio failure" : "Transcript only", now - 10000, now - 5000, NULL);
+    set_job(db, session, "completed", 100, 100);
+    if (save) {
+      insert_artifact(db, session, "audio_mic_flac", "/fixture/failed-mic", "failed");
+      insert_artifact(db, session, "audio_sys_flac", "/fixture/failed-sys", "failed");
+    }
+    assert([card_meta(calls, session) containsString:@"Salvataggio audio non riuscito"] == (BOOL)save);
+    [notifier watchSession:session];
+    settle();
+    assert([posted.lastObject[0] longLongValue] == session && [posted.lastObject[2] boolValue] == (BOOL)save);
+    [posted removeLastObject];
+  }
+
   /* A failed transcription is said too, as a failure. */
   set_job(db, broken, "failed", 10, 100);
   settle();

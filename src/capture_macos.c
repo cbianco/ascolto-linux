@@ -72,6 +72,8 @@ struct ascolto_macos_capture_s {
     ascolto_capture_buffer_t* buffer;
     uint64_t capture_epoch_ns;
     bool uses_process_tap;
+    float session_sys_peak;
+    int64_t session_peak_frames;
     bool producers_stopped;
     bool session_draining;
     bool worker_busy;
@@ -147,6 +149,8 @@ static void ring_reset(ascolto_macos_capture_t* cap, bool uses_process_tap) {
     pthread_mutex_lock(&cap->ring_lock);
     ascolto_capture_buffer_reset(cap->buffer);
     cap->uses_process_tap = uses_process_tap;
+    cap->session_sys_peak = 0;
+    cap->session_peak_frames = 0;
     if (uses_process_tap) atomic_store(&tap_audio_observed, false);
     cap->capture_epoch_ns = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime());
     pthread_mutex_unlock(&cap->ring_lock);
@@ -185,7 +189,7 @@ static OSStatus sys_tap_io_proc(
 
     const float* src = (const float*)buf->mData;
     double sr = atomic_load(&tap->tap_sample_rate);
-    if (!(sr > 8000.0)) sr = 48000.0;
+    if (!(sr >= 8000.0)) sr = 48000.0;
     double ratio = sr / (double)ASCOLTO_SAMPLE_RATE;
 
     float out_16k[2048];
@@ -407,9 +411,9 @@ static int start_ca_sys_tap(ca_sys_tap_t* tap, ascolto_live_app_t* app, ascolto_
         double format_rate = atomic_load(&tap->tap_sample_rate);
         AudioDeviceID agg_device = tap->agg_device_id;
         double aggregate_rate = aggregate_nominal_rate(agg_device);
-        if (aggregate_rate > 8000.0) {
+        if (aggregate_rate >= 8000.0) {
             atomic_store(&tap->tap_sample_rate, aggregate_rate);
-        } else if (!(format_rate > 8000.0)) {
+        } else if (!(format_rate >= 8000.0)) {
             atomic_store(&tap->tap_sample_rate, 48000.0);
         }
         AudioObjectPropertyAddress rate_addr = {
@@ -421,7 +425,7 @@ static int start_ca_sys_tap(ca_sys_tap_t* tap, ascolto_live_app_t* app, ascolto_
             (void)count;
             (void)addresses;
             double rate = aggregate_nominal_rate(agg_device);
-            if (rate > 8000.0) {
+            if (rate >= 8000.0) {
                 atomic_store(&tap->tap_sample_rate, rate);
                 ascolto_diagnostic("sys tap aggregate_rate changed to %.0f", rate);
             }
@@ -671,6 +675,10 @@ static void* capture_worker_thread_fn(void* arg) {
             ascolto_live_app_feed_audio(cap->app, ASCOLTO_CHANNEL_SYS, sys_chunk, n);
             ascolto_live_app_feed_audio(cap->app, ASCOLTO_CHANNEL_MIC, mic_chunk, n);
             pthread_mutex_lock(&cap->ring_lock);
+            if (cap->capture_epoch_ns == epoch) {
+                cap->session_sys_peak = fmaxf(cap->session_sys_peak, chunk_peak);
+                cap->session_peak_frames += n;
+            }
             cap->worker_busy = false;
             pthread_cond_broadcast(&cap->ring_cond);
             pthread_mutex_unlock(&cap->ring_lock);
@@ -884,6 +892,11 @@ void ascolto_macos_capture_finish_session(ascolto_macos_capture_t* cap, uint64_t
         pthread_cond_wait(&cap->ring_cond, &cap->ring_lock);
     }
     cap->session_draining = false;
+    float peak = cap->session_sys_peak;
+    int64_t samples = cap->session_peak_frames;
+    cap->session_sys_peak = 0;
+    cap->session_peak_frames = 0;
     pthread_mutex_unlock(&cap->ring_lock);
+    ascolto_diagnostic("SYS capture final peak=%.5f samples=%lld", peak, (long long)samples);
     ascolto_diagnostic("Capture drain end duration_ms=%.0f", (CFAbsoluteTimeGetCurrent() - started) * 1000.0);
 }

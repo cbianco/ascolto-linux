@@ -17,7 +17,7 @@ static const NSTimeInterval kAscoltoPlayerTick = 0.1;
 @property (nonatomic, strong) NSArray<AVAudioPlayerNode*>* nodes;
 @property (nonatomic, strong) AVAudioUnitTimePitch* pitch;
 @property (nonatomic, assign) double sampleRate;
-@property (nonatomic, assign) AVAudioFramePosition length;
+@property (nonatomic, assign) NSTimeInterval duration;
 @end
 
 @implementation AscoltoPlaybackGraph
@@ -34,7 +34,8 @@ static const NSTimeInterval kAscoltoPlayerTick = 0.1;
     }
     graph.files = files;
     graph.sampleRate = files.firstObject.processingFormat.sampleRate;
-    for (AVAudioFile* file in files) graph.length = MAX(graph.length, file.length);
+    for (AVAudioFile* file in files)
+        graph.duration = MAX(graph.duration, file.length / file.processingFormat.sampleRate);
     AVAudioEngine* engine = [AVAudioEngine new];
     if (offline) {
         AVAudioFormat* output = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:graph.sampleRate channels:2];
@@ -62,12 +63,12 @@ static const NSTimeInterval kAscoltoPlayerTick = 0.1;
     return graph;
 }
 
-/* Every file from the same frame; the caller starts the nodes together. */
-- (void)scheduleFrom:(AVAudioFramePosition)frame {
+- (void)scheduleFrom:(NSTimeInterval)seconds {
     for (NSUInteger index = 0; index < self.nodes.count; index++) {
         AVAudioPlayerNode* node = self.nodes[index];
         AVAudioFile* file = self.files[index];
         [node stop];
+        AVAudioFramePosition frame = llround(seconds * file.processingFormat.sampleRate);
         if (frame >= file.length) continue;
         [node scheduleSegment:file startingFrame:frame frameCount:(AVAudioFrameCount)(file.length - frame)
                        atTime:nil completionHandler:nil];
@@ -84,14 +85,16 @@ static const NSTimeInterval kAscoltoPlayerTick = 0.1;
     for (AVAudioPlayerNode* node in self.nodes) [node playAtTime:start];
 }
 
-/* Frames played since the nodes started, in the files' own rate. */
-- (AVAudioFramePosition)playedFrames {
-    AVAudioPlayerNode* node = self.nodes.firstObject;
-    AVAudioTime* nodeTime = node.lastRenderTime;
-    if (!nodeTime || !node.isPlaying) return 0;
-    AVAudioTime* playerTime = [node playerTimeForNodeTime:nodeTime];
-    return playerTime ? MAX(0, playerTime.sampleTime) : 0;
+- (NSTimeInterval)elapsed {
+    NSTimeInterval elapsed = 0;
+    for (AVAudioPlayerNode* node in self.nodes) {
+        AVAudioTime* when = node.lastRenderTime;
+        AVAudioTime* played = when && node.isPlaying ? [node playerTimeForNodeTime:when] : nil;
+        if (played && played.sampleRate > 0) elapsed = MAX(elapsed, played.sampleTime / played.sampleRate);
+    }
+    return elapsed;
 }
+
 @end
 
 @interface AscoltoCallPlayer ()
@@ -120,14 +123,14 @@ static const NSTimeInterval kAscoltoPlayerTick = 0.1;
     if (!_silent && paths.count) {
         _graph = [AscoltoPlaybackGraph graphWithPaths:paths offlineFrames:0];
         if (!_graph) _failed = YES;
-        else if (_graph.sampleRate > 0) _duration = (NSTimeInterval)_graph.length / _graph.sampleRate;
+        else _duration = _graph.duration;
     }
     return self;
 }
 
 - (NSTimeInterval)position {
     if (_graph && _playing) {
-        NSTimeInterval played = (NSTimeInterval)[_graph playedFrames] / _graph.sampleRate;
+        NSTimeInterval played = [_graph elapsed];
         return MIN(_duration, _virtualPosition + played);
     }
     if (!_playing || !_silent) return _virtualPosition;
@@ -153,7 +156,7 @@ static const NSTimeInterval kAscoltoPlayerTick = 0.1;
 
 - (BOOL)restartGraphAt:(NSTimeInterval)seconds {
     _virtualPosition = MIN(MAX(0, seconds), _duration);
-    [_graph scheduleFrom:(AVAudioFramePosition)(_virtualPosition * _graph.sampleRate)];
+    [_graph scheduleFrom:_virtualPosition];
     if (!_graph.engine.isRunning) {
         NSError* error = nil;
         if (![_graph.engine startAndReturnError:&error]) return NO;
@@ -242,12 +245,12 @@ static const NSTimeInterval kAscoltoPlayerTick = 0.1;
     [_graph.engine stop];
 }
 
-+ (AVAudioPCMBuffer*)renderPaths:(NSArray<NSString*>*)paths frames:(uint32_t)frames {
++ (AVAudioPCMBuffer*)renderPaths:(NSArray<NSString*>*)paths from:(NSTimeInterval)seconds frames:(uint32_t)frames {
     AscoltoPlaybackGraph* graph = [AscoltoPlaybackGraph graphWithPaths:paths offlineFrames:frames];
     if (!graph) return nil;
     NSError* error = nil;
     if (![graph.engine startAndReturnError:&error]) return nil;
-    [graph scheduleFrom:0];
+    [graph scheduleFrom:seconds];
     [graph playNodes];
     AVAudioPCMBuffer* buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:graph.engine.manualRenderingFormat
                                                              frameCapacity:frames];

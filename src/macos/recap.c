@@ -1,6 +1,7 @@
 #include "ascolto/ai_settings.h"
 #include "ascolto/storage.h"
 #include "ascolto.h"
+#include <AudioToolbox/AudioToolbox.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <spawn.h>
@@ -108,10 +109,16 @@ int ascolto_recap_start(const ascolto_config_t *config, const char *md_path, boo
     char *suffix = strrchr(archive, '.');
     if (!suffix || strcmp(suffix, ".md")) return -1;
     snprintf(suffix, sizeof(archive) - (size_t)(suffix - archive), ".m4a");
-    if (strrchr(md_path, '/') && !strcmp(strrchr(md_path, '/') + 1, "transcript.md")) {
-        snprintf(archive, sizeof(archive), "%.*s/Audio/recording.m4a", (int)(strrchr(md_path, '/') - md_path), md_path);
+    bool can_prepare = access(archive, R_OK) == 0;
+    const char *name = strrchr(md_path, '/');
+    if (name && !strcmp(name + 1, "transcript.md")) {
+        char folder[1024], mic[1100], sys[1100];
+        if (snprintf(folder, sizeof(folder), "%.*s/Audio", (int)(name - md_path), md_path) >= (int)sizeof(folder) ||
+            snprintf(archive, sizeof(archive), "%s/recording.m4a", folder) >= (int)sizeof(archive)) return -1;
+        ascolto_archive_channel_paths(folder, mic, sys, sizeof(mic));
+        can_prepare = access(archive, R_OK) == 0 || (access(mic, R_OK) == 0 && access(sys, R_OK) == 0);
     }
-    if ((!mp3_only && access(archive, R_OK)) || ascolto_ai_worker_paths("recap.py", script, sizeof(script), interpreter, sizeof(interpreter))) return -1;
+    if ((!mp3_only && !can_prepare) || ascolto_ai_worker_paths("recap.py", script, sizeof(script), interpreter, sizeof(interpreter))) return -1;
     snprintf(log_path, sizeof(log_path), "%s", config->config_path);
     char *slash = strrchr(log_path, '/');
     if (slash) snprintf(slash + 1, sizeof(log_path) - (size_t)(slash + 1 - log_path), "recap.log");
@@ -146,14 +153,43 @@ typedef struct {
     int lock;
 } archive_job_t;
 
+static int64_t raw_frame_count(const char *path) {
+    struct stat raw;
+    if (stat(path, &raw) || !S_ISREG(raw.st_mode) || raw.st_size % sizeof(float)) return -1;
+    return raw.st_size / sizeof(float);
+}
+
+/* Check the same native decoder used by historical playback before retiring PCM. */
+static bool archive_matches(const char *path, int64_t frames) {
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, strlen(path), false);
+    ExtAudioFileRef file = NULL;
+    if (!url) return false;
+    OSStatus rc = ExtAudioFileOpenURL(url, &file);
+    CFRelease(url);
+    if (rc) return false;
+    AudioStreamBasicDescription format = {0};
+    UInt32 size = sizeof(format);
+    SInt64 length = 0;
+    rc = ExtAudioFileGetProperty(file, kExtAudioFileProperty_FileDataFormat, &size, &format);
+    size = sizeof(length);
+    bool valid = !rc && format.mChannelsPerFrame == 1 && format.mSampleRate == ASCOLTO_SAMPLE_RATE &&
+        !ExtAudioFileGetProperty(file, kExtAudioFileProperty_FileLengthFrames, &size, &length) && length == frames;
+    if (valid) {
+        AudioStreamBasicDescription pcm = {.mSampleRate = ASCOLTO_SAMPLE_RATE, .mFormatID = kAudioFormatLinearPCM,
+            .mFormatFlags = kAudioFormatFlagsNativeFloatPacked, .mBytesPerPacket = sizeof(float), .mFramesPerPacket = 1,
+            .mBytesPerFrame = sizeof(float), .mChannelsPerFrame = 1, .mBitsPerChannel = 32};
+        valid = !ExtAudioFileSetProperty(file, kExtAudioFileProperty_ClientDataFormat, sizeof(pcm), &pcm);
+        float sample;
+        AudioBufferList buffer = {.mNumberBuffers = 1, .mBuffers = {{1, sizeof(sample), &sample}}};
+        UInt32 count = 1;
+        valid = valid && !ExtAudioFileSeek(file, length - 1) && !ExtAudioFileRead(file, &count, &buffer) && count == 1;
+    }
+    ExtAudioFileDispose(file);
+    return valid;
+}
+
 static void *finalize_archive(void *argument) {
     archive_job_t *job = argument;
-    /* Each side of the call is kept as its own mono AAC file in the call's
-       Audio folder: microphone.m4a (MIC) and call.m4a (SYS). One ffmpeg pass
-       writes both from inputs of equal length, so they stay aligned to the
-       sample. 24 kbps each matches what one channel of the former 48 kbps
-       stereo archive carried. Files are published only after ffmpeg exits,
-       both or neither, so no reader sees a partial file. */
     char folder[512], channel[2][600], temporary[2][640];
     snprintf(folder, sizeof(folder), "%s", job->archive);
     char *slash = strrchr(folder, '/');
@@ -161,22 +197,25 @@ static void *finalize_archive(void *argument) {
     ascolto_archive_channel_paths(folder, channel[0], channel[1], sizeof(channel[0]));
     for (int i = 0; i < 2; i++)
         snprintf(temporary[i], sizeof(temporary[i]), "%s.partial.m4a", channel[i]);
+    int64_t mic_frames = raw_frame_count(job->mic), sys_frames = raw_frame_count(job->sys);
+    int64_t frames = mic_frames > sys_frames ? mic_frames : sys_frames;
+    char padding[64];
+    snprintf(padding, sizeof(padding), "apad=whole_len=%lld", (long long)frames);
     char *arguments[] = {"env", "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", "ffmpeg",
         "-nostdin", "-y", "-v", "error", "-f", "f32le", "-ar", "16000", "-ac", "1", "-i", job->mic,
         "-f", "f32le", "-ar", "16000", "-ac", "1", "-i", job->sys,
-        "-map", "0:a", "-c:a", "aac", "-b:a", "24k", temporary[0],
-        "-map", "1:a", "-c:a", "aac", "-b:a", "24k", temporary[1], NULL};
+        "-map", "0:a", "-af", padding, "-c:a", "aac", "-b:a", "24k", "-movie_timescale", "16000", temporary[0],
+        "-map", "1:a", "-af", padding, "-c:a", "aac", "-b:a", "24k", "-movie_timescale", "16000", temporary[1], NULL};
     pid_t pid;
-    int result = spawn_command(arguments, NULL, &pid);
+    int result = frames <= 0 || mic_frames < 0 || sys_frames < 0 ? -1 : spawn_command(arguments, NULL, &pid);
     if (!result) result = wait_command(pid);
+    for (int i = 0; !result && i < 2; i++)
+        if (!archive_matches(temporary[i], frames) || chmod(temporary[i], 0600)) result = -1;
     if (!result) result = rename(temporary[0], channel[0]);
     if (!result && (result = rename(temporary[1], channel[1]))) unlink(channel[0]);
     for (int i = 0; i < 2; i++) unlink(temporary[i]);
     if (!result) {
-        for (int i = 0; i < 2; i++) chmod(channel[i], 0600);
         result = ascolto_storage_archive_channels(job->config.config_path, job->md, channel[0], channel[1], "ready");
-        /* The retired legacy cloud recap read a stereo archive that new calls
-           no longer write; it has no entry point left to start it from here. */
         if (!result) {
             unlink(job->mic); unlink(job->sys);
             ascolto_ai_task_start(job->config.config_path, job->md, "automatic_audio");

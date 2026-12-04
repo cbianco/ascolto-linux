@@ -207,16 +207,18 @@ def _local_version(db, session, ordinal):
 def _local_transcription(db, session, children):
     versions = [_local_version(db, row, ordinal) for ordinal, row in enumerate([session, *children])]
     original = versions[0]
-    audio = any(_readable_regular(row['path']) for row in db.connection.execute(
-        "SELECT path FROM artifacts WHERE session_id=? AND kind='audio_m4a' AND state='ready'", (session['id'],)))
+    readable = {row['kind'] for row in db.connection.execute(
+        "SELECT kind,path FROM artifacts WHERE session_id=? AND state='ready' AND kind IN "
+        "('audio_m4a','audio_mic_flac','audio_sys_flac')", (session['id'],)) if _readable_regular(row['path'])}
+    audio = 'audio_m4a' in readable or {'audio_mic_flac', 'audio_sys_flac'} <= readable
     if session['state'] not in ('completed', 'failed'):
         reason = 'Wait until this call finishes saving.'
     elif original['job_id'] and original['state'] in ('recording', 'queued', 'running'):
         reason = 'Wait until the original local transcription finishes.'
     elif session['capture_backend'] != 'coreaudio':
-        reason = 'Local re-transcription requires a supported stereo M4A call archive.'
+        reason = 'Local re-transcription requires a supported macOS call archive.'
     elif not audio:
-        reason = 'The original saved M4A audio is unavailable or unreadable.'
+        reason = 'The original saved audio is unavailable or unreadable.'
     else:
         reason = ''
     return dict(can_retranscribe=not reason, reason=reason, language=original['language'], versions=versions)

@@ -28,6 +28,7 @@
 /* Work still running after capture: "queued", "transcribing" (with
  * processingPercent), "compressing" for the audio archive, or empty once the
  * call is ready or its job ended without a transcript. */
+@property (nonatomic, assign) BOOL audioSaveFailed;
 @property (nonatomic, copy) NSString* processingStage;
 @property (nonatomic, assign) NSInteger processingPercent;
 - (NSString*)durationText;

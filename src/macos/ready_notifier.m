@@ -37,8 +37,7 @@ void AscoltoLoadCallReadiness(NSString* configPath, int64_t sessionID,
         sqlite3_stmt* statement = NULL;
         const char* sql =
             "SELECT j.state,"
-            "(SELECT CASE WHEN EXISTS(SELECT 1 FROM artifacts a WHERE a.session_id=s.id AND a.state='pending'"
-            " AND a.kind IN ('audio_m4a','audio_mic_flac','audio_sys_flac')) THEN 'pending' END),"
+            ASCOLTO_AUDIO_STATE_SQL ","
             "coalesce(nullif(s.call_title,''),nullif(s.meeting_title,''),s.source_app,''),"
             "CASE WHEN json_valid(s.metadata_json) THEN"
             " json_extract(s.metadata_json,'$.native_transcription_source_session') END"
@@ -53,7 +52,7 @@ void AscoltoLoadCallReadiness(NSString* configPath, int64_t sessionID,
                 BOOL version = sqlite3_column_type(statement, 3) != SQLITE_NULL;
                 if (version || !job.length) state = @"none";
                 else if ([job isEqual:@"failed"] || [job isEqual:@"cancelled"]) state = @"failed";
-                else if ([job isEqual:@"completed"]) state = [audio isEqual:@"pending"] ? @"pending" : @"ready";
+                else if ([job isEqual:@"completed"]) state = [audio isEqual:@"disabled"] ? @"ready" : audio;
             } else if (step == SQLITE_DONE) {
                 state = @"none";
             }
@@ -178,7 +177,7 @@ void AscoltoPostReadyNotification(int64_t sessionID, NSString* title, BOOL faile
     if (!notifications_available()) return;
     UNUserNotificationCenter* center = UNUserNotificationCenter.currentNotificationCenter;
     UNMutableNotificationContent* content = [UNMutableNotificationContent new];
-    content.title = failed ? ASTR(@"Transcription failed") : ASTR(@"Transcript ready");
+    content.title = failed ? ASTR(@"Call processing failed") : ASTR(@"Transcript ready");
     content.body = title.length ? title : ASTR(@"Unknown call");
     content.userInfo = @{@"sessionID": @(sessionID)};
     /* Silent on purpose: a call may still be running when another one ends. */
