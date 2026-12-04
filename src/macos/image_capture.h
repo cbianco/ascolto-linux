@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+@class UNUserNotificationCenter;
 
 /* One image the user produced during a call: a screenshot file found by
  * Spotlight, or an image that appeared on the clipboard (written to a
@@ -57,6 +58,8 @@ void AscoltoRememberClipboardChange(NSInteger changeCount, NSDate* date);
  * are read when a call starts. started is the call's start time. */
 - (void)updateSession:(int64_t)sessionID started:(NSDate*)started paused:(BOOL)paused
           screenshots:(BOOL)screenshots clipboard:(BOOL)clipboard notify:(BOOL)notify;
+/* Effective capture and notification preferences, or nil outside a call. */
+@property (nonatomic, readonly) NSDictionary<NSString*, NSNumber*>* currentCallOptions;
 @property (nonatomic, readonly) BOOL watchingScreenshots;
 @property (nonatomic, readonly) BOOL watchingClipboard;
 @end
@@ -66,6 +69,7 @@ void AscoltoRememberClipboardChange(NSInteger changeCount, NSDate* date);
 extern NSNotificationName const AscoltoCallImagesChangedNotification;
 
 /* Posts "Screenshot aggiunto" for one added image, grouped per call; a click
- * opens the call through the ready-notification handler. */
-void AscoltoPostImageNotification(int64_t sessionID, int64_t imageID, NSString* callTitle, NSString* source,
+ * opens the call through the ready-notification handler. A nil center uses the
+ * current app bundle’s notification center. */
+void AscoltoPostImageNotification(UNUserNotificationCenter* center, int64_t sessionID, int64_t imageID, NSString* callTitle, NSString* source,
                                   NSString* path, NSDate* date);

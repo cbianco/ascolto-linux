@@ -1097,7 +1097,8 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 @property (nonatomic, weak) NSView* dropPlaceholderRow;
 @property (nonatomic, strong) id pasteMonitor;
 @property (nonatomic, strong) NSTextView* turnEditor;
-@property (nonatomic, assign) NSInteger editingTurnIndex;
+@property (nonatomic, strong) AscoltoCallTurn* editingTurn;
+@property (nonatomic, strong) AscoltoCallRecord* editingCall;
 @property (nonatomic, copy) NSArray<AscoltoTurnEdit*>* historySteps;
 @property (nonatomic, strong) AscoltoCallTurn* historyTurn;
 @property (nonatomic, strong) NSPopover* historyPopover;
@@ -1651,24 +1652,17 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 
 - (void)openSession:(int64_t)sessionID {
     if (sessionID <= 0) return;
-    for (AscoltoCallRecord* call in self.calls) {
-        if (call.sessionID != sessionID) continue;
-        self.pendingOpenSession = 0;
-        [self selectCall:call];
-        return;
-    }
     self.pendingOpenSession = sessionID;
-    [self reload];
+    AscoltoLoadCallByID([self configPath], sessionID, ^(AscoltoCallRecord* call) {
+        if (self.pendingOpenSession != sessionID) return;
+        self.pendingOpenSession = 0;
+        if (call) [self selectCall:call];
+        else if (self.revealImageSession == sessionID) self.revealImageID = 0;
+    });
 }
 
 - (void)renderCalls:(NSArray<AscoltoCallRecord*>*)calls {
     self.calls = calls;
-    if (self.pendingOpenSession > 0) {
-        int64_t pending = self.pendingOpenSession;
-        self.pendingOpenSession = 0;
-        for (AscoltoCallRecord* call in calls)
-            if (call.sessionID == pending) { [self selectCall:call]; break; }
-    }
     [self renderList];
     /* A reload after regeneration keeps the open detail on its fresh record. */
     if (!self.selected) return;
@@ -1676,7 +1670,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         if (call.sessionID != self.selected.sessionID) continue;
         self.selected = call;
         /* A background reload never pulls the title out of an edit. */
-        if (self.renaming) return;
+        if (self.renaming || self.turnEditor) return;
         [self renderDetail];
         [self loadDetailFor:call];
         return;
@@ -2069,7 +2063,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
         [stack.widthAnchor constraintEqualToAnchor:headingRow.widthAnchor].active = YES;
         NSView* previous = headingRow;
         if (owner.detail.recapStale && owner.summaryTasks[@(call.sessionID)] == nil) {
-            NSTextField* stale = [AscoltoTheme label:ASTR(@"The transcript was corrected after this summary.")
+            NSTextField* stale = [AscoltoTheme label:ASTR(@"This summary is out of date for the selected transcript.")
                                                 font:[AscoltoTheme captionFont] color:AscoltoTheme.muted];
             stale.identifier = @"recapStale";
             [stack setCustomSpacing:8 afterView:previous];
@@ -2435,6 +2429,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     AscoltoCallRecord* call = self.selected;
     if (![session isKindOfClass:NSNumber.class] || !call) return;
     if (session.longLongValue == self.detail.shownSessionID) return;
+    [self finishTurnEdit:YES];
     self.shownVersion = session.longLongValue;
     [self dismissSpeakerEditor];
     [self loadDetailFor:call];
@@ -4276,7 +4271,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
             return;
         }
         AscoltoCallRecord* call = calls[index++];
-        if ([strongSelf isRecordingCall:call]) { next(); return; }
+        if ([strongSelf isRecordingCall:call]) { [failed addObject:@(call.sessionID)]; next(); return; }
         AscoltoDeleteCall(config, call.sessionID, ^(BOOL deleted, NSArray<NSString*>* trashedPaths) {
             (void)trashedPaths;
             if (!deleted) [failed addObject:@(call.sessionID)];
@@ -4352,7 +4347,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     if (self.renaming) { self.renaming = NO; self.titleField = nil; [self renderDetail]; }
     [self dismissDeleteConfirmation];
     self.deleteTarget = call;
-    self.deleteTargets = many.count > 1 ? many : nil;
+    self.deleteTargets = many;
     NSView* host = self.view.window.contentView ?: self.view;
     AscoltoFillView* veil = [[AscoltoFillView alloc] initWithFrame:NSZeroRect];
     veil.identifier = @"deleteConfirmation";
@@ -4454,7 +4449,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     NSArray<AscoltoCallRecord*>* many = self.deleteTargets;
     AscoltoCallRecord* call = self.deleteTarget ?: self.selected;
     [self dismissDeleteConfirmation];
-    if (many.count > 1) { [self deleteCheckedCalls:many]; return; }
+    if (many.count) { [self deleteCheckedCalls:many]; return; }
     if (![self canDeleteCall:call]) return;
     NSString* config = self.snapshot ? self.snapshot()[@"configPath"] : nil;
     [self clearActionMessage];
@@ -4502,7 +4497,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
     NSUInteger generation = ++self.detailGeneration;
     AscoltoLoadCallDetailVersion(config, sessionID, self.shownVersion, ^(AscoltoCallDetail* detail) {
         AscoltoCallsViewController* strongSelf = weakSelf;
-        if (!strongSelf || strongSelf.selected.sessionID != sessionID || strongSelf.detailGeneration != generation) return;
+        if (!strongSelf || strongSelf.selected.sessionID != sessionID || strongSelf.detailGeneration != generation || strongSelf.turnEditor) return;
         strongSelf.detail = detail;
         [strongSelf renderDetail];
         [strongSelf revealPendingImage];
@@ -4510,6 +4505,9 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 }
 
 - (void)selectCall:(AscoltoCallRecord*)record {
+    self.pendingOpenSession = 0;
+    if (self.revealImageSession != record.sessionID) self.revealImageID = 0;
+    [self finishTurnEdit:YES];
     [self dismissDeleteConfirmation];
     [self dismissCloudConfirmation];
     [self dismissSpeakerEditor];
@@ -4532,6 +4530,7 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 }
 
 - (void)renderDetail {
+    [self finishTurnEdit:YES];
     [self dismissSpeakerEditor];
     [self teardownTranscript];
     self.detailPause = nil;
@@ -4602,7 +4601,11 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 - (void)regenerateSummary:(id)sender {
     (void)sender;
     AscoltoCallRecord* call = self.selected;
-    if (call) [self startProviderRequest:@{@"action": @"recap", @"session_id": @(call.sessionID)} forCall:call];
+    if (call) {
+        int64_t version = self.detail.shownSessionID ?: call.sessionID;
+        [self startProviderRequest:@{@"action": @"recap", @"session_id": @(call.sessionID),
+                                     @"source_session_id": @(version)} forCall:call];
+    }
 }
 
 - (void)startProviderRequest:(NSDictionary*)request forCall:(AscoltoCallRecord*)call {
@@ -4718,6 +4721,9 @@ static AscoltoButton* ascolto_skip_button(NSString* title, NSString* label, id t
 
 - (void)back:(id)sender {
     (void)sender;
+    self.pendingOpenSession = 0;
+    self.revealImageID = 0;
+    [self finishTurnEdit:YES];
     [self stopPlayer];
     [self teardownTranscript];
     [self dismissDeleteConfirmation];

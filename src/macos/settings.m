@@ -102,6 +102,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
 @property NSTextField* liveCorrectionNote;
 @property NSButton* liveCorrectionDownload;
 @property NSButton* saveAudio;
+@property NSMapTable<NSSwitch*, NSTextField*>* imageToggles;
 @property NSButton* connect;
 @property NSButton* useProvider;
 @property NSButton* microphonePermissionButton;
@@ -462,7 +463,7 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
     _advancedQueue = nil; _advancedActivityInset = 0;
     _localQueueNote = nil; _localQueueResume = nil; _localQueueCancel = nil;
     _transcriptionModel = nil; _audioConsent = nil; _autoTranscription = nil; _keywords = nil;
-    _notice = nil; _archiveLocation = nil; _monitoring = nil; _saveAudio = nil;
+    _notice = nil; _archiveLocation = nil; _monitoring = nil; _saveAudio = nil; _imageToggles = nil;
     _liveCorrectionSwitch = nil; _liveCorrectionNote = nil; _liveCorrectionDownload = nil;
     _microphonePermissionButton = nil; _audioPermissionButton = nil;
     _accessibilityPermissionButton = nil; _calendarPermissionButton = nil;
@@ -1486,6 +1487,14 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
     [self refreshShellBadge];
     if (_calls && [self callsCategory]) [_calls refreshSetup];
     _monitoring.state = [values[@"automatic"] boolValue]; _saveAudio.state = [values[@"saveAudio"] boolValue];
+    for (NSSwitch* toggle in _imageToggles) {
+        NSNumber* current = values[@"currentCallImages"][toggle.identifier];
+        toggle.state = [values[toggle.identifier] ?: @YES boolValue];
+        NSTextField* status = [_imageToggles objectForKey:toggle];
+        NSString* label = current ? (current.boolValue ? ASTR(@"On for this call") : ASTR(@"Off for this call")) : @"";
+        if (![status.stringValue isEqual:label]) status.stringValue = label;
+        toggle.accessibilityHelp = label;
+    }
     if (self.liveTranslationSwitch) {
         NSControlStateValue wanted = [values[@"liveEnabled"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
         if (self.liveTranslationSwitch.state != wanted) self.liveTranslationSwitch.state = wanted;

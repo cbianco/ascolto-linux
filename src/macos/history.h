@@ -86,6 +86,9 @@ void AscoltoLoadTurnHistory(NSString* configPath, int64_t utteranceID, NSString*
                             void (^completion)(NSArray<AscoltoTurnEdit*>* edits));
 
 /* Runs the query on a private serial queue and calls back on the main queue. */
+void AscoltoLoadImageNotificationInfo(NSString* config, int64_t sessionID, int64_t imageID,
+                                      void (^completion)(NSString* title, NSString* path));
+void AscoltoLoadCallByID(NSString* configPath, int64_t sessionID, void (^completion)(AscoltoCallRecord* call));
 void AscoltoLoadCallPage(NSString* configPath, NSString* search, AscoltoCallRecord* after,
                          NSInteger limit, void (^completion)(NSArray<AscoltoCallRecord*>* calls, BOOL hasMore));
 
@@ -163,7 +166,7 @@ void AscoltoLoadCallPage(NSString* configPath, NSString* search, AscoltoCallReco
 @property (nonatomic, copy) NSArray<AscoltoCallImage*>* images;
 /* Turns of the shown version the user corrected. */
 @property (nonatomic, assign) NSInteger correctionCount;
-/* A correction of the shown version is newer than the summary. */
+/* The summary used a different transcript version or an older correction revision. */
 @property (nonatomic, assign) BOOL recapStale;
 @end
 

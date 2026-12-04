@@ -106,6 +106,14 @@ def _session(db, transcript=None, session_id=None):
     return row[0]
 
 
+def _transcript_source(db, session):
+    return db.connection.execute(
+        """SELECT a.path, coalesce((SELECT max(id) FROM utterance_edits WHERE session_id=?1 AND author='user'),0) AS revision
+           FROM artifacts a WHERE a.session_id=?1 AND a.kind='transcript_jsonl' AND a.state='ready'
+           AND NOT EXISTS (SELECT 1 FROM export_outbox WHERE session_id=?1)
+           ORDER BY a.id DESC LIMIT 1""", (session,)).fetchone()
+
+
 def handle_request(manager, request):
     from ai_workflows import refresh_transcription_models, TaskSelection, WorkflowRunner, load_turns, decoded_channels, channel_durations, WorkflowError, MAX_SOURCE_BYTES
     operation = request['action']
@@ -158,9 +166,20 @@ def handle_request(manager, request):
                 db.connection.execute('UPDATE transcription_preferences SET connection_id=?,model_id=?,language=?,enabled=?,cloud_audio_opt_in=? WHERE id=1', (identifier, model, language, int(enabled), int(consent)))
             return {'message': 'Post-call transcription preferences saved. The on-device model selection is unchanged.'}
         session = _session(db, request.get('transcript'), request.get('session_id'))
-        recover_exports(db, session)
-        source = db.connection.execute("SELECT path FROM artifacts WHERE session_id=? AND kind='transcript_jsonl' AND state='ready' ORDER BY id DESC LIMIT 1", (session,)).fetchone()
-        if not source or db.connection.execute('SELECT 1 FROM export_outbox WHERE session_id=?', (session,)).fetchone():
+        source_session = request.get('source_session_id', session)
+        if type(source_session) is not int or not 0 < source_session < 2**63:
+            raise WorkflowError('invalid_source', 'Choose a valid transcript version.')
+        if source_session != session:
+            version = db.connection.execute(
+                """SELECT 1 FROM sessions s WHERE s.id=? AND s.state='completed'
+                   AND CASE WHEN json_valid(s.metadata_json) THEN json_extract(s.metadata_json,'$.native_transcription_source_session') END=?
+                   AND NOT EXISTS (SELECT 1 FROM native_transcription_jobs j WHERE j.session_id=s.id AND j.state!='completed')""",
+                (source_session, session)).fetchone()
+            if operation != 'recap' or not version:
+                raise WorkflowError('invalid_source', 'Select a completed transcript version belonging to this call.')
+        recover_exports(db, source_session)
+        source = _transcript_source(db, source_session)
+        if not source:
             raise WorkflowError('invalid_source', 'The committed local transcript has not been exported. Retry after saving finishes.')
         transcription = operation in ('transcription', 'plan_transcription')
         task = 'transcription' if transcription else 'recap'
@@ -208,11 +227,7 @@ def handle_request(manager, request):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise WorkflowError('task_busy', 'This session already has an active request for this task.') from None
-            current_source = db.connection.execute(
-                "SELECT path FROM artifacts WHERE session_id=? AND kind='transcript_jsonl' AND state='ready' ORDER BY id DESC LIMIT 1",
-                (session,),
-            ).fetchone()
-            if not current_source or current_source[0] != source[0]:
+            if _transcript_source(db, source_session) != source:
                 raise WorkflowError('invalid_source', 'This call changed while the request was being prepared.')
             if request.get('automatic') and db.connection.execute("SELECT 1 FROM recap_jobs WHERE session_id=? AND task=? AND phase='final'", (session, task)).fetchone():
                 return {'message': 'The automatic task is already queued or completed.'}
@@ -227,11 +242,15 @@ def handle_request(manager, request):
             previous_job = db.connection.execute("SELECT status FROM recap_jobs WHERE session_id=? AND task=? AND phase=? ORDER BY id DESC LIMIT 1",
                                                 (session, task, 'provisional' if operation == 'provisional_recap' else 'final')).fetchone()
             resume = bool(previous_job and previous_job['status'] in ('failed', 'cancelled'))
-            job = db.enqueue_job(task, session, preference['connection_id'], chosen.model, selection['language'], digest)
+            with db.transaction():
+                job = db.enqueue_job(task, session, preference['connection_id'], chosen.model, selection['language'], digest)
+                if not transcription:
+                    db.connection.execute('INSERT INTO recap_sources(job_id,source_session_id,edit_revision) VALUES(?,?,?)',
+                                          (job, source_session, source['revision']))
+                if operation == 'provisional_recap':
+                    db.connection.execute("UPDATE recap_jobs SET phase='provisional' WHERE id=?", (job,))
             from ascolto_diagnostics import CancellableManager, clear_cancellation
             cancellable = CancellableManager(manager, manager.path, job)
-            if operation == 'provisional_recap':
-                db.connection.execute("UPDATE recap_jobs SET phase='provisional' WHERE id=?", (job,))
             call_directory = session_directory(db, session)
             output_root = call_directory / ('Data/Transcription-history' if transcription else 'Recap-history')
             output = output_root / f'job-{job}'

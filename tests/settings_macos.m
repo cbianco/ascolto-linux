@@ -1040,6 +1040,11 @@ static void verifyLiveCorrectionSettings(AscoltoSettingsWindow *controller, NSSt
         [controller.window.contentView layoutSubtreeIfNeeded];
         [controller.window displayIfNeeded];
         NSView *page = [controller valueForKey:@"page"];
+        NSSwitch *images = (NSSwitch *)viewWithIdentifier(page, @"imageClipboard");
+        NSCAssert(images && images.state == NSControlStateValueOff && [images.accessibilityHelp isEqual:@"Attiva per questa call"],
+                  @"Clipboard capture stays on for this call when the next call preference is off");
+        NSCAssert(containsLabel(page, @"Immagini · dalla prossima chiamata") && containsLabel(page, @"Attiva per questa call"),
+                  @"The page shows the current call and next call settings");
         NSCAssert(containsLabel(page, @"Correggi il testo live"), @"The correction row exists");
         NSCAssert(containsLabel(page, @"Richiede Whisper turbo (574 MB)"), @"Missing turbo explains the requirement");
         NSSwitch *rowToggle = (NSSwitch *)viewWithIdentifier(page, @"liveCorrectionToggle");
@@ -1141,7 +1146,7 @@ int main(int argc, const char **argv) {
         __block NSMenu* speakersMenuFixture = nil;
         __block NSMenu* micMenuFixture = nil;
         AscoltoSettingsWindow *controller = [[AscoltoSettingsWindow alloc] initWithOptions:^NSDictionary* {
-            return @{@"localModelsFixture":[NSData dataWithBytes:&localModels length:sizeof(localModels)], @"config": @"/tmp/ascolto-settings-preview/config.json", @"output": @"~/Documents/Ascolto", @"automatic": @YES, @"saveAudio": @YES, @"liveCorrection": @YES, @"cloudRecap": @NO, @"tts": @NO, @"busy": @NO,
+            return @{@"localModelsFixture":[NSData dataWithBytes:&localModels length:sizeof(localModels)], @"config": @"/tmp/ascolto-settings-preview/config.json", @"output": @"~/Documents/Ascolto", @"automatic": @YES, @"imageClipboard": @NO, @"currentCallImages": @{@"imageClipboard": @YES}, @"saveAudio": @YES, @"liveCorrection": @YES, @"cloudRecap": @NO, @"tts": @NO, @"busy": @NO,
                      @"microphonePermission": @(microphonePermission), @"audioCapturePermission": @(audioPermission),
                      @"accessibilityPermission": @(accessibilityPermission), @"calendarPermission": @(calendarPermission),
                      @"localQueue": ^NSDictionary* { return localQueueFixture ?: @{}; },

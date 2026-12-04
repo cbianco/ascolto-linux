@@ -172,6 +172,11 @@ void AscoltoRememberClipboardChange(NSInteger changeCount, NSDate* date) {
     return self;
 }
 
+- (NSDictionary<NSString*, NSNumber*>*)currentCallOptions {
+    if (_session <= 0 || _ended) return nil;
+    return @{@"imageScreenshots": @(_screenshotsRunning), @"imageClipboard": @(_clipboardRunning), @"imageNotifications": @(_notify)};
+}
+
 - (BOOL)watchingScreenshots { return _screenshotsRunning; }
 - (BOOL)watchingClipboard { return _clipboardRunning; }
 
@@ -260,8 +265,6 @@ void AscoltoRememberClipboardChange(NSInteger changeCount, NSDate* date) {
     __weak AscoltoImageCapture* weakSelf = self;
     self.add(session, image, MAX(0, offset), ^(int64_t imageID) {
         AscoltoImageCapture* strongSelf = weakSelf;
-        /* The notification copies the file for its thumbnail before a
-           temporary clipboard file goes away. */
         if (imageID > 0 && strongSelf.added) strongSelf.added(session, imageID, image, notify);
         if (image.temporary) [NSFileManager.defaultManager removeItemAtPath:image.path.stringByDeletingLastPathComponent error:NULL];
         if (imageID <= 0 || !strongSelf) return;
@@ -280,10 +283,12 @@ static BOOL notifications_available(void) {
            [NSBundle.mainBundle.bundlePath.pathExtension isEqual:@"app"];
 }
 
-void AscoltoPostImageNotification(int64_t sessionID, int64_t imageID, NSString* callTitle, NSString* source,
+void AscoltoPostImageNotification(UNUserNotificationCenter* center, int64_t sessionID, int64_t imageID, NSString* callTitle, NSString* source,
                                   NSString* path, NSDate* date) {
-    if (!notifications_available()) return;
-    UNUserNotificationCenter* center = UNUserNotificationCenter.currentNotificationCenter;
+    if (!center) {
+        if (!notifications_available()) return;
+        center = UNUserNotificationCenter.currentNotificationCenter;
+    }
     UNMutableNotificationContent* content = [UNMutableNotificationContent new];
     content.title = [source isEqual:@"screenshot"] ? ASTR(@"Screenshot added") : ASTR(@"Image added");
     NSDateFormatter* formatter = [NSDateFormatter new];
@@ -294,22 +299,26 @@ void AscoltoPostImageNotification(int64_t sessionID, int64_t imageID, NSString* 
     content.userInfo = @{@"sessionID": @(sessionID), @"imageID": @(imageID)};
     content.threadIdentifier = [NSString stringWithFormat:@"call-images-%lld", (long long)sessionID];
     content.sound = nil;
-    /* The system moves an attachment's file, so it gets its own copy. */
-    if (path.length) {
-        NSString* folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
-        NSString* copy = [folder stringByAppendingPathComponent:path.lastPathComponent];
-        if ([NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL] &&
-            [NSFileManager.defaultManager copyItemAtPath:path toPath:copy error:NULL]) {
-            UNNotificationAttachment* attachment = [UNNotificationAttachment attachmentWithIdentifier:@"image"
-                URL:[NSURL fileURLWithPath:copy] options:nil error:NULL];
-            if (attachment) content.attachments = @[attachment];
+    [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert completionHandler:^(BOOL granted, NSError* error) {
+        if (!granted || error) return;
+        NSFileManager* files = NSFileManager.defaultManager;
+        NSURL* folder = nil;
+        if (path.length) {
+            NSURL* temporary = [NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES];
+            folder = [temporary URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
+            NSURL* copy = [folder URLByAppendingPathComponent:path.lastPathComponent];
+            if ([files createDirectoryAtURL:folder withIntermediateDirectories:NO attributes:@{NSFilePosixPermissions: @0700} error:NULL] &&
+                [files copyItemAtURL:[NSURL fileURLWithPath:path] toURL:copy error:NULL]) {
+                UNNotificationAttachment* attachment = [UNNotificationAttachment attachmentWithIdentifier:@"image"
+                    URL:copy options:nil error:NULL];
+                if (attachment) content.attachments = @[attachment];
+            }
         }
-    }
-    NSString* identifier = [NSString stringWithFormat:@"call-image-%lld-%@", (long long)sessionID, NSUUID.UUID.UUIDString];
-    UNNotificationRequest* request = [UNNotificationRequest requestWithIdentifier:identifier content:content trigger:nil];
-    [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert
-                          completionHandler:^(BOOL granted, NSError* error) {
-        (void)error;
-        if (granted) [center addNotificationRequest:request withCompletionHandler:nil];
+        NSString* identifier = [NSString stringWithFormat:@"call-image-%lld-%@", (long long)sessionID, NSUUID.UUID.UUIDString];
+        UNNotificationRequest* request = [UNNotificationRequest requestWithIdentifier:identifier content:content trigger:nil];
+        [center addNotificationRequest:request withCompletionHandler:^(NSError* scheduleError) {
+            (void)scheduleError;
+            if (folder) [files removeItemAtURL:folder error:NULL];
+        }];
     }];
 }

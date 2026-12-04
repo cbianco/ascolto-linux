@@ -326,7 +326,7 @@ static NSString* preferred_recap(sqlite3* db, int64_t session, BOOL* provisional
     return path;
 }
 
-static void load_calls(NSString* config, NSString* search, AscoltoCallRecord* after, NSInteger limit,
+static void load_calls(NSString* config, NSString* search, AscoltoCallRecord* after, NSInteger limit, int64_t sessionID,
                        void (^completion)(NSArray<AscoltoCallRecord*>*, BOOL)) {
     NSMutableArray<AscoltoCallRecord*>* records = [NSMutableArray array];
     BOOL more = NO;
@@ -374,7 +374,8 @@ static void load_calls(NSString* config, NSString* search, AscoltoCallRecord* af
             "(SELECT j.sample_count FROM native_transcription_jobs j WHERE j.session_id=s.id),"
             ASCOLTO_AUDIO_STATE_SQL " "
             "FROM page JOIN sessions s ON s.id=page.id ORDER BY s.started_at_ms DESC,s.id DESC";
-        NSString* query = [@(terms.count ? filtered : plain) stringByAppendingString:@(sql)];
+        const char* byID = "WITH page(id,matched) AS (SELECT s.id,0 FROM sessions s WHERE s.id=?5 AND (" SOURCE_SESSION ") IS NULL) ";
+        NSString* query = [@(sessionID ? byID : terms.count ? filtered : plain) stringByAppendingString:@(sql)];
         sqlite3_stmt* statement = NULL;
         if (sqlite3_prepare_v2(db, query.UTF8String, -1, &statement, NULL) == SQLITE_OK) {
             if (terms.count) {
@@ -385,7 +386,8 @@ static void load_calls(NSString* config, NSString* search, AscoltoCallRecord* af
                 sqlite3_bind_int64(statement, 2, llround(after.started.timeIntervalSince1970 * 1000));
                 sqlite3_bind_int64(statement, 3, after.sessionID);
             }
-            sqlite3_bind_int64(statement, 4, limit + 1);
+            if (sessionID) sqlite3_bind_int64(statement, 5, sessionID);
+            else sqlite3_bind_int64(statement, 4, limit + 1);
             while (sqlite3_step(statement) == SQLITE_ROW) {
                 if ((NSInteger)records.count == limit) { more = YES; break; }
                 AscoltoCallRecord* record = [AscoltoCallRecord new];
@@ -447,7 +449,40 @@ void AscoltoLoadCallPage(NSString* configPath, NSString* search, AscoltoCallReco
     }
     NSString* config = [configPath copy];
     NSString* query = [search copy] ?: @"";
-    dispatch_async(history_queue(), ^{ load_calls(config, query, after, limit, completion); });
+    dispatch_async(history_queue(), ^{ load_calls(config, query, after, limit, 0, completion); });
+}
+
+void AscoltoLoadCallByID(NSString* configPath, int64_t sessionID, void (^completion)(AscoltoCallRecord*)) {
+    NSString* config = [configPath copy];
+    dispatch_async(history_queue(), ^{
+        load_calls(config, @"", nil, 1, sessionID, ^(NSArray<AscoltoCallRecord*>* records, BOOL more) {
+            (void)more;
+            completion(records.firstObject);
+        });
+    });
+}
+
+void AscoltoLoadImageNotificationInfo(NSString* config, int64_t sessionID, int64_t imageID,
+                                      void (^completion)(NSString* title, NSString* path)) {
+    dispatch_async(history_queue(), ^{
+        sqlite3* db = open_history_database(config);
+        sqlite3_stmt* q = NULL;
+        NSString* title = nil;
+        NSString* path = nil;
+        const char* sql = "SELECT coalesce(nullif(s.call_title,''),nullif(s.meeting_title,''),s.source_app),i.path"
+            " FROM call_images i JOIN sessions s ON s.id=i.session_id WHERE i.session_id=?1 AND i.id=?2";
+        if (db && sqlite3_prepare_v2(db, sql, -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(q, 1, sessionID);
+            sqlite3_bind_int64(q, 2, imageID);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                title = column(q, 0);
+                path = column(q, 1);
+            }
+        }
+        sqlite3_finalize(q);
+        if (db) sqlite3_close(db);
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(title, path); });
+    });
 }
 
 static void load_detail(NSString* config, int64_t sessionID, int64_t wantedVersion,
@@ -650,7 +685,7 @@ static void load_detail(NSString* config, int64_t sessionID, int64_t wantedVersi
                 artifacts[kind] = path;
                 /* The latest attempt may have left no file; read the newest
                  * one that is actually there, like the details column. */
-                if ([kind isEqual:@"transcript_md"] && [NSFileManager.defaultManager fileExistsAtPath:path]) transcriptPath = path;
+                if ([kind isEqual:@"transcript_md"] && [NSFileManager.defaultManager isReadableFileAtPath:path]) transcriptPath = path;
             }
             sqlite3_finalize(statement);
         }
@@ -660,9 +695,12 @@ static void load_detail(NSString* config, int64_t sessionID, int64_t wantedVersi
         if (detail.shownSessionID != sessionID) {
             transcriptPath = nil;
             statement = NULL;
-            if (sqlite3_prepare_v2(db, "SELECT path FROM artifacts WHERE session_id=?1 AND kind='transcript_md' AND state='ready' ORDER BY id DESC LIMIT 1", -1, &statement, NULL) == SQLITE_OK) {
-                sqlite3_bind_int64(statement, 1, (sqlite3_int64)detail.shownSessionID);
-                if (sqlite3_step(statement) == SQLITE_ROW) transcriptPath = column(statement, 0);
+            if (sqlite3_prepare_v2(db, "SELECT path FROM artifacts WHERE session_id=?1 AND kind='transcript_md' AND state='ready' ORDER BY id DESC", -1, &statement, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(statement, 1, detail.shownSessionID);
+                while (sqlite3_step(statement) == SQLITE_ROW) {
+                    NSString* candidate = column(statement, 0);
+                    if ([NSFileManager.defaultManager isReadableFileAtPath:candidate]) { transcriptPath = candidate; break; }
+                }
             }
             sqlite3_finalize(statement);
         }
@@ -684,12 +722,18 @@ static void load_detail(NSString* config, int64_t sessionID, int64_t wantedVersi
             sqlite3_finalize(statement);
         }
         detail.images = images;
-        /* The summary predates the newest correction of the shown version. */
-        if (sqlite3_prepare_v2(db, "SELECT (SELECT max(at_ms) FROM utterance_edits WHERE session_id=?2 AND author='user')"
-            " > (SELECT max(created_at_ms) FROM artifacts WHERE session_id=?1 AND kind='recap_md' AND state='ready')",
-            -1, &statement, NULL) == SQLITE_OK) {
-            sqlite3_bind_int64(statement, 1, (sqlite3_int64)sessionID);
-            sqlite3_bind_int64(statement, 2, (sqlite3_int64)detail.shownSessionID);
+        /* Older recaps used the original transcript and did not store its revision. */
+        const char* recapRevision =
+            "SELECT CASE WHEN r.job_id IS NOT NULL THEN r.source_session_id!=?2 OR r.edit_revision!="
+            " (SELECT coalesce(max(id),0) FROM utterance_edits WHERE session_id=?2 AND author='user')"
+            " ELSE ?2!=?1 OR (SELECT max(at_ms) FROM utterance_edits WHERE session_id=?2 AND author='user')"
+            " > coalesce(j.queued_at_ms,a.created_at_ms) END"
+            " FROM artifacts a LEFT JOIN recap_jobs j ON j.id=a.recap_job_id LEFT JOIN recap_sources r ON r.job_id=j.id"
+            " WHERE a.session_id=?1 AND a.kind='recap_md' AND a.path=?3";
+        if (recapPath && sqlite3_prepare_v2(db, recapRevision, -1, &statement, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(statement, 1, sessionID);
+            sqlite3_bind_int64(statement, 2, detail.shownSessionID);
+            sqlite3_bind_text(statement, 3, recapPath.UTF8String, -1, SQLITE_TRANSIENT);
             if (sqlite3_step(statement) == SQLITE_ROW) detail.recapStale = sqlite3_column_int(statement, 0) == 1;
             sqlite3_finalize(statement);
         }
@@ -717,6 +761,7 @@ static void load_detail(NSString* config, int64_t sessionID, int64_t wantedVersi
             NSString* path = artifacts[kind];
             if (path.length && [NSFileManager.defaultManager isReadableFileAtPath:path]) readable[kind] = path;
         }
+        readable[@"transcript_md"] = transcriptPath;
         detail.readableArtifacts = readable;
         NSMutableDictionary<NSString*, NSDate*>* modified = [NSMutableDictionary dictionary];
         for (NSString* kind in @[@"transcript_md", @"recap_md"]) {

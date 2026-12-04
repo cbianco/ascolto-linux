@@ -406,6 +406,9 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"Audio not kept": @"Audio non conservato",
             /* Images in the transcript */
             @"Images": @"Immagini",
+            @"Image settings for the next call": @"Immagini · dalla prossima chiamata",
+            @"On for this call": @"Attiva per questa call",
+            @"Off for this call": @"Disattivata per questa call",
             @"Image": @"Immagine",
             @"Add screenshots taken during the call": @"Aggiungi gli screenshot fatti durante la call",
             @"They appear in the transcript at the moment you took them.": @"Compaiono nella trascrizione nel momento in cui li hai fatti.",
@@ -438,7 +441,7 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"Last change: %@ · %@": @"Ultima modifica: %@ · %@",
             @"Translated from the text before the correction": @"Tradotta dal testo prima della correzione",
             @"You can correct the transcript when the call ends": @"Potrai correggere a fine call",
-            @"The transcript was corrected after this summary.": @"La trascrizione è stata corretta dopo questo riassunto.",
+            @"This summary is out of date for the selected transcript.": @"Il riassunto non è aggiornato per la trascrizione selezionata.",
             @"Your correction stays in the current version; the new one starts from the model's text.": @"La tua correzione resta nella versione attuale; la nuova versione parte dal testo del modello.",
             @"Your %ld corrections stay in the current version; the new one starts from the model's text.": @"Le tue %ld correzioni restano nella versione attuale; la nuova versione parte dal testo del modello.",
             /* Transcript language selector */

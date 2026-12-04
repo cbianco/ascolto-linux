@@ -113,6 +113,11 @@ int main(void) {
     worker=ascolto_deferred_start(app); CHECK(worker); wait_count(&entered,entered_before+1); wait_count(&inference,inference_before+1);
     CHECK(!ascolto_deferred_request_cancel(worker,cancel)); wait_state(store,cancel,"cancelled");
     atomic_store(&blocked,0); CHECK(!ascolto_deferred_request_retry(worker,cancel)); wait_state(store,cancel,"completed");
+    ascolto_deferred_job_t retried = {0};
+    CHECK(!ascolto_deferred_get(store,cancel,&retried));
+    CHECK(ascolto_deferred_take_retry_session(worker)==retried.session_id);
+    CHECK(ascolto_deferred_take_retry_session(worker)==0);
+    ascolto_deferred_job_clear(&retried);
     CHECK(atomic_load(&inference)==inference_before+1); ascolto_deferred_stop(worker);
 
     /* Shutdown leaves work recoverable; the next exclusive owner continues

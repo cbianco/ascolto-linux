@@ -23,6 +23,8 @@ void AscoltoLoadCallReadiness(NSString* configPath, int64_t sessionID,
 - (instancetype)initWithConfigPath:(NSString*)configPath
                               post:(void (^)(int64_t sessionID, NSString* title, BOOL failed))post;
 - (void)watchSession:(int64_t)sessionID;
+/* Ignore any readiness read started before the retry was accepted. */
+- (void)watchRetry:(int64_t)sessionID;
 /* Called from a frequent timer; reads the archive at most every interval. */
 - (void)poll;
 @property (nonatomic, assign) NSTimeInterval interval;

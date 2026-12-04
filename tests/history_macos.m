@@ -1,6 +1,7 @@
 #include "ascolto.h"
 #include "ascolto/json.h"
 #import <Cocoa/Cocoa.h>
+#import <UserNotifications/UserNotifications.h>
 #import "../src/macos/settings.h"
 #import "../src/macos/calls.h"
 #import "../src/macos/activity.h"
@@ -738,6 +739,16 @@ static void test_call_readiness(void) {
   settle();
   assert(posted.count == 2 && [posted[1][0] longLongValue] == broken && [posted[1][2] boolValue]);
   assert(notifier.watchedCount == 0);
+  set_job(db, broken, "running", 0, 100);
+  [notifier watchRetry:broken];
+  settle();
+  assert(posted.count == 2);
+  set_job(db, broken, "completed", 100, 100);
+  settle();
+  assert(posted.count == 3 && [posted.lastObject[0] longLongValue] == broken && ![posted.lastObject[2] boolValue]);
+  [notifier watchSession:broken];
+  settle();
+  assert(posted.count == 3);
   sqlite3_close(db);
   window.contentViewController = nil;
 }
@@ -776,6 +787,10 @@ static AscoltoCallDetail *load_version(NSString *config, int64_t call, int64_t v
 /* A call retranscribed on this Mac shows its newest completed version, lists
  * every transcript in a menu and switches back to the first one; a version
  * still running or without turns is not offered. */
+static int64_t seed_recap_job(sqlite3 *db, int64_t session);
+static void insert_job_artifact(sqlite3 *db, int64_t session, int64_t job, const char *kind, const char *path);
+static void wait_for(BOOL (^condition)(void));
+
 static void test_transcript_versions(void) {
   [NSApplication sharedApplication];
   char directory[] = "/tmp/ascolto-versions-XXXXXX";
@@ -804,6 +819,26 @@ static void test_transcript_versions(void) {
   set_job(db, empty, "completed", 100, 100);
   int64_t plain = insert_session(db, "Plain sync", now - 7200000, now - 5400000, NULL);
   insert_utterance(db, plain, insert_speaker(db, plain, "SPEAKER_1"), 0, 1000, "Solo originale");
+  NSMutableDictionary<NSNumber *,NSString *> *files = [NSMutableDictionary dictionary];
+  for (NSNumber *session in @[@(call), @(second)]) {
+    NSString *folder = [@(directory) stringByAppendingPathComponent:session.stringValue];
+    assert([NSFileManager.defaultManager createDirectoryAtPath:[folder stringByAppendingPathComponent:@"Data"]
+        withIntermediateDirectories:YES attributes:nil error:NULL]);
+    NSString *md = [folder stringByAppendingPathComponent:@"transcript.md"];
+    NSString *trace = [folder stringByAppendingPathComponent:@"Data/transcript.jsonl"];
+    write_text(md.fileSystemRepresentation, session.longLongValue == call ? "Testo originale" : "Seconda versione");
+    write_text(trace.fileSystemRepresentation, "{}");
+    insert_artifact(db, session.longLongValue, "transcript_md", md.fileSystemRepresentation, "ready");
+    insert_artifact(db, session.longLongValue, "transcript_jsonl", trace.fileSystemRepresentation, "ready");
+    files[session] = md;
+  }
+  NSString *recap = [@(directory) stringByAppendingPathComponent:@"recap.md"];
+  write_text(recap.fileSystemRepresentation, "Version summary");
+  int64_t recapJob = seed_recap_job(db, call);
+  insert_job_artifact(db, call, recapJob, "recap_md", recap.fileSystemRepresentation);
+  char *source = sqlite3_mprintf("INSERT INTO recap_sources VALUES(%lld,%lld,0)", recapJob, second);
+  assert(!sqlite3_exec(db,source,NULL,NULL,NULL));
+  sqlite3_free(source);
   sqlite3_close(db);
   NSString *configPath = @(config);
 
@@ -813,11 +848,13 @@ static void test_transcript_versions(void) {
   assert(detail.versions[1].sessionID == first && detail.versions[2].sessionID == second);
   assert([detail.versions[2].modelID isEqual:@"fixture-model"]);
   assert(detail.shownSessionID == second && detail.turns.count == 1);
+  assert(!detail.recapStale && [detail.readableArtifacts[@"transcript_md"] isEqual:files[@(second)]]);
   assert([detail.turns[0].text isEqual:@"Seconda versione"]);
   assert([detail.speakerLabels isEqual:@[@"SPEAKER_1"]]);
   assert([detail.transcriptionModelID isEqual:@"fixture-model"]);
   detail = load_version(configPath, call, call);
   assert(detail.shownSessionID == call && [detail.turns[0].text isEqual:@"Testo originale"]);
+  assert(detail.recapStale && [detail.readableArtifacts[@"transcript_md"] isEqual:files[@(call)]]);
   detail = load_version(configPath, call, first);
   assert(detail.shownSessionID == first && [detail.turns[0].text isEqual:@"Prima versione"]);
   detail = load_version(configPath, call, running);
@@ -871,6 +908,44 @@ static void test_transcript_versions(void) {
   click_tab(container, @"detailTabTranscript");
   pump_run_loop(0.2);
   assert(view_has_text(container, @"Seconda versione"));
+  ((void (*)(id, SEL, NSInteger, NSPoint))objc_msgSend)(calls, NSSelectorFromString(@"beginEditingTurnAtIndex:atPoint:"), 0, NSZeroPoint);
+  NSTextView *editor = [calls valueForKey:@"turnEditor"];
+  assert(editor && [editor.string isEqual:@"Seconda versione"]);
+  editor.string = @"Edited version";
+  menu = (NSPopUpButton *)view_with_identifier(container, @"transcriptVersion");
+  [menu selectItemAtIndex:0];
+  [NSApp sendAction:menu.action to:menu.target from:menu];
+  wait_for(^BOOL { return view_has_text(container, @"Testo originale") && ![calls valueForKey:@"turnEditor"]; });
+  AscoltoCallDetail *edited = load_version(configPath, call, second);
+  assert(edited.recapStale && edited.correctionCount == 1 && [edited.turns[0].text isEqual:@"Edited version"]);
+  assert(load_version(configPath, call, call).correctionCount == 0);
+  assert([[NSString stringWithContentsOfFile:files[@(second)] encoding:NSUTF8StringEncoding error:NULL] containsString:@"Edited version"]);
+  assert([[NSString stringWithContentsOfFile:files[@(call)] encoding:NSUTF8StringEncoding error:NULL] isEqual:@"Testo originale"]);
+  __block NSString *opened = nil;
+  calls.openPath = ^(NSString *path) { opened = path; };
+  for (NSNumber *session in @[@(call), @(second)]) {
+    menu = (NSPopUpButton *)view_with_identifier(container, @"transcriptVersion");
+    [menu selectItemAtIndex:session.longLongValue == call ? 0 : 2];
+    [NSApp sendAction:menu.action to:menu.target from:menu];
+    wait_for(^BOOL { return ((AscoltoCallDetail *)[calls valueForKey:@"detail"]).shownSessionID == session.longLongValue; });
+    [(NSButton *)view_with_identifier(container, @"detailFile") performClick:nil];
+    assert([opened isEqual:files[session]]);
+  }
+  NSOperationQueue *queue = [calls valueForKey:@"providerQueue"];
+  queue.suspended = YES;
+  click_tab(container, @"detailTabSummary");
+  assert(view_with_identifier(container, @"recapStale"));
+  [(NSButton *)view_with_identifier(container, @"regenerateSummary") performClick:nil];
+  assert(queue.operationCount == 1);
+  NSData *payload = [queue.operations.firstObject valueForKey:@"request"];
+  NSDictionary *request = [NSJSONSerialization JSONObjectWithData:payload options:0 error:NULL];
+  assert([request[@"session_id"] longLongValue] == call && [request[@"source_session_id"] longLongValue] == second);
+  [queue cancelAllOperations];
+  queue.suspended = NO;
+  db = open_database(directory);
+  assert(!sqlite3_exec(db, "UPDATE recap_sources SET edit_revision=(SELECT max(id) FROM utterance_edits WHERE session_id=recap_sources.source_session_id)", NULL,NULL,NULL));
+  sqlite3_close(db);
+  assert(!load_version(configPath, call, second).recapStale && load_version(configPath, call, call).recapStale);
   window.contentViewController = nil;
 }
 
@@ -965,6 +1040,51 @@ static void wait_for(BOOL (^condition)(void)) {
   assert(condition());
 }
 
+@interface FixtureNotificationCenter : NSObject
+@property BOOL granted;
+@property BOOL failScheduling;
+@property NSInteger requested;
+@property NSInteger scheduled;
+@property NSURL *staged;
+@end
+
+@implementation FixtureNotificationCenter
+- (void)requestAuthorizationWithOptions:(UNAuthorizationOptions)options completionHandler:(void (^)(BOOL, NSError *))done {
+  assert(options & UNAuthorizationOptionAlert);
+  self.requested++;
+  done(self.granted, nil);
+}
+- (void)addNotificationRequest:(UNNotificationRequest *)request withCompletionHandler:(void (^)(NSError *))done {
+  self.scheduled++;
+  self.staged = request.content.attachments.firstObject.URL;
+  assert(self.staged && [NSFileManager.defaultManager isReadableFileAtPath:self.staged.path]);
+  done(self.failScheduling ? [NSError errorWithDomain:@"fixture" code:1 userInfo:nil] : nil);
+}
+@end
+
+static void test_notification_attachment_lifetime(void) {
+  NSString *basename = [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"png"];
+  NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:basename];
+  write_png(path, NSColor.systemTealColor);
+  NSFileManager *files = NSFileManager.defaultManager;
+  FixtureNotificationCenter *center = [FixtureNotificationCenter new];
+  AscoltoPostImageNotification((id)center, 1, 2, @"Image call", @"clipboard", path, nil);
+  assert(center.requested == 1 && center.scheduled == 0);
+  for (NSString *entry in [files contentsOfDirectoryAtPath:NSTemporaryDirectory() error:NULL]) {
+    NSString *extra = [[NSTemporaryDirectory() stringByAppendingPathComponent:entry] stringByAppendingPathComponent:basename];
+    assert(![files fileExistsAtPath:extra]);
+  }
+  center.granted = YES;
+  for (NSNumber *failed in @[@YES, @NO]) {
+    center.failScheduling = failed.boolValue;
+    AscoltoPostImageNotification((id)center, 1, 2, @"Image call", @"clipboard", path, nil);
+    assert(![center.staged.path isEqual:path]);
+    assert(![files fileExistsAtPath:center.staged.URLByDeletingLastPathComponent.path]);
+    assert([files isReadableFileAtPath:path]);
+  }
+  assert(center.scheduled == 2 && [files removeItemAtPath:path error:NULL]);
+}
+
 /* A fake image source the capture drives like Spotlight or the clipboard. */
 @interface FakeImageSource : NSObject <AscoltoImageSource>
 @property (nonatomic, assign) BOOL running;
@@ -1015,6 +1135,9 @@ static void test_image_capture_window(void) {
   [shots emit:[NSDate date] name:@"paused"];
   pump_run_loop(0.05);
   [capture updateSession:7 started:start paused:NO screenshots:YES clipboard:YES notify:YES];
+  [capture updateSession:7 started:start paused:NO screenshots:NO clipboard:NO notify:NO];
+  assert(([capture.currentCallOptions isEqual:@{@"imageScreenshots": @YES, @"imageClipboard": @YES, @"imageNotifications": @YES}]));
+  [shots emit:[NSDate date] name:@"mid-call-screenshot"];
   [clips emit:[NSDate date] name:@"after-pause"];
   [capture updateSession:0 started:nil paused:NO screenshots:YES clipboard:YES notify:YES];
   /* The clipboard stops with the call, screenshots wait for the tail. */
@@ -1023,9 +1146,9 @@ static void test_image_capture_window(void) {
   [shots emit:[NSDate dateWithTimeIntervalSinceNow:5] name:@"after-end"];
   pump_run_loop(0.5);
   assert(!shots.running);
-  assert(([added isEqual:@[@"inside", @"after-pause", @"late-indexed"]]));
+  assert(([added isEqual:@[@"inside", @"mid-call-screenshot", @"after-pause", @"late-indexed"]]));
   assert(llabs(offsets[0].longLongValue - 30000) < 5);
-  assert(notified == 3);
+  assert(notified == 4 && !capture.currentCallOptions);
   /* Switches off: nothing runs, and notifications follow their own switch. */
   [capture updateSession:8 started:[NSDate date] paused:NO screenshots:NO clipboard:NO notify:NO];
   assert(!shots.running && !clips.running);
@@ -1288,7 +1411,9 @@ static void test_images_and_corrections(void) {
 
   /* A notification click opens the call on its Transcript, at the image. */
   click_tab(container, @"detailTabSummary");
-  pump_run_loop(0.3);
+  [calls performSelector:@selector(back:) withObject:nil];
+  search_calls(calls, @"No matching image call");
+  assert(!detail_card_for(calls, call));
   [calls openSession:call revealImage:whiteboard];
   wait_for(^BOOL { return [[calls valueForKey:@"detailTab"] integerValue] == 1; });
   pump_run_loop(0.3);
@@ -2707,6 +2832,11 @@ static void verify_archive_pages(AscoltoCallsViewController *calls, const char *
   insert_utterance(db, oldest, insert_speaker(db, oldest, "ME"), 10, 20, "Unique archive needle");
   assert(sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK);
   sqlite3_close(db);
+  search_calls(calls, @"Paging fixture");
+  assert(call_cards(calls).count == 50 && !detail_card_for(calls, oldest));
+  [calls openSession:oldest];
+  wait_for(^BOOL { return [[calls valueForKey:@"selected"] sessionID] == oldest; });
+  click_tab([calls valueForKey:@"detailContainer"], @"detailBack");
   search_calls(calls, @"Paging");
   NSMutableSet *identifiers = [NSMutableSet set];
   while (true) {
@@ -2724,6 +2854,30 @@ static void verify_archive_pages(AscoltoCallsViewController *calls, const char *
   pump_run_loop(.3);
   assert(view_has_text([calls valueForKey:@"detailContainer"], @"Unique archive needle"));
   click_tab([calls valueForKey:@"detailContainer"], @"detailBack");
+
+  /* A failed delete remains checked. Retrying the last checked card clears selection. */
+  NSView *card = detail_card_for(calls, oldest);
+  void (^check)(AscoltoCallRecord *) = [card valueForKey:@"longPressed"];
+  check([card valueForKey:@"record"]);
+  NSView *bar = view_with_identifier(calls.view, @"selectionBar");
+  db = open_database(directory);
+  char *block = sqlite3_mprintf("CREATE TRIGGER keep_checked BEFORE DELETE ON sessions WHEN old.id=%lld BEGIN SELECT RAISE(ABORT,'keep'); END", oldest);
+  assert(!sqlite3_exec(db,block,NULL,NULL,NULL));
+  sqlite3_free(block);
+  NSButton *remove = (NSButton *)view_with_identifier(bar, @"selectionDelete");
+  [remove performClick:nil];
+  [(NSButton *)view_with_identifier(calls.view.window.contentView, @"deleteConfirm") performClick:nil];
+  wait_for(^BOOL { return [[[calls valueForKey:@"selectionCount"] stringValue] containsString:@"Cestino"]; });
+  assert([[calls valueForKey:@"checkedSessions"] containsObject:@(oldest)] && !bar.hidden);
+  assert(!sqlite3_exec(db,"DROP TRIGGER keep_checked",NULL,NULL,NULL));
+  sqlite3_close(db);
+  [remove performClick:nil];
+  [(NSButton *)view_with_identifier(calls.view.window.contentView, @"deleteConfirm") performClick:nil];
+  wait_for(^BOOL { return bar.hidden && ![[calls valueForKey:@"searchPill"] isHidden] && !detail_card_for(calls, oldest); });
+  assert([[calls valueForKey:@"checkedSessions"] count] == 0);
+  [calls openSession:oldest];
+  wait_for(^BOOL { return [[calls valueForKey:@"pendingOpenSession"] longLongValue] == 0; });
+  assert(![calls valueForKey:@"selected"]);
   search_calls(calls, @"");
 }
 
@@ -5657,6 +5811,7 @@ int main(int argc, const char **argv) {
     test_detail_file_links();
     test_images_and_corrections();
     test_image_capture_window();
+    test_notification_attachment_lifetime();
     puts("Transcript versions: a retranscribed call opens on its newest completed "
          "version and the menu switches back to the first transcription PASS");
     puts("Call readiness: the card reads In attesa di trascrizione, Trascrizione 42% and "

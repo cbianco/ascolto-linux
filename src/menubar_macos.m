@@ -14,6 +14,7 @@
 #import "onboarding.h"
 #import "ready_notifier.h"
 #import "macos/image_capture.h"
+#import "macos/history.h"
 #include "ascolto/ai_settings.h"
 #include "ascolto/deferred.h"
 
@@ -201,6 +202,9 @@ static const char* permission_state_name(ascolto_permission_state_t state) {
     if (self.app->deferred_worker) {
         ascolto_deferred_snapshot_t queue = {0};
         ascolto_deferred_snapshot(self.app->deferred_worker, &queue);
+        int64_t retried;
+        while ((retried = ascolto_deferred_take_retry_session(self.app->deferred_worker)) > 0)
+            [self.readyNotifier watchRetry:retried];
         if (queue.available && queue.processing && queue.session_id > 0)
             [self.readyNotifier watchSession:queue.session_id];
     }
@@ -221,15 +225,8 @@ static const char* permission_state_name(ascolto_permission_state_t state) {
         });
         self.imageCapture.added = ^(int64_t sessionID, int64_t imageID, AscoltoCapturedImage* image, BOOL notify) {
             if (!notify) return;
-            /* The thumbnail is copied now: a clipboard file is removed after. */
-            NSString* folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
-            NSString* copy = [folder stringByAppendingPathComponent:image.path.lastPathComponent];
-            BOOL copied = [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL] &&
-                          [NSFileManager.defaultManager copyItemAtPath:image.path toPath:copy error:NULL];
-            AscoltoLoadCallReadiness(config, sessionID, ^(NSString* state, NSString* title) {
-                (void)state;
-                AscoltoPostImageNotification(sessionID, imageID, title, image.source, copied ? copy : nil, image.date);
-                [NSFileManager.defaultManager removeItemAtPath:folder error:NULL];
+            AscoltoLoadImageNotificationInfo(config, sessionID, imageID, ^(NSString* title, NSString* path) {
+                if (path.length) AscoltoPostImageNotification(nil, sessionID, imageID, title, image.source, path, image.date);
             });
         };
     }
@@ -625,6 +622,7 @@ static const char* permission_state_name(ascolto_permission_state_t state) {
             values[@"automatic"] = @(snapshot.config.auto_trigger_mic);
             values[@"saveAudio"] = @(snapshot.config.save_audio);
             values[@"liveCorrection"] = @(snapshot.config.live_correction);
+            values[@"currentCallImages"] = owner.imageCapture.currentCallOptions;
             values[@"imageScreenshots"] = @(snapshot.config.image_screenshots);
             values[@"imageClipboard"] = @(snapshot.config.image_clipboard);
             values[@"imageNotifications"] = @(snapshot.config.image_notifications);

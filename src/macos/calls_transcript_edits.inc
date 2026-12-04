@@ -516,7 +516,8 @@ static NSDate* image_capture_date(NSURL* url) {
     ]];
     body.alphaValue = 0;
     self.turnEditor = editor;
-    self.editingTurnIndex = index;
+    self.editingTurn = turn;
+    self.editingCall = self.selected;
     [self.view.window makeFirstResponder:editor];
     [row layoutSubtreeIfNeeded];
     NSUInteger caret = editor.string.length;
@@ -553,17 +554,18 @@ static NSDate* image_capture_date(NSURL* url) {
 - (void)finishTurnEdit:(BOOL)save {
     NSTextView* editor = self.turnEditor;
     if (!editor) return;
-    NSInteger index = self.editingTurnIndex;
+    AscoltoCallTurn* turn = self.editingTurn;
+    AscoltoCallRecord* call = self.editingCall;
+    self.editingTurn = nil;
+    self.editingCall = nil;
     self.turnEditor = nil;
     NSString* text = [editor.string stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    AscoltoTurnView* row = index >= 0 && index < (NSInteger)self.turnViews.count ? self.turnViews[(NSUInteger)index] : nil;
+    AscoltoTurnView* row = (AscoltoTurnView*)editor.superview;
     row.bodyField.alphaValue = 1;
     editor.delegate = nil;
     [editor removeFromSuperview];
-    AscoltoCallTurn* turn = [self turnAtIndex:index];
     if (!save || !turn || !text.length || [text isEqual:turn.text]) return;
     row.bodyField.stringValue = text;
-    AscoltoCallRecord* call = self.selected;
     __weak AscoltoCallsViewController* weakSelf = self;
     AscoltoCorrectTurnText([self configPath], turn.utteranceID, text, ^(BOOL saved) {
         AscoltoCallsViewController* strongSelf = weakSelf;
@@ -687,10 +689,6 @@ static NSDate* image_capture_date(NSURL* url) {
 - (void)openSession:(int64_t)sessionID revealImage:(int64_t)imageID {
     self.revealImageID = imageID;
     self.revealImageSession = sessionID;
-    if (self.selected.sessionID == sessionID && self.detail) {
-        [self loadDetailFor:self.selected];
-        return;
-    }
     [self openSession:sessionID];
 }
 

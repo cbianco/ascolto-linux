@@ -157,6 +157,33 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue((self.folder/'call.jsonl').exists())
         self.assertFalse(list(self.folder.glob('*.wav')))
 
+    def test_recap_reads_the_selected_version_and_registers_its_revision_on_the_parent(self):
+        parent = self.session()
+        with self.manager.database() as db:
+            child = db.connection.execute(
+                "INSERT INTO sessions(started_at_ms,state,capture_backend,metadata_json) VALUES(0,'completed','coreaudio',?)",
+                (json.dumps({'native_transcription_source_session': parent}),)).lastrowid
+            utterance = db.append_utterance(child, 'MIC', 100, 900, 'A corrected child sentence.', 'ME', 'en')
+            revision = db.connection.execute(
+                "INSERT INTO utterance_edits(utterance_id,session_id,field,before_value,after_value,author,at_ms) VALUES(?,?,'text',?,?,'user',1)",
+                (utterance, child, 'Previous child sentence.', 'A corrected child sentence.')).lastrowid
+            db.publish_exports(child, self.folder/'version.md', self.folder/'version.jsonl')
+        result = self.manager.handle({'action': 'recap', 'session_id': parent, 'source_session_id': child})['result']
+        prompt = next(json.loads(body['messages'][-1]['content']) for url, body in self.transport.calls if url.endswith('/chat/completions'))
+        self.assertEqual([turn['text'] for turn in prompt['transcript']], ['A corrected child sentence.'])
+        with self.manager.database() as db:
+            self.assertEqual(tuple(db.connection.execute(
+                "SELECT j.session_id,r.source_session_id,r.edit_revision FROM recap_jobs j JOIN recap_sources r ON r.job_id=j.id WHERE j.id=?",
+                (result['job_id'],)).fetchone()), (parent, child, revision))
+            unrelated = db.connection.execute("INSERT INTO sessions(started_at_ms,state,capture_backend) VALUES(0,'completed','coreaudio')").lastrowid
+            db.connection.execute("UPDATE sessions SET state='recording',ended_at_ms=NULL WHERE id=?", (child,))
+        self.assertEqual(Path(result['session_dir']), (self.folder/'call').resolve())
+        for invalid in (unrelated, child, True, 99999):
+            with self.assertRaises(WorkflowError) as error:
+                handle_request(self.manager, {'action': 'recap', 'session_id': parent, 'source_session_id': invalid})
+            self.assertEqual(error.exception.code, 'invalid_source')
+        self.assertEqual(sum(url.endswith('/chat/completions') for url, _ in self.transport.calls), 1)
+
     def test_recaps_stay_with_their_call_and_preserve_attempts_after_output_change(self):
         self.session()
         archive = (self.folder/'archive').resolve()

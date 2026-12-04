@@ -798,10 +798,11 @@ static NSString* live_correction_note(const ascolto_local_models_snapshot_t* sna
     top = [self closeCard:card2 at:y];
 
     /* Images join the call's transcript at the moment they were taken. */
-    NSTextField* imagesLabel = [self text:ASTR(@"Images") in:root x:PageMargin y:top + 24 width:PageWidth size:12 weight:NSFontWeightMedium color:AscoltoTheme.muted];
+    NSTextField* imagesLabel = [self text:ASTR(@"Image settings for the next call") in:root x:PageMargin y:top + 24 width:PageWidth size:12 weight:NSFontWeightMedium color:AscoltoTheme.muted];
     top = NSMaxY(imagesLabel.frame) + 8;
     NSView* card3 = [self card:root x:PageMargin y:top width:PageWidth];
     y = 0;
+    _imageToggles = [NSMapTable strongToStrongObjectsMapTable];
     NSArray<NSArray<NSString*>*>* imageRows = @[
         @[@"imageScreenshots", @"Add screenshots taken during the call", @"They appear in the transcript at the moment you took them.", @"onToggleImageScreenshots:"],
         @[@"imageClipboard", @"Add images copied during the call", @"Includes screenshots copied to the clipboard.", @"onToggleImageClipboard:"],
@@ -816,8 +817,14 @@ static NSString* live_correction_note(const ascolto_local_models_snapshot_t* sna
         toggle.identifier = row[0];
         toggle.accessibilityLabel = ASTR(row[1]);
         [toggle sizeToFit];
+        NSView* controls = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 132 + NSWidth(toggle.frame), 24)];
+        NSTextField* status = [self text:ASTR(@"Off for this call") in:controls x:0 y:2 width:124 size:12 weight:NSFontWeightRegular color:AscoltoTheme.muted];
+        status.alignment = NSTextAlignmentRight;
+        [toggle setFrameOrigin:NSMakePoint(132, (NSHeight(controls.frame) - NSHeight(toggle.frame)) / 2)];
+        [controls addSubview:toggle];
+        [_imageToggles setObject:status forKey:toggle];
         if (index) [self rowRuleIn:card3 y:y];
-        y = [self transcriptionRow:ASTR(row[1]) note:row[2].length ? ASTR(row[2]) : nil detail:NULL control:toggle in:card3 y:y];
+        y = [self transcriptionRow:ASTR(row[1]) note:row[2].length ? ASTR(row[2]) : nil detail:NULL control:controls in:card3 y:y];
     }
     top = [self closeCard:card3 at:y];
     [self endPage:root bottom:MAX(top + 20, 620)];
