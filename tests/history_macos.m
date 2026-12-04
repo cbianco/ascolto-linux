@@ -919,6 +919,15 @@ static void test_transcript_versions(void) {
   AscoltoCallDetail *edited = load_version(configPath, call, second);
   assert(edited.recapStale && edited.correctionCount == 1 && [edited.turns[0].text isEqual:@"Edited version"]);
   assert(load_version(configPath, call, call).correctionCount == 0);
+  db = open_database(directory);
+  char *history = sqlite3_mprintf("SELECT count(*) FROM utterance_edits WHERE session_id=%lld", call);
+  assert(scalar(db,history) == 0);
+  sqlite3_free(history);
+  history = sqlite3_mprintf("SELECT count(*) FROM utterance_edits WHERE session_id=%lld AND author='user'"
+      " AND before_value='Seconda versione' AND after_value='Edited version'", second);
+  assert(scalar(db,history) == 1);
+  sqlite3_free(history);
+  sqlite3_close(db);
   assert([[NSString stringWithContentsOfFile:files[@(second)] encoding:NSUTF8StringEncoding error:NULL] containsString:@"Edited version"]);
   assert([[NSString stringWithContentsOfFile:files[@(call)] encoding:NSUTF8StringEncoding error:NULL] isEqual:@"Testo originale"]);
   __block NSString *opened = nil;
@@ -2900,6 +2909,19 @@ static void verify_archive_pages(AscoltoCallsViewController *calls, const char *
   [calls openSession:oldest];
   wait_for(^BOOL { return [[calls valueForKey:@"pendingOpenSession"] longLongValue] == 0; });
   assert(![calls valueForKey:@"selected"]);
+
+  search_calls(calls, @"Paging fixture");
+  NSView *first = call_cards(calls)[0], *second = call_cards(calls)[1];
+  int64_t firstID = [[first valueForKey:@"record"] sessionID], secondID = [[second valueForKey:@"record"] sessionID];
+  check = [first valueForKey:@"longPressed"];
+  check([first valueForKey:@"record"]);
+  NSClickGestureRecognizer *click = (NSClickGestureRecognizer *)second.gestureRecognizers.firstObject;
+  [NSApp sendAction:click.action to:click.target from:second];
+  assert([[calls valueForKey:@"checkedSessions"] count] == 2);
+  [remove performClick:nil];
+  [(NSButton *)view_with_identifier(calls.view.window.contentView, @"deleteConfirm") performClick:nil];
+  wait_for(^BOOL { return bar.hidden && !detail_card_for(calls, firstID) && !detail_card_for(calls, secondID); });
+  assert([[calls valueForKey:@"checkedSessions"] count] == 0);
   search_calls(calls, @"");
 }
 

@@ -318,6 +318,15 @@ class Database:
         provider = 'opencode-' + row['profile_code'] if row['provider_code'] == 'opencode' else row['provider_code']
         return {'provider': provider, 'model': row['model_id'], 'language': row['language'], 'cloud_audio_opt_in': bool(row['cloud_audio_opt_in']) if task == 'transcription' else False}
 
+    def transcript_source(self, session_id):
+        """Return the latest fully exported JSONL and its manual correction revision."""
+        return self.connection.execute(
+            """SELECT a.path, coalesce((SELECT max(id) FROM utterance_edits WHERE session_id=?1 AND author='user'),0) AS revision,
+               EXISTS (SELECT 1 FROM utterances WHERE session_id=?1) AS has_turns
+               FROM artifacts a WHERE a.session_id=?1 AND a.kind='transcript_jsonl' AND a.state='ready'
+               AND NOT EXISTS (SELECT 1 FROM export_outbox WHERE session_id=?1)
+               ORDER BY a.id DESC LIMIT 1""", (session_id,)).fetchone()
+
     def enqueue_job(self, task, session_id, connection_id, model_id, language, input_hash, at_ms=None):
         """Snapshot catalog identity atomically; no provider call or prompt is stored."""
         stamp = now_ms() if at_ms is None else at_ms

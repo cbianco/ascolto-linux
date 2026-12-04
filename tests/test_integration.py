@@ -168,7 +168,14 @@ class IntegrationTests(unittest.TestCase):
                 "INSERT INTO utterance_edits(utterance_id,session_id,field,before_value,after_value,author,at_ms) VALUES(?,?,'text',?,?,'user',1)",
                 (utterance, child, 'Previous child sentence.', 'A corrected child sentence.')).lastrowid
             db.publish_exports(child, self.folder/'version.md', self.folder/'version.jsonl')
-        result = self.manager.handle({'action': 'recap', 'session_id': parent, 'source_session_id': child})['result']
+        self.transport.fail = True
+        with self.assertRaises(ProviderError):
+            self.manager.handle({'action': 'recap', 'session_id': parent, 'source_session_id': child})
+        self.transport.fail = False
+        call = self.manager.handle({'action': 'diagnostics'})['result']['calls'][0]
+        self.assertEqual(call['retry_request']['source_session_id'], child)
+        self.transport.calls.clear()
+        result = self.manager.handle(call['retry_request'])['result']
         prompt = next(json.loads(body['messages'][-1]['content']) for url, body in self.transport.calls if url.endswith('/chat/completions'))
         self.assertEqual([turn['text'] for turn in prompt['transcript']], ['A corrected child sentence.'])
         with self.manager.database() as db:

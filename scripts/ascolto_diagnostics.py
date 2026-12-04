@@ -134,6 +134,8 @@ class CancellableManager:
 def _job(db, row, stamp, config):
     item = {key: row[key] for key in ('id', 'task', 'phase', 'attempt', 'status', 'error_code', 'queued_at_ms', 'started_at_ms', 'finished_at_ms')}
     item.update(provider=row['provider_code_snapshot'], model=row['model_id_snapshot'], model_label=row['model_label_snapshot'])
+    if row['source_session_id'] is not None:
+        item['source_session_id'] = row['source_session_id']
     item['elapsed_ms'] = max(0, (row['finished_at_ms'] or stamp) - (row['started_at_ms'] or row['queued_at_ms']))
     item['cancel_requested'] = row['status'] in ACTIVE and cancellation_requested(config, row['id'])
     item['reason'] = (error_reason(row['error_code']) if row['status'] in ('failed', 'cancelled') else
@@ -269,7 +271,9 @@ def snapshot(db, config):
             folder = path.parent if path.name == 'transcript.md' else path.with_suffix('')
             if folder.is_dir():
                 artifacts.insert(0, dict(label='Open call folder',kind='call_directory',path=str(folder),is_directory=True))
-        attempts = [_job(db,r,stamp,config) for r in db.connection.execute('SELECT * FROM recap_jobs WHERE session_id=? ORDER BY id DESC', (sid,))]
+        attempts = [_job(db,r,stamp,config) for r in db.connection.execute(
+            "SELECT j.*,r.source_session_id FROM recap_jobs j LEFT JOIN recap_sources r ON r.job_id=j.id "
+            "WHERE j.session_id=? ORDER BY j.id DESC", (sid,))]
         local = _local_transcription(db, session, list(reversed(children.get(sid, []))))
         operations = []
         live = session['state'] in ('recording', 'paused', 'stopping')
@@ -335,9 +339,18 @@ def snapshot(db, config):
         outcome = ('Processing in progress' if active else 'Saving session' if session['state']=='stopping' else 'Recording paused' if session['state']=='paused' else 'Recording in progress' if live else 'Call needs attention' if attention else 'Transcript and recap ready' if any(j['task']=='recap' and j['phase']=='final' and j['status']=='completed' for j in attempts) else 'Transcript saved' if count else 'No speech detected')
         reason = next((o['reason'] for o in operations if o['status']=='needs_attention'),transcript_reason)
         retry, retry_reason = None, ''
-        if not live and count and md and kinds.get('transcript_jsonl') and not pending_export and not any(j['task']=='recap' and j['status'] in ACTIVE for j in attempts):
+        last_recap = next((j for j in attempts if j['task'] == 'recap' and j['phase'] == 'final'), {})
+        source_id = last_recap.get('source_session_id', sid)
+        source_ready = count and kinds.get('transcript_jsonl') and not pending_export
+        if source_id != sid:
+            version = next((v for v in local['versions'] if v['session_id'] == source_id), None)
+            source = db.transcript_source(source_id)
+            source_ready = version and version['state'] == 'completed' and source and source['has_turns'] and _readable_regular(source['path'])
+        if not live and md and source_ready and not any(j['task']=='recap' and j['status'] in ACTIVE for j in attempts):
             if selection:
                 retry = dict(action='recap',session_id=sid,expected_provider=selection['provider'],expected_model=selection['model'])
+                if source_id != sid:
+                    retry['source_session_id'] = source_id
                 retry_reason = f"A new final recap attempt will send the saved transcript to {selection['provider']} / {selection['model']}."
             else:
                 retry_reason = 'Select an available recap connection and model in Settings first.'

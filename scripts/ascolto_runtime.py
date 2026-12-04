@@ -106,14 +106,6 @@ def _session(db, transcript=None, session_id=None):
     return row[0]
 
 
-def _transcript_source(db, session):
-    return db.connection.execute(
-        """SELECT a.path, coalesce((SELECT max(id) FROM utterance_edits WHERE session_id=?1 AND author='user'),0) AS revision
-           FROM artifacts a WHERE a.session_id=?1 AND a.kind='transcript_jsonl' AND a.state='ready'
-           AND NOT EXISTS (SELECT 1 FROM export_outbox WHERE session_id=?1)
-           ORDER BY a.id DESC LIMIT 1""", (session,)).fetchone()
-
-
 def handle_request(manager, request):
     from ai_workflows import refresh_transcription_models, TaskSelection, WorkflowRunner, load_turns, decoded_channels, channel_durations, WorkflowError, MAX_SOURCE_BYTES
     operation = request['action']
@@ -178,7 +170,7 @@ def handle_request(manager, request):
             if operation != 'recap' or not version:
                 raise WorkflowError('invalid_source', 'Select a completed transcript version belonging to this call.')
         recover_exports(db, source_session)
-        source = _transcript_source(db, source_session)
+        source = db.transcript_source(source_session)
         if not source:
             raise WorkflowError('invalid_source', 'The committed local transcript has not been exported. Retry after saving finishes.')
         transcription = operation in ('transcription', 'plan_transcription')
@@ -227,7 +219,7 @@ def handle_request(manager, request):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise WorkflowError('task_busy', 'This session already has an active request for this task.') from None
-            if _transcript_source(db, source_session) != source:
+            if db.transcript_source(source_session) != source:
                 raise WorkflowError('invalid_source', 'This call changed while the request was being prepared.')
             if request.get('automatic') and db.connection.execute("SELECT 1 FROM recap_jobs WHERE session_id=? AND task=? AND phase='final'", (session, task)).fetchone():
                 return {'message': 'The automatic task is already queued or completed.'}
