@@ -1,3 +1,4 @@
+#define _DEFAULT_SOURCE
 #define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
@@ -264,7 +265,7 @@ static int close_export(FILE *file, const char *temporary, const char *target) {
 }
 typedef struct {
   int64_t offset_ms;
-  char link[1100];
+  char link[4096];
 } call_image_t;
 /* Paths inside the transcript's folder become relative links, so the folder
  * can move; anything else keeps its absolute path. */
@@ -312,7 +313,8 @@ static int load_call_images(sqlite3 *sql, int64_t session, const char *md,
     image->offset_ms = sqlite3_column_int64(query, 0);
     if (folder_length && !strncmp(path, folder, folder_length))
       path += folder_length;
-    snprintf(image->link, sizeof(image->link), "%s", path);
+    if (strlen(path) >= sizeof(image->link)) { rc = SQLITE_TOOBIG; break; }
+    memcpy(image->link, path, strlen(path) + 1);
   }
   if (!rc && step != SQLITE_DONE)
     rc = sqlite3_errcode(sql);
@@ -327,21 +329,86 @@ static int load_call_images(sqlite3 *sql, int64_t session, const char *md,
 static void write_image_line(FILE *markdown, const call_image_t *image,
                              bool linux_format) {
   int64_t seconds = image->offset_ms / 1000;
-  fprintf(markdown, "%s![%02d:%02d:%02d](<%s>)\n%s", linux_format ? "" : "- ",
-          (int)(seconds / 3600), (int)(seconds / 60 % 60), (int)(seconds % 60),
-          image->link, linux_format ? "\n" : "");
+  fprintf(markdown, "%s![%02lld:%02lld:%02lld", linux_format ? "" : "- ",
+          (long long)(seconds / 3600), (long long)(seconds / 60 % 60), (long long)(seconds % 60));
+  if (image->offset_ms % 1000)
+    fprintf(markdown, ".%03d", (int)(image->offset_ms % 1000));
+  fprintf(markdown, "](<%s>)\n%s", image->link, linux_format ? "\n" : "");
 }
-/* transcript-edits.jsonl beside the transcript carries the correction history
- * with the call folder. Turns are named by their offsets, which survive an
- * import, never by database ids. Without corrections the file is removed. */
-static int write_edit_history(sqlite3 *sql, int64_t session, const char *md) {
-  char path[4200], temporary[4300];
-  snprintf(path, sizeof(path), "%s", md);
-  char *slash = strrchr(path, '/');
-  if (!slash)
-    return 0;
-  snprintf(slash + 1, sizeof(path) - (size_t)(slash + 1 - path),
-           "transcript-edits.jsonl");
+
+static int register_aux_file(sqlite3 *sql, int64_t session, const char *kind,
+                             const char *path, const struct stat *info) {
+  sqlite3_stmt *q = NULL;
+  int rc = sqlite3_prepare_v2(sql, "INSERT INTO call_aux_files VALUES(?,?,?,?,?) "
+      "ON CONFLICT(session_id,kind) DO UPDATE SET path=excluded.path,device=excluded.device,inode=excluded.inode",
+      -1, &q, NULL);
+  if (!rc) {
+    sqlite3_bind_int64(q, 1, session);
+    sqlite3_bind_text(q, 2, kind, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 3, path, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(q, 4, (sqlite3_int64)info->st_dev);
+    sqlite3_bind_int64(q, 5, (sqlite3_int64)info->st_ino);
+    if (sqlite3_step(q) != SQLITE_DONE) rc = sqlite3_errcode(sql);
+  }
+  sqlite3_finalize(q);
+  return rc;
+}
+
+static void unlink_same_file(const char *path, const struct stat *original) {
+  struct stat current;
+  if (!lstat(path, &current) && current.st_dev == original->st_dev &&
+      current.st_ino == original->st_ino) unlink(path);
+}
+
+typedef struct {
+  char path[4200];
+  struct stat identity;
+} created_history_t;
+
+/* Reuse the registered inode. A replacement at a familiar name stays untouched. */
+static int edit_history_target(sqlite3 *sql, int64_t session, const char *md,
+                               char *path, size_t cap, int *fd, created_history_t *created) {
+  sqlite3_stmt *q = NULL;
+  int rc = sqlite3_prepare_v2(sql, "SELECT path,device,inode FROM call_aux_files "
+      "WHERE session_id=? AND kind='edit_history'", -1, &q, NULL);
+  if (rc) return rc;
+  sqlite3_bind_int64(q, 1, session);
+  int step = sqlite3_step(q);
+  if (step == SQLITE_ROW) {
+    const char *old = (const char *)sqlite3_column_text(q, 0);
+    const char *slash = strrchr(md, '/'), *old_slash = strrchr(old, '/');
+    if (slash && old_slash && slash-md == old_slash-old &&
+        !strncmp(md, old, (size_t)(slash-md))) {
+      int existing = open(old, O_WRONLY | O_NONBLOCK | O_NOFOLLOW);
+      struct stat st;
+      if (existing >= 0 && !fstat(existing, &st) && S_ISREG(st.st_mode) &&
+          sqlite3_column_int64(q, 1) == (sqlite3_int64)st.st_dev &&
+          sqlite3_column_int64(q, 2) == (sqlite3_int64)st.st_ino) {
+        if (snprintf(path, cap, "%s", old) >= (int)cap) rc = SQLITE_TOOBIG;
+        else if (ftruncate(existing, 0)) rc = SQLITE_IOERR;
+        else *fd = existing;
+      }
+      if (existing >= 0 && existing != *fd) close(existing);
+    }
+  } else if (step != SQLITE_DONE) rc = sqlite3_errcode(sql);
+  sqlite3_finalize(q);
+  if (rc || *fd >= 0) return rc;
+  const char *suffix = strrchr(md, '.');
+  int stem = suffix && !strchr(suffix, '/') ? (int)(suffix-md) : (int)strlen(md);
+  if (snprintf(path, cap, "%.*s-edits.jsonl", stem, md) >= (int)cap) return SQLITE_TOOBIG;
+  *fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+  if (*fd < 0 && errno == EEXIST) {
+    if (snprintf(path, cap, "%.*s-edits-XXXXXX.jsonl", stem, md) >= (int)cap) return SQLITE_TOOBIG;
+    *fd = mkstemps(path, 6);
+  }
+  if (*fd < 0) return SQLITE_CANTOPEN;
+  if (fstat(*fd, &created->identity)) { close(*fd); return SQLITE_IOERR; }
+  memcpy(created->path, path, strlen(path) + 1);
+  return SQLITE_OK;
+}
+
+static int write_edit_history(sqlite3 *sql, int64_t session, const char *md, FILE *events, created_history_t *created) {
+  char path[4200] = "";
   sqlite3_stmt *query = NULL;
   int rc = sqlite3_prepare_v2(
       sql,
@@ -351,37 +418,33 @@ static int write_edit_history(sqlite3 *sql, int64_t session, const char *md) {
       "utterance_edits e JOIN utterances u ON u.id=e.utterance_id WHERE "
       "e.session_id=? ORDER BY e.id",
       -1, &query, NULL);
-  if (rc)
-    return rc;
+  if (rc) return rc;
   sqlite3_bind_int64(query, 1, session);
   FILE *file = NULL;
   int step;
   while ((step = sqlite3_step(query)) == SQLITE_ROW) {
     if (!file) {
-      snprintf(temporary, sizeof(temporary), "%s.XXXXXX", path);
-      int fd = mkstemp(temporary);
-      if (fd < 0 || !(file = fdopen(fd, "w"))) {
-        if (fd >= 0)
-          close(fd);
+      int fd = -1;
+      rc = edit_history_target(sql, session, md, path, sizeof(path), &fd, created);
+      if (rc) break;
+      if (!(file = fdopen(fd, "w"))) {
+        close(fd);
         rc = SQLITE_IOERR;
         break;
       }
     }
     fprintf(file, "%s\n", sqlite3_column_text(query, 0));
+    fprintf(events, "%s\n", sqlite3_column_text(query, 0));
   }
-  if (!rc && step != SQLITE_DONE)
-    rc = sqlite3_errcode(sql);
+  if (!rc && step != SQLITE_DONE) rc = sqlite3_errcode(sql);
   sqlite3_finalize(query);
   if (file) {
-    if (rc || ferror(file)) {
-      fclose(file);
-      unlink(temporary);
-      return rc ? rc : SQLITE_IOERR;
-    }
-    return close_export(file, temporary, path) ? SQLITE_IOERR : 0;
+    struct stat info;
+    if (!rc && (ferror(file) || fflush(file) || fsync(fileno(file)) || fstat(fileno(file), &info)))
+      rc = SQLITE_IOERR;
+    if (fclose(file) && !rc) rc = SQLITE_IOERR;
+    if (!rc) rc = register_aux_file(sql, session, "edit_history", path, &info);
   }
-  if (!rc)
-    unlink(path);
   return rc;
 }
 static int query_step(sqlite3_stmt *query, bool allow_done) {
@@ -486,7 +549,7 @@ int ascolto_storage_publish(ascolto_db_t *db, int64_t session) {
   rc = sqlite3_prepare_v2(
       sql,
       "SELECT "
-      "json_patch(metadata_json,json_object('event','session_start','started_"
+      "json_patch(metadata_json,json_object('event','session_start','edit_history_embedded',1,'started_"
       "at_ms',started_at_ms,'capture_backend',capture_backend,'window_title',coalesce(call_title,''),'calendar_"
       "title',coalesce(meeting_title,''))),capture_backend FROM sessions WHERE "
       "id=?",
@@ -577,6 +640,8 @@ int ascolto_storage_publish(ascolto_db_t *db, int64_t session) {
   while (!rc && image_next < image_count)
     write_image_line(markdown, &images[image_next++], linux_format);
   free(images);
+  created_history_t created = {0};
+  if (!rc) rc = write_edit_history(sql, session, md, events, &created);
   if (!rc)
     rc = sqlite3_prepare_v2(
         sql,
@@ -621,13 +686,13 @@ int ascolto_storage_publish(ascolto_db_t *db, int64_t session) {
     sqlite3_finalize(query);
   }
   if (!rc)
-    rc = write_edit_history(sql, session, md);
-  if (!rc)
     rc = ascolto_db_export_ack(db, session, revision);
   if (!rc)
     rc = ascolto_db_commit(db);
-  if (rc)
+  if (rc) {
+    if (*created.path) unlink_same_file(created.path, &created.identity);
     ascolto_db_rollback(db);
+  }
   return rc;
 }
 int ascolto_storage_session(const char *config,
@@ -795,13 +860,18 @@ static int64_t scalar_int(sqlite3 *sql, const char *text, int64_t value) {
   sqlite3_finalize(query);
   return result;
 }
-static int copy_file(const char *from, const char *to) {
+static int copy_file(const char *from, const char *to, struct stat *identity) {
   int in = open(from, O_RDONLY);
   if (in < 0)
     return -1;
   int out = open(to, O_WRONLY | O_CREAT | O_EXCL, 0600);
   if (out < 0) {
     close(in);
+    return -1;
+  }
+  if (fstat(out, identity)) {
+    close(in);
+    close(out);
     return -1;
   }
   char buffer[65536];
@@ -833,7 +903,7 @@ static int copy_file(const char *from, const char *to) {
   if (close(out))
     result = -1;
   if (result)
-    unlink(to);
+    unlink_same_file(to, identity);
   return result;
 }
 int ascolto_storage_image_add(const char *config, int64_t session,
@@ -849,29 +919,46 @@ int ascolto_storage_image_add(const char *config, int64_t session,
   if (rc)
     return rc;
   sqlite3 *sql = ascolto_db_sqlite(db);
+  if (scalar_int(sql, "SELECT legacy_source IS NOT NULL AND NOT EXISTS(SELECT 1 FROM artifacts "
+                      "WHERE session_id=?1 AND kind='transcript_md' AND external_source=0) "
+                      "FROM sessions WHERE id=?1", session)) {
+    char id[32];
+    snprintf(id, sizeof(id), "%lld", (long long)session);
+    if (run_storage_worker(config, "prepare-import-edit", "--session-id", id)) {
+      ascolto_db_close(db);
+      return SQLITE_CANTOPEN;
+    }
+  }
   char folder[4096] = "";
   sqlite3_stmt *query = NULL;
-  if (!sqlite3_prepare_v2(sql,
-                          /* An imported call publishes an edited copy registered
-                             after its original: images go beside that copy. */
-                          "SELECT path FROM artifacts WHERE session_id=? AND "
-                          "kind='transcript_md' ORDER BY id DESC LIMIT 1",
-                          -1, &query, NULL)) {
+  rc = ascolto_db_begin(db);
+  if (!rc) rc = sqlite3_prepare_v2(sql,
+          "SELECT path FROM artifacts WHERE session_id=? AND kind='transcript_md' "
+          "AND external_source=0 ORDER BY id DESC LIMIT 1", -1, &query, NULL);
+  if (!rc) {
     sqlite3_bind_int64(query, 1, session);
-    if (sqlite3_step(query) == SQLITE_ROW)
-      snprintf(folder, sizeof(folder), "%s",
-               (const char *)sqlite3_column_text(query, 0));
+    int step = sqlite3_step(query);
+    if (step != SQLITE_ROW) rc = step == SQLITE_DONE ? SQLITE_NOTFOUND : sqlite3_errcode(sql);
+    else if (snprintf(folder, sizeof(folder), "%s", sqlite3_column_text(query, 0)) >= (int)sizeof(folder))
+      rc = SQLITE_TOOBIG;
   }
   sqlite3_finalize(query);
   char *slash = strrchr(folder, '/');
-  if (!slash) {
-    ascolto_db_close(db);
-    return SQLITE_NOTFOUND;
+  if (!rc && (!slash || (size_t)(slash-folder) + sizeof("/Screenshots") > sizeof(folder))) rc = SQLITE_TOOBIG;
+  bool created_directory = false;
+  if (!rc) {
+    strcpy(slash, "/Screenshots");
+    struct stat directory;
+    if (!mkdir(folder, 0700)) {
+      created_directory = true;
+      rc = lstat(folder, &directory) ? SQLITE_IOERR : register_aux_file(sql, session, "image_directory", folder, &directory);
+    }
+    else if (errno != EEXIST || lstat(folder, &directory) || !S_ISDIR(directory.st_mode)) rc = SQLITE_CANTOPEN;
   }
-  snprintf(slash, sizeof(folder) - (size_t)(slash - folder), "/Screenshots");
-  if (ascolto_mkdir_p(folder)) {
+  if (rc) {
+    if (created_directory) rmdir(folder);
     ascolto_db_close(db);
-    return SQLITE_CANTOPEN;
+    return rc;
   }
   const char *name = strrchr(source_path, '/');
   name = name ? name + 1 : source_path;
@@ -883,6 +970,7 @@ int ascolto_storage_image_add(const char *config, int64_t session,
     *dot = 0;
   }
   char target[4096 + 1200];
+  struct stat copy_identity;
   int copied = -1;
   for (int attempt = 1; attempt < 1000 && copied; attempt++) {
     if (attempt == 1)
@@ -890,17 +978,17 @@ int ascolto_storage_image_add(const char *config, int64_t session,
     else
       snprintf(target, sizeof(target), "%s/%s %d%s", folder, stem, attempt,
                extension);
-    copied = copy_file(source_path, target);
+    copied = copy_file(source_path, target, &copy_identity);
     if (copied && errno != EEXIST)
       break;
   }
   if (copied) {
+    if (created_directory) rmdir(folder);
     ascolto_db_close(db);
     return SQLITE_CANTOPEN;
   }
-  rc = ascolto_db_begin(db);
-  if (!rc)
-    rc = sqlite3_prepare_v2(
+  int64_t inserted_id = 0;
+  rc = sqlite3_prepare_v2(
         sql,
         "INSERT INTO call_images(session_id,path,offset_ms,source,"
         "captured_at_ms,created_at_ms) VALUES(?,?,?,?,?,?)",
@@ -917,16 +1005,16 @@ int ascolto_storage_image_add(const char *config, int64_t session,
     sqlite3_bind_int64(query, 6, ascolto_db_now_ms());
     if (sqlite3_step(query) != SQLITE_DONE)
       rc = sqlite3_errcode(sql);
-    else if (image)
-      *image = sqlite3_last_insert_rowid(sql);
+    else
+      inserted_id = sqlite3_last_insert_rowid(sql);
   }
   sqlite3_finalize(query);
+  rc = finish_write(db, session, rc);
   if (rc) {
-    unlink(target);
-    if (image)
-      *image = 0;
-  }
-  return finish_write(db, session, rc);
+    unlink_same_file(target, &copy_identity);
+    if (created_directory) rmdir(folder);
+  } else if (image) *image = inserted_id;
+  return rc;
 }
 int ascolto_storage_image_move(const char *config, int64_t image,
                                int64_t offset_ms) {
@@ -968,23 +1056,27 @@ int ascolto_storage_image_remove(const char *config, int64_t image) {
   char path[4096] = "";
   int64_t session = 0;
   sqlite3_stmt *query = NULL;
-  if (!sqlite3_prepare_v2(sql,
-                          "SELECT session_id,path FROM call_images WHERE id=?",
-                          -1, &query, NULL)) {
+  rc = ascolto_db_begin(db);
+  if (!rc)
+    rc = sqlite3_prepare_v2(sql, "SELECT i.session_id,CASE WHEN NOT i.external_source AND "
+        "NOT EXISTS(SELECT 1 FROM call_images other WHERE other.id<>i.id AND other.path=i.path) "
+        "THEN i.path END FROM call_images i WHERE i.id=?", -1, &query, NULL);
+  if (!rc) {
     sqlite3_bind_int64(query, 1, image);
-    if (sqlite3_step(query) == SQLITE_ROW) {
+    int step = sqlite3_step(query);
+    if (step != SQLITE_ROW)
+      rc = step == SQLITE_DONE ? SQLITE_NOTFOUND : sqlite3_errcode(sql);
+    else {
       session = sqlite3_column_int64(query, 0);
-      snprintf(path, sizeof(path), "%s",
-               (const char *)sqlite3_column_text(query, 1));
+      if (sqlite3_column_type(query, 1) != SQLITE_NULL) {
+        size_t length = (size_t)sqlite3_column_bytes(query, 1);
+        if (length >= sizeof(path)) rc = SQLITE_TOOBIG;
+        else memcpy(path, sqlite3_column_text(query, 1), length + 1);
+      }
     }
   }
   sqlite3_finalize(query);
   query = NULL;
-  if (!session) {
-    ascolto_db_close(db);
-    return SQLITE_NOTFOUND;
-  }
-  rc = ascolto_db_begin(db);
   if (!rc)
     rc = sqlite3_prepare_v2(sql, "DELETE FROM call_images WHERE id=?", -1,
                             &query, NULL);

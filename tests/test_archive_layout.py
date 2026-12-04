@@ -1,6 +1,7 @@
 """Archive reorganization preserves recoverable originals and database identity."""
 from contextlib import closing
 from pathlib import Path
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -45,6 +46,42 @@ class ArchiveLayoutTests(unittest.TestCase):
                 self.assertEqual(organize(config,apply=True)['files'],0)
                 with closing(sqlite3.connect(Path(report['backup'])/'ascolto.sqlite3')) as backup:
                     self.assertEqual(backup.execute('SELECT path FROM artifacts WHERE kind=?',('transcript_md',)).fetchone()[0],str(md))
+
+    def test_organized_folder_transports_images_and_their_exact_offsets_and_edits(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary).resolve()
+            archive = base / 'Archive'
+            archive.mkdir()
+            flat = archive / '2026-10-15_10-20-30_call.jsonl'
+            pictures = archive / 'Old images'
+            pictures.mkdir()
+            with Database(base / 'ascolto.sqlite3') as db:
+                db.update_settings({'output_dir': str(archive), 'control_socket': str(base / 'unused.sock')})
+                session = db.connection.execute("INSERT INTO sessions(started_at_ms,state,capture_backend) VALUES(1792059630000,'completed','coreaudio')").lastrowid
+                turn = db.append_utterance(session, 'MIC', 5000, 6000, 'Corrected', 'ME')
+                db.connection.execute("INSERT INTO utterance_edits(utterance_id,session_id,field,before_value,after_value,author,at_ms) VALUES(?,?,'text','First source','Corrected','user',7)", (turn, session))
+                for offset in (4999, 5001):
+                    image = pictures / f'{offset}.png'
+                    image.write_bytes(str(offset).encode())
+                    db.connection.execute("INSERT INTO call_images(session_id,path,offset_ms,source,created_at_ms) VALUES(?,?,?,'screenshot',1)", (session, str(image), offset))
+                db.publish_exports(session, flat.with_suffix('.md'), flat)
+            result = organize(base / 'config.json', apply=True)
+            self.assertTrue(result['applied'])
+            self.assertFalse(flat.exists())
+            folder = next(archive.glob('*/transcript.md')).parent
+            self.assertIn('First source', (folder / 'transcript-edits.jsonl').read_text())
+            self.assertFalse(pictures.exists())
+            relocated = base / 'transfer' / folder.name
+            relocated.parent.mkdir()
+            shutil.move(folder, relocated)
+            with Database(base / 'imported.sqlite3') as db:
+                imported = db.import_session(relocated / 'transcript.md')
+                images = db.connection.execute('SELECT offset_ms,path FROM call_images WHERE session_id=? ORDER BY offset_ms', (imported,))
+                self.assertEqual([(ms, Path(path).read_bytes()) for ms, path in images], [(4999, b'4999'), (5001, b'5001')])
+                self.assertEqual([row[0] for row in db.connection.execute('SELECT before_value FROM utterance_edits')], ['First source'])
+            text = (relocated / 'transcript.md').read_text()
+            self.assertLess(text.index('4999.png'), text.index('Corrected'))
+            self.assertLess(text.index('Corrected'), text.index('5001.png'))
 
     def test_new_layout_import_retains_backend_and_transcript_locations(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -950,25 +950,18 @@ static NSArray<NSNumber*>* deletion_family(sqlite3* db, int64_t session) {
 static BOOL collect_owned_paths(sqlite3* db, NSArray<NSNumber*>* family,
                                 NSMutableSet* own, NSMutableSet* other, NSMutableSet* ready) {
     sqlite3_stmt* q = NULL;
-    /* A call's images, the correction history and the Screenshots folder beside
-     * its transcript are its own. A native job also records its two raw paths and the transcript at which
-     * the recorder opened its two live-caption files. Imported files have no
-     * such association. Empty and unknown siblings never become owned. */
-    const char* sql = "SELECT session_id,path,state='ready',1 FROM artifacts UNION ALL "
-        "SELECT session_id,path,0,1 FROM call_images UNION ALL "
-        "SELECT session_id,substr(path,1,length(path)-length('transcript.md')) || 'transcript-edits.jsonl',0,1 "
-        "FROM artifacts WHERE kind='transcript_md' AND path LIKE '%/transcript.md' UNION ALL "
-        "SELECT session_id,substr(path,1,length(path)-length('transcript.md')) || 'Screenshots',0,1 "
-        "FROM artifacts WHERE kind='transcript_md' AND path LIKE '%/transcript.md' UNION ALL "
-        "SELECT session_id,mic_path,0,1 FROM native_transcription_jobs UNION ALL "
-        "SELECT session_id,sys_path,0,1 FROM native_transcription_jobs UNION ALL "
-        "SELECT a.session_id,substr(a.path,1,length(a.path)-length('transcript.md')) || 'Live-translation/' || f.name,0,1 "
+    const char* sql = "SELECT session_id,path,state='ready' AND NOT external_source,NOT external_source,NULL,NULL FROM artifacts UNION ALL "
+        "SELECT session_id,path,0,NOT external_source,NULL,NULL FROM call_images UNION ALL "
+        "SELECT session_id,path,0,1,device,inode FROM call_aux_files UNION ALL "
+        "SELECT session_id,mic_path,0,1,NULL,NULL FROM native_transcription_jobs UNION ALL "
+        "SELECT session_id,sys_path,0,1,NULL,NULL FROM native_transcription_jobs UNION ALL "
+        "SELECT a.session_id,substr(a.path,1,length(a.path)-length('transcript.md')) || 'Live-translation/' || f.name,0,1,NULL,NULL "
         "FROM artifacts a JOIN native_transcription_jobs j ON j.session_id=a.session_id "
         "JOIN (SELECT 'live-translation.jsonl' name UNION ALL SELECT 'live-translation.md') f "
         "WHERE a.kind='transcript_md' AND a.path LIKE '%/transcript.md' AND "
         "CASE WHEN json_valid(j.metadata_json) THEN json_extract(j.metadata_json,'$.transcript_md') END=a.path UNION ALL "
-        "SELECT session_id,source_path,0,0 FROM legacy_imports WHERE kind='session' AND session_id IS NOT NULL UNION ALL "
-        "SELECT id,legacy_source,0,0 FROM sessions WHERE legacy_source IS NOT NULL";
+        "SELECT session_id,source_path,0,0,NULL,NULL FROM legacy_imports WHERE kind='session' AND session_id IS NOT NULL UNION ALL "
+        "SELECT id,legacy_source,0,0,NULL,NULL FROM sessions WHERE legacy_source IS NOT NULL";
     if (sqlite3_prepare_v2(db, sql, -1, &q, NULL) != SQLITE_OK) return NO;
     int rc;
     while ((rc = sqlite3_step(q)) == SQLITE_ROW) {
@@ -977,9 +970,14 @@ static BOOL collect_owned_paths(sqlite3* db, NSArray<NSNumber*>* family,
         NSString* normalized = [path.stringByDeletingLastPathComponent.stringByResolvingSymlinksInPath
                                   stringByAppendingPathComponent:path.lastPathComponent];
         BOOL ours = [family containsObject:@(sqlite3_column_int64(q, 0))];
-        /* Legacy source references protect another caller's inputs without
-         * turning an unregistered import source into a deletion target. */
-        if (!ours || sqlite3_column_int(q, 3)) [(ours ? own : other) addObject:normalized];
+        BOOL managed = sqlite3_column_int(q, 3) != 0;
+        if (managed && sqlite3_column_type(q, 4) != SQLITE_NULL) {
+            struct stat st;
+            managed = !lstat(normalized.fileSystemRepresentation, &st) &&
+                sqlite3_column_int64(q, 4) == (sqlite3_int64)st.st_dev &&
+                sqlite3_column_int64(q, 5) == (sqlite3_int64)st.st_ino;
+        }
+        [(ours && managed ? own : other) addObject:normalized];
         if (ours && sqlite3_column_int(q, 2)) [ready addObject:normalized];
     }
     sqlite3_finalize(q);
@@ -1307,9 +1305,10 @@ void AscoltoAddCallImage(NSString* configPath, int64_t sessionID, NSString* path
     int64_t capturedMS = captured ? (int64_t)(captured.timeIntervalSince1970 * 1000.0) : 0;
     dispatch_async(history_queue(), ^{
         int64_t image = 0;
-        if (config.length && sessionID > 0 && file.length)
+        if (config.length && sessionID > 0 && file.length &&
             ascolto_storage_image_add(config.UTF8String, sessionID, file.fileSystemRepresentation,
-                                      offsetMS, kind.UTF8String, capturedMS, &image);
+                                      offsetMS, kind.UTF8String, capturedMS, &image))
+            image = 0;
         if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(image); });
     });
 }

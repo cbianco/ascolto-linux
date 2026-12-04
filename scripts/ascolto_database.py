@@ -9,6 +9,7 @@ import argparse
 import contextlib
 from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import errno
 import hashlib
 import json
 import os
@@ -21,11 +22,12 @@ from zoneinfo import ZoneInfo
 
 from ascolto_files import atomic_text as _atomic_text
 
-VERSION, APPLICATION_ID, BUSY_TIMEOUT_MS = 3, 0x4153434C, 1500
+VERSION, APPLICATION_ID, BUSY_TIMEOUT_MS = 4, 0x4153434C, 1500
 # Each schema version's statements start at its marker and end at the next one.
 MIGRATION_MARKERS = {
     2: '-- Native deferred transcription schema version 2.',
     3: '-- Call images and transcript corrections schema version 3.',
+    4: '-- Archive ownership and recap source schema version 4.',
 }
 SECRET_KEYS = {'api_key', 'access_token', 'refresh_token', 'id_token', 'authorization', 'client_secret', 'password', 'secret', 'token'}
 PROVIDERS = {'opencode-zen': ('opencode', 'zen'), 'opencode-go': ('opencode', 'go'), 'openrouter': ('openrouter', 'default'), 'openai': ('openai', 'default')}
@@ -482,49 +484,51 @@ class Database:
                           (call_root/'Audio'/'microphone.m4a','audio_mic_flac'),(call_root/'Audio'/'call.m4a','audio_sys_flac')]
             for candidate, kind in pairs:
                 if candidate.is_file():
-                    self.connection.execute("INSERT INTO artifacts(session_id,kind,path,state,created_at_ms) VALUES(?,?,?,'ready',?)", (session, kind, str(candidate), candidate.stat().st_mtime_ns // 1_000_000))
-            self._import_images_and_edits(session, md_path, md)
+                    self.connection.execute("INSERT INTO artifacts(session_id,kind,path,state,created_at_ms,external_source) VALUES(?,?,?,'ready',?,1)", (session, kind, str(candidate), candidate.stat().st_mtime_ns // 1_000_000))
+            self._import_images_and_edits(session, md_path, md, rows)
             # Import never republishes or overwrites original transcripts.
             self.connection.execute('DELETE FROM export_outbox WHERE session_id=?', (session,))
             self._record_import(path, digest, 'session', session=session)
             return session
 
-    def _import_images_and_edits(self, session, md_path, md):
-        """Call images linked from transcript.md and transcript-edits.jsonl beside it."""
+    def _import_images_and_edits(self, session, md_path, md, rows):
         folder = md_path.parent
         for match in _IMAGE_LINE.finditer(md):
-            image = (folder / match[4]).resolve() if not match[4].startswith('/') else Path(match[4])
+            image = (folder / match['link']).resolve()
             if image.is_file():
                 offset = (int(match[1]) * 3600 + int(match[2]) * 60 + int(match[3])) * 1000
-                self.connection.execute("INSERT OR IGNORE INTO call_images(session_id,path,offset_ms,source,created_at_ms) VALUES(?,?,?,'dropped',?)", (session, str(image), offset, image.stat().st_mtime_ns // 1_000_000))
-        history = folder / 'transcript-edits.jsonl'
-        if not history.is_file():
-            return
-        for line in history.read_text().splitlines():
-            if not line.strip():
-                continue
-            edit = json.loads(line)
+                offset += int((match['fraction'] or '').ljust(3, '0'))
+                self.connection.execute("INSERT OR IGNORE INTO call_images(session_id,path,offset_ms,source,created_at_ms,external_source) VALUES(?,?,?,'dropped',?,1)", (session, str(image), offset, image.stat().st_mtime_ns // 1_000_000))
+        edits = [row for row in rows if row.get('event') == 'edit']
+        if not edits and not any(row.get('event') == 'session_start' and row.get('edit_history_embedded') for row in rows):
+            history = md_path.with_name(md_path.stem + '-edits.jsonl')
+            if not history.is_file() and len(list(folder.glob('*_call.md'))) == 1:
+                history = folder / 'transcript-edits.jsonl'
+            if history.is_file():
+                try:
+                    candidates = [json.loads(line) for line in history.read_text().splitlines() if line.strip()]
+                except (UnicodeError, json.JSONDecodeError):
+                    candidates = []
+                edits = [row for row in candidates if isinstance(row, dict)]
+        for edit in edits:
             if edit.get('event') != 'edit' or edit.get('field') not in ('text', 'speaker'):
                 continue
             turn = self.connection.execute('SELECT id FROM utterances WHERE session_id=? AND channel=? AND start_ms=? AND end_ms=? ORDER BY id LIMIT 1', (session, edit.get('channel'), edit.get('start_ms'), edit.get('end_ms'))).fetchone()
             if turn:
                 self.connection.execute('INSERT INTO utterance_edits(utterance_id,session_id,field,before_value,after_value,author,at_ms) VALUES(?,?,?,?,?,?,?)', (turn[0], session, edit['field'], str(edit.get('before', '')), str(edit.get('after', '')), str(edit.get('author') or 'user'), int(edit.get('at_ms') or 0)))
 
-    def _import_export_targets(self, session_id):
+    def reserve_import_targets(self, session_id):
         """Reserve writable copies once. The original artifact paths remain valid aliases."""
         with self.transaction():
             session = self.connection.execute(
-                'SELECT s.legacy_source FROM sessions s JOIN export_outbox o ON o.session_id=s.id WHERE s.id=?',
+                'SELECT legacy_source FROM sessions WHERE id=?',
                 (session_id,)).fetchone()
             if not session or not session[0]:
                 return None
             source = Path(session[0])
-            originals = {source, source.with_suffix('.md'), source.with_suffix('.jsonl')}
-            if source.parent.name == 'Data' and source.name == 'transcript.jsonl':
-                originals.add(source.parent.parent/'transcript.md')
             existing = {row['kind']: Path(row['path']) for row in self.connection.execute(
-                "SELECT kind,path FROM artifacts WHERE session_id=? AND kind IN ('transcript_md','transcript_jsonl')",
-                (session_id,)) if Path(row['path']) not in originals}
+                "SELECT kind,path FROM artifacts WHERE session_id=? AND external_source=0 AND kind IN ('transcript_md','transcript_jsonl')",
+                (session_id,))}
             if 'transcript_md' in existing and 'transcript_jsonl' in existing:
                 return existing['transcript_md'], existing['transcript_jsonl']
             database_file = self.connection.execute('PRAGMA database_list').fetchone()['file']
@@ -536,6 +540,62 @@ class Database:
                 self.register_artifact(session_id, kind, path, state='pending')
             return targets
 
+    def edit_history(self, session_id):
+        return [row[0] for row in self.connection.execute("SELECT json_object('event','edit','start_ms',u.start_ms,'end_ms',u.end_ms,'channel',u.channel,'field',e.field,'before',e.before_value,'after',e.after_value,'author',e.author,'at_ms',e.at_ms) FROM utterance_edits e JOIN utterances u ON u.id=e.utterance_id WHERE e.session_id=? ORDER BY e.id", (session_id,))]
+
+    @contextlib.contextmanager
+    def publishing_aux_files(self):
+        created = {}
+        try:
+            yield created
+        except BaseException:
+            for path, identity in created.items():
+                try:
+                    current = path.lstat()
+                    if os.path.samestat(current, identity):
+                        path.unlink()
+                except FileNotFoundError:
+                    pass
+            raise
+
+    def publish_edit_history(self, session_id, md, edits, created):
+        if not edits:
+            return
+        previous = self.connection.execute("SELECT path,device,inode FROM call_aux_files WHERE session_id=? AND kind='edit_history'", (session_id,)).fetchone()
+        target = md.with_name(md.stem + '-edits.jsonl')
+        fd = None
+        if previous and Path(previous['path']).parent == md.parent:
+            registered = Path(previous['path'])
+            try:
+                existing = os.open(registered, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            except (FileNotFoundError, IsADirectoryError):
+                pass
+            except OSError as error:
+                if error.errno != errno.ELOOP:
+                    raise
+            else:
+                info = os.fstat(existing)
+                if (info.st_dev, info.st_ino) == (previous['device'], previous['inode']):
+                    target, fd = registered, existing
+                else:
+                    os.close(existing)
+        new_file = fd is None
+        if new_file:
+            try:
+                fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                fd, name = tempfile.mkstemp(prefix=md.stem + '-edits-', suffix='.jsonl', dir=md.parent)
+                target = Path(name)
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            info = os.fstat(stream.fileno())
+            if new_file:
+                created[target] = info
+            stream.truncate(0)
+            stream.writelines(line + '\n' for line in edits)
+            stream.flush()
+            os.fsync(stream.fileno())
+        self.connection.execute("INSERT INTO call_aux_files VALUES(?,'edit_history',?,?,?) ON CONFLICT(session_id,kind) DO UPDATE SET path=excluded.path,device=excluded.device,inode=excluded.inode", (session_id, str(target), info.st_dev, info.st_ino))
+
     def publish_exports(self, session_id, markdown_path, jsonl_path):
         """Render on a background worker under the database publication transaction.
 
@@ -544,8 +604,10 @@ class Database:
         A crash between per-file renames rolls back the ack; retry writes both.
         Never call from an audio callback or the UI thread.
         """
-        imported_targets = self._import_export_targets(session_id)
-        with self.transaction():
+        if not self.connection.execute('SELECT 1 FROM export_outbox WHERE session_id=?', (session_id,)).fetchone():
+            return False
+        imported_targets = self.reserve_import_targets(session_id)
+        with self.publishing_aux_files() as created, self.transaction():
             request = self.connection.execute('SELECT revision FROM export_outbox WHERE session_id=?', (session_id,)).fetchone()
             if not request:
                 return False
@@ -566,7 +628,7 @@ class Database:
                         dest == path and kind != expected for dest, kind in registered):
                     raise DatabaseError('Export path belongs to another artifact')
             lines = ['# Call transcript\n\n']
-            events = [{**json.loads(session['metadata_json']), 'event': 'session_start', 'started_at_ms': session['started_at_ms'], 'capture_backend': session['capture_backend'], 'window_title': session['call_title'] or '', 'calendar_title': session['meeting_title'] or ''}]
+            events = [{**json.loads(session['metadata_json']), 'event': 'session_start', 'edit_history_embedded': True, 'started_at_ms': session['started_at_ms'], 'capture_backend': session['capture_backend'], 'window_title': session['call_title'] or '', 'calendar_title': session['meeting_title'] or ''}]
             pipewire = session['capture_backend'] == 'pipewire'
             images = [dict(image) for image in self.connection.execute('SELECT offset_ms,path FROM call_images WHERE session_id=? ORDER BY offset_ms,id', (session_id,))]
             def image_line(image):
@@ -576,6 +638,8 @@ class Database:
                     link = link[len(folder):]
                 seconds = image['offset_ms'] // 1000
                 stamp = f'{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}'
+                if image['offset_ms'] % 1000:
+                    stamp += f".{image['offset_ms'] % 1000:03d}"
                 return f'![{stamp}](<{link}>)\n\n' if pipewire else f'- ![{stamp}](<{link}>)\n'
             for row in rows:
                 while images and images[0]['offset_ms'] <= row['start_ms']:
@@ -587,6 +651,9 @@ class Database:
                     lines.append(f"- **[{_mmss(row['start_ms'])} - {_mmss(row['end_ms'])}] {speaker}** *(channel {row['channel']} · app: {row['source_app'] or ''}, language: {row['language'] or ''})*: {row['text']}\n")
                 events.append({**json.loads(row.get('metadata_json') or '{}'), 'event': 'utterance', 'source_id': f"db:{session_id}:{row['id']}", 'channel': row['channel'], 'speaker': speaker, 'start_s': row['start_ms'] / 1000, 'end_s': row['end_ms'] / 1000, 'start_sec': row['start_ms'] / 1000, 'end_sec': row['end_ms'] / 1000, 'text': row['text'], 'language': row['language'] or '', 'source_app': row['source_app'] or ''})
             lines += [image_line(image) for image in images]
+            edits = self.edit_history(session_id)
+            self.publish_edit_history(session_id, targets[0], edits, created)
+            events += [json.loads(line) for line in edits]
             if session['ended_at_ms'] is not None:
                 events.append({'event': 'session_end', **json.loads(session['metadata_json']), 'duration_s': json.loads(session['metadata_json']).get('duration_s', (session['ended_at_ms'] - session['started_at_ms']) / 1000)})
             output = [(targets[0], 'transcript_md', ''.join(lines)), (targets[1], 'transcript_jsonl', ''.join(json.dumps(event, ensure_ascii=False) + '\n' for event in events))]
@@ -596,17 +663,11 @@ class Database:
                 names = registered.get((path, kind), [str(path)])
                 self.connection.executemany("INSERT INTO artifacts(session_id,kind,path,state,created_at_ms,sha256) VALUES(?,?,?,'ready',?,?) ON CONFLICT(path) DO UPDATE SET state='ready',sha256=excluded.sha256",
                                             [(session_id, kind, name, now_ms(), digest) for name in names])
-            edits = [row[0] for row in self.connection.execute("SELECT json_object('event','edit','start_ms',u.start_ms,'end_ms',u.end_ms,'channel',u.channel,'field',e.field,'before',e.before_value,'after',e.after_value,'author',e.author,'at_ms',e.at_ms) FROM utterance_edits e JOIN utterances u ON u.id=e.utterance_id WHERE e.session_id=? ORDER BY e.id", (session_id,))]
-            history = targets[0].parent / 'transcript-edits.jsonl'
-            if edits:
-                _atomic_text(history, ''.join(edit + '\n' for edit in edits))
-            elif history.exists():
-                history.unlink()
             self.connection.execute('DELETE FROM export_outbox WHERE session_id=? AND revision=?', (session_id, revision))
         return True
 
 
-_IMAGE_LINE = re.compile(r'^(?:- )?!\[(\d+):(\d+):(\d+)\]\(<(.+?)>\)$', re.MULTILINE)
+_IMAGE_LINE = re.compile(r'^(?:- )?!\[(\d+):(\d+):(\d+)(?:\.(?P<fraction>\d{1,3}))?\]\(<(?P<link>.+?)>\)$', re.MULTILINE)
 
 
 def _milliseconds(value):

@@ -77,14 +77,20 @@ static void images_and_corrections(void) {
   CHECK(!ascolto_storage_write(config, &writer, &turn));
 
   int64_t first = 0, second = 0;
-  CHECK(!ascolto_storage_image_add(config, session, original, 3000,
-                                   "screenshot", 1234, &first));
-  CHECK(!ascolto_storage_image_add(config, session, original, 9000, "dropped",
-                                   0, &second));
-  CHECK(first > 0 && second > first);
   char copy[1300], copy2[1300];
   snprintf(copy, sizeof(copy), "%s/Screenshots/Screen shot 1.png", folder);
   snprintf(copy2, sizeof(copy2), "%s/Screenshots/Screen shot 1 2.png", folder);
+  ascolto_db_t *db = NULL;
+  CHECK(!ascolto_storage_open(config, &db));
+  CHECK(!sqlite3_exec(ascolto_db_sqlite(db), "CREATE TRIGGER fail_queue BEFORE INSERT "
+      "ON export_outbox BEGIN SELECT RAISE(ABORT,'fixture queue failure'); END", NULL, NULL, NULL));
+  CHECK(ascolto_storage_image_add(config, session, original, 3456, "screenshot", 1234, &first));
+  CHECK(first == 0 && access(copy, F_OK) != 0 && count(db, "SELECT count(*) FROM call_images") == 0);
+  CHECK(!sqlite3_exec(ascolto_db_sqlite(db), "DROP TRIGGER fail_queue", NULL, NULL, NULL));
+  CHECK(!ascolto_storage_image_add(config, session, original, 3456, "screenshot", 1234, &first));
+  CHECK(first > 0 && !access(copy, R_OK) && count(db, "SELECT count(*) FROM call_images") == 1);
+  CHECK(!ascolto_storage_image_add(config, session, original, 9000, "dropped", 0, &second));
+  CHECK(second > first);
   char *text = contents(copy);
   CHECK(text && !strcmp(text, "PNGDATA"));
   free(text);
@@ -92,7 +98,7 @@ static void images_and_corrections(void) {
   text = contents(md);
   /* The first image sits between the turns, the second after the last. */
   char *one = text ? strstr(text, "First turn") : NULL;
-  char *image = text ? strstr(text, "![00:00:03](<Screenshots/Screen shot 1.png>)") : NULL;
+  char *image = text ? strstr(text, "![00:00:03.456](<Screenshots/Screen shot 1.png>)") : NULL;
   char *two = text ? strstr(text, "Second turn") : NULL;
   char *last = text ? strstr(text, "![00:00:09](<Screenshots/Screen shot 1 2.png>)") : NULL;
   CHECK(one && image && two && last && one < image && image < two && two < last);
@@ -110,8 +116,6 @@ static void images_and_corrections(void) {
   free(text);
   CHECK(ascolto_storage_image_remove(config, second) == SQLITE_NOTFOUND);
 
-  ascolto_db_t *db = NULL;
-  CHECK(!ascolto_storage_open(config, &db));
   int64_t utterance = 0;
   sqlite3_stmt *query = NULL;
   if (!sqlite3_prepare_v2(ascolto_db_sqlite(db),
@@ -127,8 +131,14 @@ static void images_and_corrections(void) {
   CHECK(!ascolto_storage_utterance_text(config, utterance, "First turn",
                                         "user"));
   CHECK(count(db, "SELECT count(*) FROM utterance_edits") == 0);
-  CHECK(!ascolto_storage_utterance_text(config, utterance, "Fixed turn",
-                                        "user"));
+  CHECK(!sqlite3_exec(ascolto_db_sqlite(db), "CREATE TRIGGER reject_history BEFORE INSERT ON "
+      "call_aux_files BEGIN SELECT RAISE(ABORT,'history registration failure'); END", NULL, NULL, NULL));
+  CHECK(!ascolto_storage_utterance_text(config, utterance, "Fixed turn", "user"));
+  CHECK(ascolto_storage_publish(db, session) != SQLITE_OK);
+  CHECK(access(edits, F_OK) != 0 && count(db, "SELECT count(*) FROM export_outbox") == 1);
+  CHECK(!sqlite3_exec(ascolto_db_sqlite(db), "DROP TRIGGER reject_history", NULL, NULL, NULL));
+  CHECK(!ascolto_storage_publish(db, session));
+  CHECK(access(edits, R_OK) == 0 && count(db, "SELECT count(*) FROM export_outbox") == 0);
   CHECK(!ascolto_storage_utterance_text(config, utterance, "First turn",
                                         "user"));
   CHECK(count(db, "SELECT count(*) FROM utterance_edits WHERE field='text'") ==
@@ -161,8 +171,58 @@ static void images_and_corrections(void) {
   CHECK(count(db, "SELECT count(*) FROM utterance_edits") == 0);
   ascolto_db_close(db);
 }
+/* Both imports point to the same external file. The first new attachment
+ * reserves a private copy before writing even when there are no text edits. */
+static void imported_images(void) {
+  char directory[] = "/tmp/ascolto-import-images-XXXXXX";
+  CHECK(mkdtemp(directory) != NULL);
+  char config[256], image[256], md[256], jsonl[256], screenshots[256];
+  snprintf(config, sizeof(config), "%s/config.json", directory);
+  snprintf(image, sizeof(image), "%s/Original.png", directory);
+  snprintf(screenshots, sizeof(screenshots), "%s/Screenshots", directory);
+  FILE *file = fopen(image, "w");
+  CHECK(file != NULL);
+  if (!file) return;
+  fputs("original", file);
+  fclose(file);
+  for (int hour = 10; hour <= 11; hour++) {
+    snprintf(md, sizeof(md), "%s/2026-10-15_%d-00-00_call.md", directory, hour);
+    snprintf(jsonl, sizeof(jsonl), "%s/2026-10-15_%d-00-00_call.jsonl", directory, hour);
+    file = fopen(md, "w");
+    CHECK(file != NULL);
+    if (!file) return;
+    fputs("- ![00:00:00.123](<Original.png>)\n", file);
+    fclose(file);
+    file = fopen(jsonl, "w");
+    CHECK(file != NULL);
+    if (!file) return;
+    fputs("{\"event\":\"session_end\",\"duration_s\":1}\n", file);
+    fclose(file);
+  }
+  ascolto_db_t *db = NULL;
+  CHECK(!ascolto_storage_open(config, &db));
+  CHECK(!ascolto_db_setting_set(db, "output_dir", directory));
+  CHECK(!ascolto_storage_bootstrap(config, "macos"));
+  CHECK(count(db, "SELECT count(*) FROM call_images WHERE external_source=1 AND offset_ms=123") == 2);
+  int64_t session = count(db, "SELECT min(session_id) FROM call_images");
+  int64_t borrowed = count(db, "SELECT min(id) FROM call_images");
+  int64_t added = 0;
+  CHECK(!ascolto_storage_image_add(config, session, image, 125, "dropped", 0, &added));
+  CHECK(added > borrowed && count(db, "SELECT count(*) FROM call_images WHERE external_source=0 "
+                                     "AND path LIKE '%/Edited transcripts/call-%/Screenshots/Original.png'") == 1);
+  CHECK(access(screenshots, F_OK) != 0);
+  CHECK(!ascolto_storage_image_remove(config, borrowed));
+  CHECK(!ascolto_storage_image_remove(config, added));
+  char *data = contents(image);
+  CHECK(data && !strcmp(data, "original"));
+  free(data);
+  CHECK(count(db, "SELECT count(*) FROM call_images WHERE external_source=1") == 1);
+  ascolto_db_close(db);
+}
+
 int main(void) {
   images_and_corrections();
+  imported_images();
   char *vocabulary =
       ascolto_storage_vocabulary(" Alpha, Beta\nName with spaces ");
   CHECK(vocabulary &&

@@ -324,7 +324,7 @@ def main(argv=None):
     parser.add_argument('--folder')
     parser.add_argument('--session-id', type=int)
     parser.add_argument('--input-budget', type=int, default=12000, help='Per-attempt recap source byte budget, also bounded by the model context')
-    parser.add_argument('action', choices=['bootstrap', 'publish', 'automatic', 'automatic_audio', 'recap', 'transcription', 'plan_transcription', 'import-folder'])
+    parser.add_argument('action', choices=['bootstrap', 'publish', 'automatic', 'automatic_audio', 'recap', 'transcription', 'plan_transcription', 'import-folder', 'prepare-import-edit'])
     args = parser.parse_args(argv)
     try:
         if args.action == 'bootstrap':
@@ -337,12 +337,16 @@ def main(argv=None):
             config.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             with Database(config.with_name('ascolto.sqlite3')) as db:
                 result = import_folder(db, args.folder, args.platform)
-        elif args.action == 'publish':
+        elif args.action in ('publish', 'prepare-import-edit'):
             if not args.session_id or args.session_id < 1:
                 raise DatabaseError('Choose a valid persisted session')
             with Database(Path(args.config).with_name('ascolto.sqlite3')) as db:
-                recover_exports(db, args.session_id)
-            result = {'message': 'Transcript exports published.'}
+                if args.action == 'prepare-import-edit':
+                    db.reserve_import_targets(args.session_id)
+                    result = {'message': 'Writable transcript paths reserved.'}
+                else:
+                    recover_exports(db, args.session_id)
+                    result = {'message': 'Transcript exports published.'}
         else:
             from ai_providers import ProviderManager
             manager = ProviderManager(args.config)

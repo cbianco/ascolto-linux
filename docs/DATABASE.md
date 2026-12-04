@@ -74,21 +74,38 @@ normalized absolute bound values, supporting apostrophes/Unicode and surviving
 future output-directory changes. `ascolto_db_sqlite()` exposes the same connection
 for additional bound queries, without bypassing its transaction/foreign keys.
 
-## Call images and transcript corrections (schema version 3)
+## Call images and transcript corrections (schema version 4)
 
-`call_images` holds images shown in a call's transcript: the absolute path of
-the call's own copy in `Screenshots/` beside `transcript.md`, a call-relative
-offset, its source (`screenshot`, `clipboard`, `dropped`, `pasted`) and the
-capture time when known. Rows belong to the call session, never to a
-retranscription version. `utterance_edits` is the append-only history of manual
-turn corrections (`text` or `speaker`, before/after values, author `user` or a
-model id); the utterance row keeps the current value, and a restore is a new
-row. `ascolto_storage_image_*` and `ascolto_storage_utterance_*` change them and
-republish at once. Both publishers place images between turns in
-`transcript.md` as relative `![HH:MM:SS](<Screenshots/name>)` lines and write
-the history to `transcript-edits.jsonl` beside it, naming turns by channel and
-offsets; folder import reads both back. Migrations run per version from each
-marker in `database_schema.sql`, after a `schema-v<N>-backup-*` copy.
+A captured or attached image has a managed copy in `Screenshots/` beside the
+call's writable Markdown transcript. An imported image refers to its original.
+`call_images.external_source` records this distinction. Multiple calls can refer
+to the same original. The first attachment or edit of an imported call reserves
+its writable transcript paths. Removing an imported image or deleting the call
+preserves the original image, transcripts and audio.
+
+`utterance_edits` records each correction and restore with the turn ID, field,
+before and after values, author and timestamp. Both publishers include the edit
+events in transcript JSONL and write a companion named after the Markdown stem
+(e.g. `transcript-edits.jsonl` or `2026-10-15_10-20-30_call-edits.jsonl`).
+`call_aux_files` records the path and filesystem identity of each managed
+companion and newly created image directory. A pre-existing or replaced file is
+left in place. V3 image references on imported sessions also stay external because
+v3 did not record which ones were attached after import. A v3 companion without
+a recorded filesystem identity is retained when a call is deleted. Image links include fractional seconds for subsecond offsets.
+Folder import accepts those links and whole seconds, embedded history, and
+legacy sidecars. In a flat archive a shared legacy sidecar can be matched only
+when there is a single call. The organizer copies each call's images, rewrites
+its Markdown links and relocates its history before deleting managed originals.
+
+A pending macOS Trash plan created by v3 has already lost its deleted session's
+ownership records. Migration preserves the original JSON under
+`macos.unverified-trash-v3.<original suffix>` in `native_settings`. Automatic
+recovery processes v4 `macos.trash.*` plans. Inspect the old volume, paths and
+identities with a read-only query:
+
+```sh
+sqlite3 -readonly /path/to/ascolto.sqlite3 "SELECT key,value FROM native_settings WHERE key GLOB 'macos.unverified-trash-v3.*';"
+```
 
 ## Exports and restart recovery
 

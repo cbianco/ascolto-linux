@@ -2569,9 +2569,9 @@ static void verify_delete_shared_root(const char *directory) {
 static void verify_delete_call_with_images(const char *directory) {
   NSFileManager *files = NSFileManager.defaultManager;
   NSString *config = [@(directory) stringByAppendingPathComponent:@"config.json"];
-  for (int emptied = 0; emptied < 2; emptied++) {
+  for (int variant = 0; variant < 3; variant++) {
     NSString *folder = [@(directory) stringByAppendingPathComponent:
-        emptied ? @"images-call-emptied" : @"images-call"];
+        [NSString stringWithFormat:@"images-call-%d", variant]];
     NSString *screenshots = [folder stringByAppendingPathComponent:@"Screenshots"];
     assert([files createDirectoryAtPath:screenshots withIntermediateDirectories:YES attributes:nil error:NULL]);
     NSString *transcript = [folder stringByAppendingPathComponent:@"transcript.md"];
@@ -2582,7 +2582,23 @@ static void verify_delete_call_with_images(const char *directory) {
     sqlite3 *db = open_database(directory);
     int64_t session = insert_session(db, "Con immagini", local_day_ms(-5, 9, 0), local_day_ms(-5, 9, 5), "{}");
     insert_artifact(db, session, "transcript_md", transcript.fileSystemRepresentation, "ready");
-    if (!emptied) {
+    for (NSString *path in @[screenshots, edits]) {
+      struct stat st;
+      assert(!lstat(path.fileSystemRepresentation, &st));
+      char *sql = sqlite3_mprintf("INSERT INTO call_aux_files VALUES(%lld,%Q,%Q,%lld,%lld)",
+          session, [path isEqual:edits] ? "edit_history" : "image_directory",
+          path.fileSystemRepresentation, (sqlite3_int64)st.st_dev, (sqlite3_int64)st.st_ino);
+      assert(sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK);
+      sqlite3_free(sql);
+    }
+    if (variant == 2) {
+      assert([@"Unrelated replacement" writeToFile:edits atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+      assert([@"External image" writeToFile:image atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+      char *sql = sqlite3_mprintf("INSERT INTO call_images(session_id,path,offset_ms,source,created_at_ms,external_source)"
+                                 " VALUES(%lld,%Q,1000,'dropped',1,1)", session, image.fileSystemRepresentation);
+      assert(sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK);
+      sqlite3_free(sql);
+    } else if (variant == 0) {
       assert([@"png" writeToFile:image atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
       char sql[2048];
       snprintf(sql, sizeof(sql), "INSERT INTO call_images(session_id,path,offset_ms,source,created_at_ms)"
@@ -2601,7 +2617,13 @@ static void verify_delete_call_with_images(const char *directory) {
     NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:10];
     while (!done && limit.timeIntervalSinceNow > 0) pump_run_loop(0.05);
     assert(done && deleted);
-    assert(![files fileExistsAtPath:folder]);
+    if (variant == 2) {
+      assert([[NSString stringWithContentsOfFile:edits encoding:NSUTF8StringEncoding error:NULL] isEqual:@"Unrelated replacement"]);
+      assert([[NSString stringWithContentsOfFile:image encoding:NSUTF8StringEncoding error:NULL] isEqual:@"External image"]);
+      assert(![files fileExistsAtPath:transcript]);
+    } else {
+      assert(![files fileExistsAtPath:folder]);
+    }
     assert(moved.count == 1);
     for (NSString *path in moved) assert([files removeItemAtPath:path error:NULL]);
   }

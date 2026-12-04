@@ -54,7 +54,8 @@ static int migration_backup(ascolto_db_t *db, const char *path, int version) {
  * and end at the next version's marker. */
 static const char *const migration_markers[]={NULL,NULL,
     "-- Native deferred transcription schema version 2.",
-    "-- Call images and transcript corrections schema version 3."};
+    "-- Call images and transcript corrections schema version 3.",
+    "-- Archive ownership and recap source schema version 4."};
 static int migrate_to(ascolto_db_t *db, int version) {
     const char *begin=strstr(schema,migration_markers[version]);
     if(!begin) return SQLITE_SCHEMA;
@@ -95,7 +96,7 @@ int ascolto_db_open(const char *path, int timeout, ascolto_db_t **out, char *err
         if((rc=pragma(db->sql,"PRAGMA user_version",&version))!=SQLITE_OK) { exec(db,"ROLLBACK"); goto failed; }
         if(!version) {
             rc=exec(db,schema);
-            if(rc==SQLITE_OK) rc=exec(db,"INSERT INTO schema_migrations VALUES(3,CAST(strftime('%s','now') AS INTEGER)*1000); PRAGMA application_id=1095975756; PRAGMA user_version=3");
+            if(rc==SQLITE_OK) rc=exec(db,"INSERT INTO schema_migrations VALUES(4,CAST(strftime('%s','now') AS INTEGER)*1000); PRAGMA application_id=1095975756; PRAGMA user_version=4");
         } else if(version!=ASCOLTO_DATABASE_VERSION) rc=SQLITE_SCHEMA;
         if(rc!=SQLITE_OK) { char saved[256]; copy_error(saved,sizeof(saved),db->error); exec(db,"ROLLBACK"); copy_error(db->error,sizeof(db->error),saved); goto failed; }
         if((rc=exec(db,"COMMIT"))!=SQLITE_OK) goto failed;

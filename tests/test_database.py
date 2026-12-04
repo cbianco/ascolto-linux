@@ -57,7 +57,7 @@ class DatabaseTests(unittest.TestCase):
             source.execute("INSERT INTO sessions(id,started_at_ms,state,capture_backend) VALUES(17,1000,'completed','test')")
             source.execute("INSERT INTO utterances(session_id,channel,start_ms,end_ms,text) VALUES(17,'MIC',0,10,'Keep original')")
         with storage.Database(path) as migrated:
-            self.assertEqual(migrated.connection.execute('PRAGMA user_version').fetchone()[0], 3)
+            self.assertEqual(migrated.connection.execute('PRAGMA user_version').fetchone()[0], 4)
             self.assertEqual(migrated.connection.execute('SELECT text FROM utterances').fetchone()[0], 'Keep original')
             self.assertEqual(migrated.connection.execute('SELECT version FROM schema_migrations ORDER BY version').fetchall()[0][0], 1)
             self.assertEqual(migrated.connection.execute('SELECT count(*) FROM native_transcription_jobs').fetchone()[0], 0)
@@ -71,6 +71,29 @@ class DatabaseTests(unittest.TestCase):
             pass
         self.assertEqual(len([p for p in self.root.glob(path.name + '.schema-v1-backup-*') if not p.name.endswith(('-wal', '-shm'))]), 1)
 
+    def test_v3_migration_preserves_imported_assets_and_unverified_trash_plans(self):
+        path = self.root / 'v3.sqlite3'
+        schema = Path(storage.__file__).with_name('database_schema.sql').read_text()
+        source = '/external/Edited transcripts/call-old/Data/transcript.jsonl'
+        md = '/external/Edited transcripts/call-old/transcript.md'
+        private = '/settings/Edited transcripts/call-5-private/transcript.md'
+        plan = json.dumps({'/external/user-file.png': {'volume': 'fixture', 'files': {}}})
+        with sqlite3.connect(path) as old:
+            old.executescript(schema.split('-- Archive ownership and recap source schema version 4.')[0])
+            old.execute('INSERT INTO schema_migrations VALUES(3,0)')
+            old.execute(f'PRAGMA application_id={storage.APPLICATION_ID}')
+            old.execute('PRAGMA user_version=3')
+            old.execute("INSERT INTO sessions(id,started_at_ms,state,capture_backend,legacy_source) VALUES(5,1,'completed','test',?)", (source,))
+            for file, kind in ((md, 'transcript_md'), (source, 'transcript_jsonl'), (private, 'transcript_md')):
+                old.execute("INSERT INTO artifacts(session_id,kind,path,state,created_at_ms) VALUES(5,?,?,'ready',1)", (kind, file))
+            old.execute("INSERT INTO call_images(session_id,path,offset_ms,source,created_at_ms) VALUES(5,'/external/photo.png',123,'dropped',1)")
+            old.execute("INSERT INTO native_settings VALUES('macos.trash.abc',?)", (plan,))
+        with storage.Database(path) as db:
+            self.assertEqual(dict(db.connection.execute('SELECT path,external_source FROM artifacts')), {source: 1, md: 1, private: 0})
+            self.assertEqual(tuple(db.connection.execute('SELECT offset_ms,external_source FROM call_images').fetchone()), (123, 1))
+            self.assertEqual(dict(db.connection.execute("SELECT key,value FROM native_settings")), {'macos.unverified-trash-v3.abc': plan})
+            self.assertFalse(list(db.connection.execute('PRAGMA foreign_key_check')))
+
     def test_version_two_migration_adds_images_and_corrections(self):
         path = self.root / "version-two.sqlite3"
         schema = Path(storage.__file__).with_name('database_schema.sql').read_text()
@@ -82,8 +105,8 @@ class DatabaseTests(unittest.TestCase):
             source.execute("INSERT INTO sessions(id,started_at_ms,state,capture_backend) VALUES(5,1000,'completed','test')")
         with storage.Database(path) as migrated:
             connection = migrated.connection
-            self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 3)
-            self.assertEqual([row[0] for row in connection.execute('SELECT version FROM schema_migrations ORDER BY version')], [2, 3])
+            self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 4)
+            self.assertEqual([row[0] for row in connection.execute('SELECT version FROM schema_migrations ORDER BY version')], [2, 3, 4])
             self.assertEqual(connection.execute('SELECT count(*) FROM call_images').fetchone()[0], 0)
             self.assertEqual(connection.execute('SELECT count(*) FROM utterance_edits').fetchone()[0], 0)
         self.assertEqual(len([p for p in self.root.glob(path.name + '.schema-v2-backup-*') if not p.name.endswith(('-wal', '-shm'))]), 1)
@@ -104,7 +127,7 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(source.execute('PRAGMA user_version').fetchone()[0], 1)
             self.assertEqual(source.execute("SELECT count(*) FROM sqlite_master WHERE name='native_transcription_jobs'").fetchone()[0], 0)
         with storage.Database(path) as recovered:
-            self.assertEqual(recovered.connection.execute('PRAGMA user_version').fetchone()[0], 3)
+            self.assertEqual(recovered.connection.execute('PRAGMA user_version').fetchone()[0], 4)
 
     def test_native_schema_is_current(self):
         subprocess.run([sys.executable, str(Path(storage.__file__).with_name('generate_database_schema.py')), '--check'], check=True)
@@ -338,22 +361,71 @@ class DatabaseTests(unittest.TestCase):
         (shots / 'Shot one.png').write_bytes(b'png')
         turn = self.scalar("SELECT id FROM utterances WHERE text='Fixed text'")
         with self.db.transaction():
-            self.db.connection.execute("INSERT INTO call_images(session_id,path,offset_ms,source,created_at_ms) VALUES(?,?,3000,'screenshot',1)", (session, str((shots / 'Shot one.png').resolve())))
+            self.db.connection.execute("INSERT INTO call_images(session_id,path,offset_ms,source,created_at_ms) VALUES(?,?,3456,'screenshot',1)", (session, str((shots / 'Shot one.png').resolve())))
             self.db.connection.execute("INSERT INTO utterance_edits(utterance_id,session_id,field,before_value,after_value,author,at_ms) VALUES(?,?,'text','Fixd text','Fixed text','user',7)", (turn, session))
             self.db.connection.execute('INSERT INTO export_outbox(session_id,updated_at_ms) VALUES(?,1) ON CONFLICT(session_id) DO UPDATE SET revision=revision+1', (session,))
         md, jsonl = self.root / '2026-10-15_10-20-30_call.md', self.root / '2026-10-15_10-20-30_call.jsonl'
         self.assertTrue(self.db.publish_exports(session, md, jsonl))
         text = md.read_text()
-        self.assertLess(text.index('Fixed text'), text.index('![00:00:03](<Screenshots/Shot one.png>)'))
+        self.assertLess(text.index('Fixed text'), text.index('![00:00:03.456](<Screenshots/Shot one.png>)'))
         self.assertLess(text.index('Shot one.png'), text.index('Later'))
-        history = (self.root / 'transcript-edits.jsonl').read_text()
+        history = md.with_name(md.stem + '-edits.jsonl').read_text()
         self.assertIn('"before":"Fixd text"', history)
         with storage.Database(self.root / 'imported.sqlite3') as imported:
             imported_session = imported.import_session(jsonl, 'UTC')
             connection = imported.connection
-            self.assertEqual(connection.execute('SELECT offset_ms FROM call_images WHERE session_id=?', (imported_session,)).fetchone()[0], 3000)
+            self.assertEqual(connection.execute('SELECT offset_ms FROM call_images WHERE session_id=?', (imported_session,)).fetchone()[0], 3456)
             self.assertEqual(connection.execute('SELECT before_value,author FROM utterance_edits').fetchone()[:], ('Fixd text', 'user'))
             self.assertEqual(connection.execute('SELECT u.text FROM utterance_edits e JOIN utterances u ON u.id=e.utterance_id').fetchone()[0], 'Fixed text')
+
+    def test_flat_calls_share_imported_image_but_keep_independent_edit_histories(self):
+        shared = self.root / 'shared.png'
+        shared.write_bytes(b'original')
+        unrelated = self.root / 'transcript-edits.jsonl'
+        unrelated.write_bytes(b'unrelated file')
+        calls = []
+        for hour in ('10', '11'):
+            session = self.session()
+            turn = self.db.append_utterance(session, 'MIC', 1000, 2000, hour, 'ME')
+            md = self.root / f'2026-10-15_{hour}-20-30_call.md'
+            self.db.connection.execute("INSERT INTO call_images(session_id,path,offset_ms,source,created_at_ms) VALUES(?,?,1000,'dropped',1)", (session, str(shared)))
+            calls.append((session, turn, md, hour))
+            self.db.publish_exports(session, md, md.with_suffix('.jsonl'))
+            self.db.connection.execute("INSERT INTO utterance_edits(utterance_id,session_id,field,before_value,after_value,author,at_ms) VALUES(?,?,'text',?,?,'user',1)", (turn, session, 'old-' + hour, hour))
+        for session, turn, md, hour in calls + list(reversed(calls)):
+            self.db.connection.execute('INSERT INTO export_outbox(session_id,updated_at_ms) VALUES(?,1)', (session,))
+            self.db.publish_exports(session, md, md.with_suffix('.jsonl'))
+        self.assertEqual(unrelated.read_bytes(), b'unrelated file')
+        with storage.Database(self.root / 'reader.sqlite3') as db:
+            for session, turn, md, hour in reversed(calls):
+                self.assertIn('old-' + hour, md.with_name(md.stem + '-edits.jsonl').read_text())
+                imported = db.import_session(md)
+                self.assertEqual(db.connection.execute('SELECT before_value FROM utterance_edits WHERE session_id=?', (imported,)).fetchone()[0], 'old-' + hour)
+            refs = list(db.connection.execute('SELECT path, external_source FROM call_images'))
+            self.assertEqual([tuple(row) for row in refs], [(str(shared.resolve()), 1)] * 2)
+
+    def test_first_history_publication_retries_without_claiming_replaced_or_unregistered_files(self):
+        session = self.session()
+        turn = self.db.append_utterance(session, 'MIC', 0, 100, 'fixed', 'ME')
+        self.db.connection.execute("INSERT INTO utterance_edits(utterance_id,session_id,field,before_value,after_value,author,at_ms) VALUES(?,?,'text','old','fixed','user',1)", (turn, session))
+        md = self.root / 'flat.md'
+        self.db.connection.execute("CREATE TRIGGER reject_registration BEFORE INSERT ON call_aux_files BEGIN SELECT RAISE(ABORT,'pending'); END")
+        for _ in range(2):
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.db.publish_exports(session, md, md.with_suffix('.jsonl'))
+            self.assertEqual(list(self.root.glob('flat-edits*.jsonl')), [])
+        self.db.connection.execute('DROP TRIGGER reject_registration')
+        self.db.publish_exports(session, md, md.with_suffix('.jsonl'))
+        registered = Path(self.scalar("SELECT path FROM call_aux_files WHERE kind='edit_history'"))
+        replacement = self.root / 'replacement.tmp'
+        replacement.write_bytes(b'unknown')
+        replacement.replace(registered)
+        self.db.connection.execute('INSERT INTO export_outbox(session_id,updated_at_ms) VALUES(?,1)', (session,))
+        self.db.publish_exports(session, md, md.with_suffix('.jsonl'))
+        self.assertEqual(registered.read_bytes(), b'unknown')
+        new_path = Path(self.scalar("SELECT path FROM call_aux_files WHERE kind='edit_history'"))
+        self.assertNotEqual(registered, new_path)
+        self.assertIn('fixed', new_path.read_text())
 
     def test_export_crash_recovery_and_no_audio_changes(self):
         session = self.session()
