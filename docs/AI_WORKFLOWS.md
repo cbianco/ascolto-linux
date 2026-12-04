@@ -145,9 +145,10 @@ is exported by that name on either channel: one line of at most 64 characters,
 no control characters, no surrounding spaces. `load_turns(..., allow_empty=True)` permits an empty local
 transcript for full-audio recovery.
 
-Full transcription is the default cloud scope. A macOS source is the original
-stereo archive, left MIC and right SYS. Linux can pass
-`{"MIC": "/absolute/mic.flac", "SYS": "/absolute/sys.flac"}` instead. The runner
+Full transcription is the default cloud scope. New macOS calls provide two mono
+AAC files, `Audio/microphone.m4a` (MIC) and `Audio/call.m4a` (SYS). Linux provides
+a pair of FLAC files. Older macOS calls provide a stereo archive with MIC on the
+left and SYS on the right. The runner
 decodes each channel independently to private 16 kHz mono PCM and submits all
 30-second intervals, including intervals absent from local ASR. Returned outer
 offsets cover the original audio timeline. ME remains certain on MIC. SYS is
@@ -163,7 +164,10 @@ cannot recover missing local turns. Its distinct artifacts are
 verbose timing; invalid/out-of-range provider offsets fail validation. Missing
 provider timing is an empty array, never fabricated timestamps.
 
-Recap uses redacted transcript text, not audio. Its default source is the selected on-device transcript (Whistle by default).
+Recap uses redacted transcript text. In macOS call detail, generating a recap
+uses the local transcript version on screen, including its saved corrections.
+The job belongs to the original call and records the source version and edit
+revision in `recap_sources`.
 An explicit cloud-derived transcript can be selected with
 `source_kind="cloud_transcription"` or `"cloud_refinement"`; this provenance is
 recorded in the output. Empty cloud-result intervals are not speech evidence. It extracts bounded chunks, validates

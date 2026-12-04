@@ -247,10 +247,10 @@ have: **In attesa di trascrizione** while its post-call job waits,
 audio** while the audio archive is still pending. The same text ends the detail
 header's meta line. The list reloads on transcription-queue changes and every
 few seconds while a listed call is still processing. A call recorded in this run
-of the app posts one silent system notification when it is ready (transcript
-done, audio compressed or not kept) or its transcription failed; clicking it
-opens that call's detail. Retranscription versions post nothing, and nothing is
-posted outside an app bundle.
+of the bundled app posts a silent notification when transcription finishes and
+the requested audio is ready. Transcription or audio-save failures have their
+own notification. A successful retry can notify again. Clicking a notification
+opens the call by ID, including calls outside the current search or page.
 
 ## Call detail (macOS v2)
 
@@ -278,7 +278,9 @@ the call, else at the player position. During a call `image_capture.m` adds
 screenshots (Spotlight, with a 15 s tail after the end) and clipboard images,
 outside pauses, and posts a grouped notification with the thumbnail whose click
 opens the call on the Transcript tab scrolled to the image; three switches under
-Trascrizione › Immagini control them. After the call a turn is corrected in
+Trascrizione › Immagini control them. The switches take effect at the start of
+the next call. During capture, each switch also shows the current call's setting.
+After the call a turn is corrected in
 place by double-click or right-click Correggi (Return saves, Shift-Return breaks
 the line, Escape cancels); Sposta a parlante and the speaker editor's "Solo
 questo turno" move one turn, also to a new speaker; Cronologia lists every step
