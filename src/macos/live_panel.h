@@ -31,6 +31,9 @@ static inline NSInteger AscoltoLivePanelTextSizeIndex(void) {
 @property (nonatomic, assign) NSInteger channel;
 @property (nonatomic, assign) BOOL mic;
 @property (nonatomic, assign) NSUInteger ordinal;
+@property (nonatomic) int64_t archiveSegment;
+@property (nonatomic) BOOL translationRequested;
+@property (nonatomic) BOOL translationPending;
 @property (nonatomic, assign) double startSeconds;
 @property (nonatomic, assign) double endSeconds;
 @property (nonatomic, assign) BOOL refined;

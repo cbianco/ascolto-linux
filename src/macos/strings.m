@@ -548,6 +548,7 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"Waiting for someone to speak": @"In attesa che qualcuno parli",
             @"The translation appears here, phrase by phrase.": @"La traduzione compare qui, frase per frase.",
             @"Back to live": @"Torna al live",
+            @"Live captions could not be saved.": @"Impossibile salvare i sottotitoli live.",
             @"Excluded from screen sharing when possible": @"Escluso dalla condivisione quando possibile",
             @"Click to confirm": @"Clic per confermare",
             @"End?": @"Termina?",

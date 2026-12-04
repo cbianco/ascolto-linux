@@ -505,26 +505,6 @@ void ascolto_live_pipeline_flush(ascolto_live_pipeline_t *pipeline) {
     ascolto_live_vad_flush(pipeline->vad, pipeline_turn, pipeline);
 }
 
-void ascolto_live_translation_summary(const char *path, int *ok, int *unavailable) {
-    if (ok) *ok = 0;
-    if (unavailable) *unavailable = 0;
-    if (!path || !*path) return;
-    FILE *file = fopen(path, "rb");
-    if (!file) return;
-    char *line = NULL;
-    size_t capacity = 0;
-    while (getline(&line, &capacity, file) >= 0) {
-        if (!strstr(line, "\"event\":\"live_translation\"")) continue;
-        if (strstr(line, "\"status\":\"ok\"")) {
-            if (ok) (*ok)++;
-        } else if (strstr(line, "\"status\":\"unavailable\"")) {
-            if (unavailable) (*unavailable)++;
-        }
-    }
-    free(line);
-    fclose(file);
-}
-
 /* Keeps the store bounded without cutting a multi-byte character: a truncated
  * UTF-8 sequence makes Foundation decode nil and blank the panel. */
 static void copy_utf8(char *destination, size_t capacity, const char *text) {
@@ -565,6 +545,7 @@ uint32_t ascolto_live_turns_append(ascolto_live_turns_t *turns, ascolto_channel_
     int index = live_turn_channel_index(channel);
     turn->channel = (ascolto_channel_t)index;
     turn->ordinal = ++turns->next_ordinal[index];
+    turns->revision++;
     turn->start_s = start_s;
     turn->end_s = end_s;
     turn->state = ASCOLTO_LIVE_TURN_DRAFT;
@@ -614,7 +595,10 @@ bool ascolto_live_turns_replace(ascolto_live_turns_t *turns, ascolto_channel_t c
         memcpy(turn->text, refined, length + 1);
         turn->translation[0] = '\0';
         turn->translated = false;
+        if (turn->translation_state != ASCOLTO_LIVE_TRANSLATION_OFF)
+            turn->translation_state = ASCOLTO_LIVE_TRANSLATION_WAITING;
     }
+    turns->revision++;
     turn->state = ASCOLTO_LIVE_TURN_REFINED;
     return true;
 }
@@ -627,6 +611,7 @@ bool ascolto_live_turns_set_translation(ascolto_live_turns_t *turns, ascolto_cha
     if (!ok || !translation || !translation[0]) return false;
     copy_utf8(turn->translation, sizeof(turn->translation), translation);
     turn->translated = true;
+    turns->revision++;
     return true;
 }
 

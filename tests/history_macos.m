@@ -1983,9 +1983,10 @@ static int64_t seed_translation_call(const char *directory, int64_t *mic_session
   /* Translation was on from 8 s, off, then on again at 60 s. Each runtime's
    * segment times restart at zero, so the start events place them. */
   translation_append_text(translation, translation_start_line(8.0));
-  translation_append_text(translation, translation_segment_line(
-      5.0, 10.0, @"We should ship the beta next week.",
-      @"Dovremmo rilasciare la beta la prossima settimana."));
+  translation_append_text(translation,
+      @"{\"event\":\"live_translation\",\"channel\":\"SYS\",\"turn\":1,\"start_s\":5,\"end_s\":10,\"text\":\"Beta draft\"}\n"
+      "{\"event\":\"refined\",\"channel\":\"SYS\",\"turns\":[{\"turn\":1,\"text\":\"We should ship the beta next week.\"}]}\n"
+      "{\"event\":\"translated\",\"channel\":\"SYS\",\"turn\":1,\"translation\":{\"status\":\"ok\",\"text\":\"Dovremmo rilasciare la beta la prossima settimana.\"}}\n");
   translation_append_text(translation, translation_segment_line(
       34.0, 40.0, @"I need to test the rollback first.",
       @"Devo prima testare il rollback."));
@@ -1993,9 +1994,9 @@ static int64_t seed_translation_call(const char *directory, int64_t *mic_session
       35.0, 37.0, @"I need to test the rollback first.",
       @"E provo il piano B."));
   translation_append_text(translation, translation_start_line(60.0));
-  translation_append_text(translation, translation_segment_line(
-      6.0, 12.0, @"Let's make a decision by Friday.",
-      @"Prendiamo una decisione entro venerdì."));
+  translation_append_text(translation,
+      @"{\"event\":\"live_translation\",\"channel\":\"SYS\",\"turn\":1,\"start_s\":6,\"end_s\":12,\"text\":\"Let’s make a decision by Friday.\"}\n"
+      "{\"event\":\"translated\",\"channel\":\"SYS\",\"turn\":1,\"translation\":{\"status\":\"ok\",\"text\":\"Prendiamo una decisione entro venerdì.\"}}\n");
   translation_append_text(translation, translation_segment_line(
       33.0, 39.0, @"I can send the client demo on Tuesday.",
       @"Posso inviare la demo al cliente martedì."));
@@ -4802,6 +4803,56 @@ static void verify_live_panel_search(AscoltoMenuController *controller,
   searchBar = [live valueForKey:@"searchBar"];
   assert(searchBar.hidden);
 
+  clear_live_turns(app);
+  for (int i = 0; i < ASCOLTO_LIVE_TURNS_MAX; ++i)
+    append_search_turn(app, "01:00", "Recent sentence", NULL);
+  [live refresh];
+  append_search_turn(app, "02:00", "Replacement at capacity", NULL);
+  [live refresh];
+  assert(view_has_text(content, @"Replacement at capacity"));
+  pthread_mutex_lock(&app->live_lock);
+  uint32_t ordinal = app->live_turns.turns[app->live_turns.count - 1].ordinal;
+  assert(ascolto_live_turns_replace(&app->live_turns, ASCOLTO_CHANNEL_SYS, ordinal, "Corrected at capacity"));
+  assert(ascolto_live_turns_set_translation(&app->live_turns, ASCOLTO_CHANNEL_SYS, ordinal, "Corrected at capacity", "Italian at capacity", true));
+  pthread_mutex_unlock(&app->live_lock);
+  [live refresh];
+  assert(view_has_text(content, @"Corrected at capacity") && view_has_text(content, @"Italian at capacity"));
+
+  NSString *archived = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+  NSString *records = @"{\"event\":\"live_translation_start\",\"start_offset_s\":15}\n"
+      "{\"event\":\"live_translation\",\"channel\":\"MIC\",\"turn\":1,\"start_s\":1,\"end_s\":2,\"text\":\"Old draft\"}\n"
+      "{\"event\":\"refined\",\"channel\":\"MIC\",\"turns\":[{\"turn\":1,\"text\":\"Corrected phrase\"}]}\n"
+      "{\"event\":\"translated\",\"channel\":\"MIC\",\"turn\":1,\"translation\":{\"text\":\"Archived-only translation\",\"status\":\"ok\"}}\n";
+  assert([records writeToFile:archived atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+  pthread_mutex_lock(&app->live_lock);
+  snprintf(app->live_turns.archive_path, sizeof(app->live_turns.archive_path), "%s", archived.fileSystemRepresentation);
+  app->live_turns.archive_revision++;
+  pthread_mutex_unlock(&app->live_lock);
+  [search performClick:nil];
+  editor = (NSTextView *)field.currentEditor;
+  [[editor textStorage] replaceCharactersInRange:NSMakeRange(0, editor.string.length) withString:@"archived-only"];
+  [editor didChangeText];
+  for (int i = 0; i < 80 && ![count.stringValue isEqual:@"1 di 1"]; i++) pump_run_loop(0.05);
+  assert([count.stringValue isEqual:@"1 di 1"]);
+  assert(view_has_text(content, @"Archived-only translation") && view_has_text(content, @"Corrected phrase"));
+  assert(view_has_text(content, @"00:16"));
+  [[editor textStorage] replaceCharactersInRange:NSMakeRange(0, editor.string.length) withString:@"Corrected"];
+  [editor didChangeText];
+  for (int i = 0; i < 80 && ![count.stringValue isEqual:@"1 di 2"]; i++) pump_run_loop(0.05);
+  assert([count.stringValue isEqual:@"1 di 2"] && view_has_text(content, @"Corrected phrase"));
+  [next performClick:nil];
+  assert([count.stringValue isEqual:@"2 di 2"] && view_has_text(content, @"Corrected at capacity"));
+  [previous performClick:nil];
+  assert(view_has_text(content, @"Corrected phrase"));
+  pthread_mutex_lock(&app->live_lock);
+  app->live_turns.archive_path[0] = 0;
+  app->live_turns.write_failed = true;
+  pthread_mutex_unlock(&app->live_lock);
+  [live refresh];
+  assert(!view_has_text(content, @"Archived-only translation"));
+  assert(view_has_text(content, ASTR(@"Live captions could not be saved.")));
+  clear_live_turns(app);
+  assert([NSFileManager.defaultManager removeItemAtPath:archived error:NULL]);
   [searchClose performClick:nil];
 
   [close performClick:nil];

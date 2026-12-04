@@ -2,6 +2,7 @@
 #define ASCOLTO_LIVE_TRANSLATION_H
 
 #include "ascolto/audio_types.h"
+#include "ascolto/live_archive.h"
 #include "ascolto/local_stt.h"
 
 #include <stdbool.h>
@@ -141,6 +142,13 @@ typedef enum {
     ASCOLTO_LIVE_TURN_REFINED = 1
 } ascolto_live_turn_state_t;
 
+typedef enum {
+    ASCOLTO_LIVE_TRANSLATION_OFF,
+    ASCOLTO_LIVE_TRANSLATION_WAITING,
+    ASCOLTO_LIVE_TRANSLATION_IN_FLIGHT,
+    ASCOLTO_LIVE_TRANSLATION_FINISHED
+} ascolto_live_translation_state_t;
+
 typedef struct {
     ascolto_channel_t channel;
     uint32_t ordinal;
@@ -152,6 +160,10 @@ typedef struct {
     bool settled;
     /* The runtime already appended this turn to the live Markdown. */
     bool exported;
+    int64_t archive_segment;
+    double recording_offset_s;
+    uint64_t translation_epoch;
+    ascolto_live_translation_state_t translation_state;
     char language[ASCOLTO_LIVE_TURN_LANGUAGE_MAX];
     char text[ASCOLTO_LIVE_TURN_TEXT_MAX];
     char translation[ASCOLTO_LIVE_TURN_TEXT_MAX];
@@ -163,6 +175,10 @@ typedef struct {
     int count;
     /* Next ordinal per channel; 0 means the next append gets 1. */
     uint32_t next_ordinal[2];
+    uint64_t revision;
+    uint64_t archive_revision;
+    bool write_failed;
+    char archive_path[1024];
 } ascolto_live_turns_t;
 
 void ascolto_live_turns_reset(ascolto_live_turns_t *turns);
@@ -286,9 +302,6 @@ typedef struct {
     const char *model;
 } ascolto_live_refiner_t;
 
-/* Counts the caption events in a call's live JSONL: `ok` reached the provider,
- * `unavailable` did not. The header alone is zero turns, not a translation. */
-void ascolto_live_translation_summary(const char *path, int *ok, int *unavailable);
 
 /* --------------------------------------------------------------------------
  * Bounded worker. The producer never blocks: overflow is counted and the

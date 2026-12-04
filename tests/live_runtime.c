@@ -1009,6 +1009,7 @@ int main(void) {
     ascolto_live_runtime_t *runtime = ascolto_live_runtime_start(&app);
     check(runtime != NULL, "live runtime starts");
     if (!runtime) return 1;
+    ascolto_live_runtime_set_translator_for_testing(runtime, fake_translate, NULL);
     const char *live_keywords = ascolto_live_runtime_keywords(runtime);
     check(strstr(live_keywords, "PipeWire") != NULL, "live Whistle receives the saved keyword");
     check(strstr(live_keywords, "\nGiulia Bianchi\n") != NULL &&

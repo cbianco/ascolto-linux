@@ -22,7 +22,7 @@ LDFLAGS  := vendor/needle/libneedle.a build/echo/libspeexdsp.a -lc++ -lsqlite3 -
 # Keep offline simulation and acoustic fixtures out of the shipped app.
 SESSION_SRCS := src/deferred_store.c src/macos/deferred.c src/local_stt.c src/database.c src/storage.c src/ai_settings.c src/filesystem.c src/diagnostics.c src/config.c src/mic_monitor.c \
                 src/macos/whistle_engine.c src/macos/diarizer.c src/macos/recap.c \
-                src/live_session.c src/live_translation.c src/macos/live_runtime.c src/macos/live_refiner.c src/macos/translation.c src/macos/transcript.c src/capture_buffer.c src/audio_processing.c src/echo.c
+                src/live_session.c src/live_archive.c src/live_translation.c src/macos/live_runtime.c src/macos/live_refiner.c src/macos/translation.c src/macos/transcript.c src/capture_buffer.c src/audio_processing.c src/echo.c
 CAPTURE_SRCS := src/capture_macos.c
 OFFLINE_SRCS := src/wav_audio.c tests/capture_buffer_verify.c src/simulated_monitor.c src/vad.c src/session.c src/room_bench.c
 APP_SRCS := src/macos/retranscribe.c $(SESSION_SRCS) $(CAPTURE_SRCS) src/macos/control.m src/macos/settings.m src/macos/activity.m src/macos/theme.m src/macos/strings.m src/macos/history.m src/macos/calls.m src/macos/player.m src/macos/live_panel.m src/macos/live_text.m src/macos/onboarding.m src/macos/ready_notifier.m src/macos/image_capture.m src/menubar_macos.m src/app_main.c
@@ -209,20 +209,27 @@ else
 endif
 
 .PHONY: test-live-translation
-bin/ascolto-live-translation-test: src/live_translation.c src/audio_processing.c tests/live_translation.c include/ascolto/live_translation.h
+bin/ascolto-live-translation-test: src/live_archive.c src/live_translation.c src/audio_processing.c tests/live_translation.c include/ascolto/live_translation.h include/ascolto/live_archive.h
 	@mkdir -p bin
-	$(CC) -std=c11 -Wall -Wextra -O2 -Iinclude src/live_translation.c src/audio_processing.c tests/live_translation.c -lm -lpthread -o $@
+	$(CC) -std=c11 -Wall -Wextra -O2 -Iinclude src/live_archive.c src/live_translation.c src/audio_processing.c tests/live_translation.c -lsqlite3 -lm -lpthread -o $@
 
 test-live-translation: bin/ascolto-live-translation-test
 	./bin/ascolto-live-translation-test
 
 .PHONY: test-live-runtime
-bin/ascolto-live-runtime-test: tests/live_runtime.c $(call objects,$(SESSION_SRCS)) $(call objects,$(CAPTURE_SRCS)) src/wav_audio.c vendor/needle/libneedle.a
+bin/ascolto-live-runtime-test: tests/live_runtime.c $(call objects,$(SESSION_SRCS)) $(call objects,$(CAPTURE_SRCS)) src/wav_audio.c vendor/needle/libneedle.a build/echo/libspeexdsp.a
 	@mkdir -p build/macos/tests
 	$(CC) $(OBJCFLAGS) -c tests/live_runtime.c -o build/macos/tests/live_runtime.o
 	$(CC) -Iinclude $(call objects,$(SESSION_SRCS)) $(call objects,$(CAPTURE_SRCS)) src/wav_audio.c build/macos/tests/live_runtime.o $(LDFLAGS) -o $@
 
-test-live-runtime: bin/ascolto-live-runtime-test models/whistle.cact tests/fixtures/english_sample.wav
+LIVE_PUBLICATION_SRCS := $(filter-out src/macos/live_runtime.c,$(SESSION_SRCS)) $(CAPTURE_SRCS)
+bin/ascolto-live-publication-test: tests/live_publication.c src/macos/live_runtime.c $(call objects,$(LIVE_PUBLICATION_SRCS)) src/wav_audio.c vendor/needle/libneedle.a build/echo/libspeexdsp.a
+	@mkdir -p build/macos/tests
+	$(CC) $(OBJCFLAGS) -c tests/live_publication.c -o build/macos/tests/live_publication.o
+	$(CC) -Iinclude $(call objects,$(LIVE_PUBLICATION_SRCS)) src/wav_audio.c build/macos/tests/live_publication.o $(LDFLAGS) -o $@
+
+test-live-runtime: bin/ascolto-live-runtime-test bin/ascolto-live-publication-test models/whistle.cact tests/fixtures/english_sample.wav
+	./bin/ascolto-live-publication-test
 	./bin/ascolto-live-runtime-test
 
 # Real-time replay of a dual-channel call through the live runtime; not part of
@@ -273,9 +280,9 @@ test-player: bin/ascolto-player-test
 	./bin/ascolto-player-test
 
 .PHONY: test-settings
-bin/ascolto-settings-test: src/macos/activity.m src/macos/activity.h src/local_stt.c src/local_stt_manifest.inc include/ascolto/local_stt.h src/macos/settings.m src/macos/settings_pages.inc src/macos/settings.h src/macos/theme.m src/macos/theme.h src/macos/strings.m src/macos/strings.h src/macos/history.m src/macos/history.h src/macos/calls.m src/macos/calls.h src/macos/live_text.m src/macos/live_panel.h src/macos/player.m src/macos/player.h src/macos/onboarding.m src/macos/onboarding.h src/ai_settings.c src/storage.c src/database.c src/database_schema.inc src/filesystem.c src/macos/retranscribe.c src/deferred_store.c src/live_translation.c include/ascolto/live_translation.h src/diagnostics.c tests/settings_macos.m src/audio_processing.c include/ascolto/audio_processing.h
+bin/ascolto-settings-test: src/macos/activity.m src/macos/activity.h src/local_stt.c src/local_stt_manifest.inc include/ascolto/local_stt.h src/macos/settings.m src/macos/settings_pages.inc src/macos/settings.h src/macos/theme.m src/macos/theme.h src/macos/strings.m src/macos/strings.h src/macos/history.m src/macos/history.h src/macos/calls.m src/macos/calls.h src/macos/live_text.m src/macos/live_panel.h src/macos/player.m src/macos/player.h src/macos/onboarding.m src/macos/onboarding.h src/ai_settings.c src/storage.c src/database.c src/database_schema.inc src/filesystem.c src/macos/retranscribe.c src/deferred_store.c src/live_archive.c src/live_translation.c include/ascolto/live_translation.h src/diagnostics.c tests/settings_macos.m src/audio_processing.c include/ascolto/audio_processing.h
 	@mkdir -p bin
-	$(CC) $(OBJCFLAGS) src/macos/activity.m src/macos/settings.m src/macos/theme.m src/macos/strings.m src/macos/history.m src/macos/calls.m src/macos/image_capture.m src/macos/live_text.m src/macos/player.m src/macos/onboarding.m src/local_stt.c src/ai_settings.c src/storage.c src/database.c src/filesystem.c src/macos/retranscribe.c src/deferred_store.c src/live_translation.c src/audio_processing.c src/diagnostics.c tests/settings_macos.m -lcurl -lsqlite3 -lpthread -framework Quartz -framework UniformTypeIdentifiers -framework UserNotifications -framework Cocoa -framework AudioToolbox -framework CoreFoundation -framework AVFoundation -o $@
+	$(CC) $(OBJCFLAGS) src/macos/activity.m src/macos/settings.m src/macos/theme.m src/macos/strings.m src/macos/history.m src/macos/calls.m src/macos/image_capture.m src/macos/live_text.m src/macos/player.m src/macos/onboarding.m src/local_stt.c src/ai_settings.c src/storage.c src/database.c src/filesystem.c src/macos/retranscribe.c src/deferred_store.c src/live_archive.c src/live_translation.c src/audio_processing.c src/diagnostics.c tests/settings_macos.m -lcurl -lsqlite3 -lpthread -framework Quartz -framework UniformTypeIdentifiers -framework UserNotifications -framework Cocoa -framework AudioToolbox -framework CoreFoundation -framework AVFoundation -o $@
 
 test-settings: bin/ascolto-settings-test
 	ASCOLTO_UI_LANGUAGE=en ./bin/ascolto-settings-test build/settings-previews
@@ -289,9 +296,9 @@ bin/ascolto-app-icon-test: tests/app_icon_macos.m src/macos/app_icon.h
 test-app-icon: bundle bin/ascolto-app-icon-test
 	./bin/ascolto-app-icon-test "$(abspath $(APP_BUNDLE))" build/app-icon-runtime.png
 
-bin/ascolto-activity-test: src/macos/player.m src/macos/onboarding.m src/macos/settings.m src/macos/settings_pages.inc src/macos/settings.h src/macos/theme.m src/macos/theme.h src/macos/strings.m src/macos/strings.h src/macos/history.m src/macos/history.h src/macos/calls.m src/macos/calls.h src/macos/live_text.m src/macos/live_panel.h src/local_stt.c src/macos/activity.m src/macos/activity.h tests/activity_macos.m src/ai_settings.c src/storage.c src/database.c src/filesystem.c src/live_translation.c include/ascolto/live_translation.h src/diagnostics.c src/audio_processing.c include/ascolto/audio_processing.h src/macos/player.h src/macos/onboarding.h
+bin/ascolto-activity-test: src/macos/player.m src/macos/onboarding.m src/macos/settings.m src/macos/settings_pages.inc src/macos/settings.h src/macos/theme.m src/macos/theme.h src/macos/strings.m src/macos/strings.h src/macos/history.m src/macos/history.h src/macos/calls.m src/macos/calls.h src/macos/live_text.m src/macos/live_panel.h src/local_stt.c src/macos/activity.m src/macos/activity.h tests/activity_macos.m src/ai_settings.c src/storage.c src/database.c src/filesystem.c src/live_archive.c src/live_translation.c include/ascolto/live_translation.h src/diagnostics.c src/audio_processing.c include/ascolto/audio_processing.h src/macos/player.h src/macos/onboarding.h
 	@mkdir -p bin
-	$(CC) $(OBJCFLAGS) src/macos/settings.m src/macos/theme.m src/macos/strings.m src/macos/history.m src/macos/calls.m src/macos/image_capture.m src/macos/live_text.m src/macos/player.m src/macos/onboarding.m src/local_stt.c src/macos/activity.m src/ai_settings.c src/storage.c src/database.c src/filesystem.c src/live_translation.c src/audio_processing.c src/diagnostics.c tests/activity_macos.m -lcurl -lsqlite3 -lpthread -framework Quartz -framework UniformTypeIdentifiers -framework UserNotifications -framework Cocoa -framework AVFoundation -o $@
+	$(CC) $(OBJCFLAGS) src/macos/settings.m src/macos/theme.m src/macos/strings.m src/macos/history.m src/macos/calls.m src/macos/image_capture.m src/macos/live_text.m src/macos/player.m src/macos/onboarding.m src/local_stt.c src/macos/activity.m src/ai_settings.c src/storage.c src/database.c src/filesystem.c src/live_archive.c src/live_translation.c src/audio_processing.c src/diagnostics.c tests/activity_macos.m -lcurl -lsqlite3 -lpthread -framework Quartz -framework UniformTypeIdentifiers -framework UserNotifications -framework Cocoa -framework AVFoundation -o $@
 
 test-activity: bin/ascolto-activity-test
 	ASCOLTO_UI_LANGUAGE=en ./bin/ascolto-activity-test build/activity-previews
@@ -327,9 +334,9 @@ $(BIN_DIR)/ascolto-deferred-worker-test: $(DEFERRED_STORE_TEST_SRCS) src/macos/d
 	@mkdir -p $(BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -O2 -Iinclude $(DEFERRED_STORE_TEST_SRCS) src/macos/deferred.c tests/deferred_worker.c -lsqlite3 -lpthread -o $@
 
-$(BIN_DIR)/ascolto-deferred-pipeline-test: $(DEFERRED_STORE_TEST_SRCS) src/config.c src/audio_processing.c src/echo.c src/macos/diarizer.c src/live_session.c src/live_translation.c src/macos/live_runtime.c src/macos/live_refiner.c src/macos/translation.c src/macos/transcript.c tests/deferred_pipeline.c include/ascolto.h include/ascolto/echo.h include/ascolto/deferred_store.h src/database_schema.inc build/echo/libspeexdsp.a
+$(BIN_DIR)/ascolto-deferred-pipeline-test: $(DEFERRED_STORE_TEST_SRCS) src/config.c src/audio_processing.c src/echo.c src/macos/diarizer.c src/live_session.c src/live_archive.c src/live_translation.c src/macos/live_runtime.c src/macos/live_refiner.c src/macos/translation.c src/macos/transcript.c tests/deferred_pipeline.c include/ascolto.h include/ascolto/echo.h include/ascolto/deferred_store.h src/database_schema.inc build/echo/libspeexdsp.a
 	@mkdir -p $(BIN_DIR)
-	$(CC) -std=c11 -Wall -Wextra -O2 -Iinclude -Ibuild/echo/speexdsp/include -Ibuild/echo/native $(DEFERRED_STORE_TEST_SRCS) src/config.c src/audio_processing.c src/echo.c src/macos/diarizer.c src/live_session.c src/live_translation.c src/macos/live_runtime.c src/macos/live_refiner.c src/macos/translation.c src/macos/transcript.c tests/deferred_pipeline.c build/echo/libspeexdsp.a -lsqlite3 -lpthread -lm -o $@
+	$(CC) -std=c11 -Wall -Wextra -O2 -Iinclude -Ibuild/echo/speexdsp/include -Ibuild/echo/native $(DEFERRED_STORE_TEST_SRCS) src/config.c src/audio_processing.c src/echo.c src/macos/diarizer.c src/live_session.c src/live_archive.c src/live_translation.c src/macos/live_runtime.c src/macos/live_refiner.c src/macos/translation.c src/macos/transcript.c tests/deferred_pipeline.c build/echo/libspeexdsp.a -lsqlite3 -lpthread -lm -o $@
 
 .PHONY: test-startup-guard
 test: test-deferred test-startup-guard test-echo

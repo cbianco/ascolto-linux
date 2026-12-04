@@ -149,41 +149,27 @@ static void for_each_json_line(NSString* path, BOOL (^block)(NSDictionary* entry
  * where that runtime sat on the recording, so turning translation on mid-call
  * (or off and on again) still lands on the right turns. Events written before
  * the field existed read as the recording's beginning. */
-static NSArray<AscoltoCallTranslation*>* load_translations(NSString* path, BOOL* truncated) {
-    NSMutableArray<AscoltoCallTranslation*>* segments = [NSMutableArray array];
-    if (truncated) *truncated = NO;
-    __block double offsetMS = 0;
-    for_each_json_line(path, ^BOOL(NSDictionary* entry) {
-        NSString* event = [entry[@"event"] isKindOfClass:NSString.class] ? entry[@"event"] : nil;
-        if ([event isEqual:@"live_translation_start"]) {
-            id start = entry[@"start_offset_s"];
-            offsetMS = [start isKindOfClass:NSNumber.class] ? [start doubleValue] * 1000.0 : 0.0;
-            return YES;
-        }
-        if (![event isEqual:@"live_translation"]) return YES;
-        id translation = entry[@"translation"];
-        if (![translation isKindOfClass:NSDictionary.class]) return YES;
-        id italian = ((NSDictionary*)translation)[@"text"];
-        if (![italian isKindOfClass:NSString.class]) return YES;
-        NSString* body = [(NSString*)italian stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        id start = entry[@"start_s"], end = entry[@"end_s"];
-        if (!body.length || ![start isKindOfClass:NSNumber.class] || ![end isKindOfClass:NSNumber.class]) return YES;
+static bool add_saved_translation(void* context, const ascolto_live_archive_row_t* row) {
+    NSMutableArray* segments = (__bridge NSMutableArray*)context;
+    if (row->start_s < 0 || row->end_s < 0 || !*row->translation) return true;
+    @autoreleasepool {
+        NSString* body = [[NSString stringWithUTF8String:row->translation]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!body.length) return true;
         AscoltoCallTranslation* segment = [AscoltoCallTranslation new];
-        segment.startMS = (int64_t)llround([start doubleValue] * 1000.0 + offsetMS);
-        segment.endMS = (int64_t)llround([end doubleValue] * 1000.0 + offsetMS);
-        id channel = entry[@"channel"];
-        if (channel && ![channel isEqual:@"MIC"] && ![channel isEqual:@"SYS"]) return YES;
-        segment.channel = channel ?: @"SYS";
+        segment.startMS = llround(row->start_s * 1000);
+        segment.endMS = llround(row->end_s * 1000);
+        segment.channel = row->mic ? @"MIC" : @"SYS";
         segment.text = body;
         [segments addObject:segment];
-        /* A generous bound: a normal long call is never cut, and a pathological
-           file reports that the detail stopped instead of hiding the rest. */
-        if (segments.count >= 200000) {
-            if (truncated) *truncated = YES;
-            return NO;
-        }
-        return YES;
-    });
+    }
+    return segments.count < 200000;
+}
+
+static NSArray<AscoltoCallTranslation*>* load_translations(NSString* path, BOOL* truncated) {
+    NSMutableArray* segments = [NSMutableArray array];
+    ascolto_live_archive_read(path.fileSystemRepresentation, add_saved_translation, (__bridge void*)segments);
+    if (truncated) *truncated = segments.count >= 200000;
     return segments;
 }
 
