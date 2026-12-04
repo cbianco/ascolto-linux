@@ -159,6 +159,9 @@ static const char* permission_state_name(ascolto_permission_state_t state) {
        turns carry a translation, never whether the panel may stay open. */
     if (self.livePanel && self.livePanel.panel.isVisible) [self.livePanel refresh];
     [self observeReadiness:&liveSnapshot];
+    if (ascolto_macos_audio_capture_observed() &&
+        ![NSUserDefaults.standardUserDefaults boolForKey:@"systemAudioHeard"])
+        [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"systemAudioHeard"];
     if (_smokeMainThreadTicks == 1) {
         NSRect frame = _statusItem.button.window.frame;
         ascolto_diagnostic("Status item visible=%d image=%d frame=%.0f,%.0f,%.0f,%.0f",
@@ -1277,6 +1280,10 @@ int ascolto_run_menubar_app(ascolto_live_app_t* app, ascolto_macos_capture_t** c
         windowItem.submenu=windowMenu; [mainMenu addItem:windowItem];
         nsApp.mainMenu=mainMenu; nsApp.windowsMenu=windowMenu;
 
+        /* The tap gives silence, not an error, when access is missing, so the
+           grant is known only once audio arrives. Remember it across launches. */
+        ascolto_macos_remember_audio_capture_permission(
+            [NSUserDefaults.standardUserDefaults boolForKey:@"systemAudioHeard"]);
         AscoltoMenuController* controller = [[AscoltoMenuController alloc] initWithApp:app];
         nsApp.delegate = controller;
         controller.capture = capture;

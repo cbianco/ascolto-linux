@@ -23,6 +23,8 @@
    process scope and never let a callback dereference a stopped controller. */
 static _Atomic bool mic_permission_pending;
 static _Atomic bool tap_audio_observed;
+/* Audio seen in an earlier call: the grant cannot be read without sound. */
+static _Atomic bool tap_audio_remembered;
 
 /* Record the exact HAL operation that stalls, without holding a log/file lock. */
 #define TRACE_HAL(status, operation) do { \
@@ -486,8 +488,16 @@ static void stop_ca_sys_tap(ca_sys_tap_t* tap) {
 }
 
 ascolto_permission_state_t ascolto_macos_audio_capture_permission_state(void) {
-    return atomic_load(&tap_audio_observed) ? ASCOLTO_PERMISSION_GRANTED
-                                            : ASCOLTO_PERMISSION_NOT_DETERMINED;
+    return atomic_load(&tap_audio_observed) || atomic_load(&tap_audio_remembered)
+        ? ASCOLTO_PERMISSION_GRANTED : ASCOLTO_PERMISSION_NOT_DETERMINED;
+}
+
+bool ascolto_macos_audio_capture_observed(void) {
+    return atomic_load(&tap_audio_observed);
+}
+
+void ascolto_macos_remember_audio_capture_permission(bool granted) {
+    atomic_store(&tap_audio_remembered, granted);
 }
 
 bool ascolto_macos_request_audio_capture_permission(void) {

@@ -118,6 +118,10 @@ ascolto_permission_state_t ascolto_macos_microphone_permission_state(void);
 ascolto_permission_state_t ascolto_macos_audio_capture_permission_state(void);
 /* Attempts a tap so macOS registers the app and can show the audio-only prompt. */
 bool ascolto_macos_request_audio_capture_permission(void);
+/* Audio has arrived from the system tap in this process. */
+bool ascolto_macos_audio_capture_observed(void);
+/* Report system audio as granted at launch when an earlier call heard it. */
+void ascolto_macos_remember_audio_capture_permission(bool granted);
 ascolto_permission_state_t ascolto_macos_calendar_permission_state(void);
 
 /* Requests microphone consent on the main thread. The capture monitor observes
