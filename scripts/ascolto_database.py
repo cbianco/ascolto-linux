@@ -590,9 +590,9 @@ class Database:
             info = os.fstat(stream.fileno())
             if new_file:
                 created[target] = info
-            stream.truncate(0)
             stream.writelines(line + '\n' for line in edits)
             stream.flush()
+            stream.truncate()
             os.fsync(stream.fileno())
         self.connection.execute("INSERT INTO call_aux_files VALUES(?,'edit_history',?,?,?) ON CONFLICT(session_id,kind) DO UPDATE SET path=excluded.path,device=excluded.device,inode=excluded.inode", (session_id, str(target), info.st_dev, info.st_ino))
 

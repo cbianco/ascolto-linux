@@ -385,7 +385,6 @@ static int edit_history_target(sqlite3 *sql, int64_t session, const char *md,
           sqlite3_column_int64(q, 1) == (sqlite3_int64)st.st_dev &&
           sqlite3_column_int64(q, 2) == (sqlite3_int64)st.st_ino) {
         if (snprintf(path, cap, "%s", old) >= (int)cap) rc = SQLITE_TOOBIG;
-        else if (ftruncate(existing, 0)) rc = SQLITE_IOERR;
         else *fd = existing;
       }
       if (existing >= 0 && existing != *fd) close(existing);
@@ -440,7 +439,8 @@ static int write_edit_history(sqlite3 *sql, int64_t session, const char *md, FIL
   sqlite3_finalize(query);
   if (file) {
     struct stat info;
-    if (!rc && (ferror(file) || fflush(file) || fsync(fileno(file)) || fstat(fileno(file), &info)))
+    if (!rc && (ferror(file) || fflush(file) || ftruncate(fileno(file), ftello(file)) ||
+                fsync(fileno(file)) || fstat(fileno(file), &info)))
       rc = SQLITE_IOERR;
     if (fclose(file) && !rc) rc = SQLITE_IOERR;
     if (!rc) rc = register_aux_file(sql, session, "edit_history", path, &info);

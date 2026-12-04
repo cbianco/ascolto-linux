@@ -417,6 +417,20 @@ class DatabaseTests(unittest.TestCase):
         self.db.connection.execute('DROP TRIGGER reject_registration')
         self.db.publish_exports(session, md, md.with_suffix('.jsonl'))
         registered = Path(self.scalar("SELECT path FROM call_aux_files WHERE kind='edit_history'"))
+        self.db.connection.execute("INSERT INTO utterance_edits(utterance_id,session_id,field,before_value,after_value,author,at_ms) VALUES(?,?,'text','fixed','second','user',2)", (turn, session))
+        self.db.connection.execute('INSERT INTO export_outbox(session_id,updated_at_ms) VALUES(?,1)', (session,))
+        self.db.publish_exports(session, md, md.with_suffix('.jsonl'))
+        original = registered.read_bytes()
+        first_line = self.db.edit_history(session)[0]
+        def interrupted():
+            yield first_line
+            raise OSError('history write interrupted')
+        self.db.connection.execute('INSERT INTO export_outbox(session_id,updated_at_ms) VALUES(?,1)', (session,))
+        with patch.object(self.db, 'edit_history', return_value=interrupted()):
+            with self.assertRaises(OSError):
+                self.db.publish_exports(session, md, md.with_suffix('.jsonl'))
+        self.assertEqual(registered.read_bytes(), original)
+        self.db.publish_exports(session, md, md.with_suffix('.jsonl'))
         replacement = self.root / 'replacement.tmp'
         replacement.write_bytes(b'unknown')
         replacement.replace(registered)
