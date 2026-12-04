@@ -1514,7 +1514,9 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
         BOOL required = [row[@"required"] boolValue];
         NSInteger state = [values[key] integerValue];
         BOOL granted = state == ASCOLTO_PERMISSION_GRANTED;
-        NSString* status = granted ? ASTR(@"Granted") : required ? ASTR(@"Missing") : ASTR(@"Inactive");
+        /* A pending request reads as work in progress, never as a dead button. */
+        BOOL checking = !granted && [values[[key stringByAppendingString:@"Checking"]] boolValue];
+        NSString* status = granted ? ASTR(@"Granted") : checking ? ASTR(@"Checking…") : required ? ASTR(@"Missing") : ASTR(@"Inactive");
         AscoltoTone tone = granted ? AscoltoToneSuccess : required ? AscoltoToneRequired : AscoltoToneOptional;
         NSString* symbol = granted ? @"checkmark.circle.fill" : required ? @"xmark.circle.fill" : @"minus.circle.fill";
         NSTextField* label = row[@"status"];
@@ -1525,8 +1527,13 @@ static const CGFloat AscoltoAdvancedHeaderHeight = 100;
         icon.image = [AscoltoTheme symbolNamed:symbol pointSize:13 weight:NSFontWeightSemibold];
         icon.contentTintColor = [AscoltoTheme toneInk:tone];
         icon.accessibilityLabel = status;
+        NSProgressIndicator* spinner = row[@"spinner"];
+        icon.hidden = checking;
+        spinner.hidden = !checking;
+        if (checking) [spinner startAnimation:nil]; else [spinner stopAnimation:nil];
+        if (checking) label.textColor = AscoltoTheme.muted;
         button.hidden = granted;
-        button.enabled = enabled;
+        button.enabled = enabled && !checking;
         ((AscoltoButton*)button).style = required ? AscoltoButtonStylePrimary : AscoltoButtonStylePlain;
         [(AscoltoButton*)button setTitle:ASTR(@"Allow")];
     }

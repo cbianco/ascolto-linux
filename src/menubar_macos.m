@@ -72,6 +72,7 @@ static const char* permission_state_name(ascolto_permission_state_t state) {
 @property (nonatomic, strong) dispatch_queue_t deviceQueue;
 @property (nonatomic, strong) NSData* deviceInventory;
 @property (nonatomic, assign) BOOL deviceRefreshPending;
+@property (nonatomic, assign) BOOL systemAudioRequestPending;
 @property (nonatomic, assign) CFAbsoluteTime lastDeviceRefresh;
 @property (nonatomic, assign) CFAbsoluteTime sessionActionStarted;
 @property (nonatomic, assign) CFAbsoluteTime lastPendingLog;
@@ -651,6 +652,7 @@ static const char* permission_state_name(ascolto_permission_state_t state) {
             };
             values[@"microphonePermission"] = @(snapshot.microphone_permission);
             values[@"audioCapturePermission"] = @(snapshot.audio_capture_permission);
+            values[@"audioCapturePermissionChecking"] = @(owner.systemAudioRequestPending);
             values[@"accessibilityPermission"] = @(snapshot.accessibility_permission);
             values[@"calendarPermission"] = @(snapshot.calendar_permission);
             values[@"state"] = @(snapshot.state);
@@ -1051,7 +1053,10 @@ static const char* permission_state_name(ascolto_permission_state_t state) {
     (void)sender;
     ascolto_live_snapshot_t snapshot;
     ascolto_live_app_read_snapshot(_app, &snapshot);
-    if (snapshot.audio_capture_permission == ASCOLTO_PERMISSION_GRANTED) return;
+    if (snapshot.audio_capture_permission == ASCOLTO_PERMISSION_GRANTED || self.systemAudioRequestPending) return;
+    /* Settings shows a spinner until the request lands somewhere visible. */
+    self.systemAudioRequestPending = YES;
+    [_settingsWindow refreshNativeValues];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         bool started = ascolto_macos_request_audio_capture_permission();
         ascolto_diagnostic("Call audio permission request started=%d", started);
@@ -1060,6 +1065,8 @@ static const char* permission_state_name(ascolto_permission_state_t state) {
            shows the real switch. The delay leaves room for a first prompt. */
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((started ? 1.5 : 0) * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
+            self.systemAudioRequestPending = NO;
+            [self->_settingsWindow refreshNativeValues];
             if (ascolto_macos_audio_capture_permission_state() == ASCOLTO_PERMISSION_GRANTED) return;
             [self openPrivacyPane:@"Privacy_ScreenCapture"];
         });

@@ -609,6 +609,7 @@ static NSDictionary<NSString*, NSString*>* Italian(void) {
             @"Necessary": @"Necessario",
             @"Optional": @"Facoltativo",
             @"Missing": @"Manca",
+            @"Checking…": @"Verifica in corso…",
             @"Transcribes your voice during the call.": @"Serve per trascrivere la tua voce durante la call.",
             @"Hears the other participants and tells them apart from you.": @"Serve per sentire gli altri partecipanti e distinguerli da te.",
             @"Reads the call window title to name it.": @"Legge il titolo della finestra della call per darle un nome.",

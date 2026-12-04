@@ -20,6 +20,7 @@
 }
 @end
 
+static BOOL gAudioPermissionChecking = NO;
 static void verifySignInButton(AscoltoSettingsWindow *controller, NSString *directory, NSString *theme) {
     NSButton *button = [controller valueForKey:@"connect"];
     NSCAssert([button.title isEqual:@"Continue with ChatGPT"] && button.image, @"Sign-in must retain its accessible title and official logo");
@@ -651,6 +652,19 @@ static void verifySettingsShell(AscoltoSettingsWindow *controller, NSString *dir
     NSCAssert([micMissing.stringValue isEqual:@"Manca"] && [audioDenied.stringValue isEqual:@"Manca"],
               @"Undetermined and denied required grants are both shown as missing");
 
+    /* While a system audio request runs, the row shows progress, not a dead button. */
+    gAudioPermissionChecking = YES;
+    [controller refreshNativeValues];
+    AscoltoButton *audioChecking = (AscoltoButton *)viewWithIdentifier(page, @"permissionAction:audioCapturePermission");
+    NSProgressIndicator *audioSpinner = (NSProgressIndicator *)viewWithIdentifier(page, @"permissionSpinner:audioCapturePermission");
+    NSCAssert([audioDenied.stringValue isEqual:@"Verifica in corso…"] && !audioChecking.enabled &&
+              audioSpinner && !audioSpinner.hidden && micMissing.stringValue.length && [micMissing.stringValue isEqual:@"Manca"],
+              @"A pending system audio request shows a spinner and disables only its own button");
+    gAudioPermissionChecking = NO;
+    [controller refreshNativeValues];
+    NSCAssert([audioDenied.stringValue isEqual:@"Manca"] && audioChecking.enabled && audioSpinner.hidden,
+              @"The finished request restores the normal row");
+
     /* The badge moves from Settings to Permissions while Settings is open. */
     NSView *badge = [controller valueForKey:@"settingsBadge"];
     [sidebar layoutSubtreeIfNeeded];
@@ -1147,7 +1161,7 @@ int main(int argc, const char **argv) {
         __block NSMenu* micMenuFixture = nil;
         AscoltoSettingsWindow *controller = [[AscoltoSettingsWindow alloc] initWithOptions:^NSDictionary* {
             return @{@"localModelsFixture":[NSData dataWithBytes:&localModels length:sizeof(localModels)], @"config": @"/tmp/ascolto-settings-preview/config.json", @"output": @"~/Documents/Ascolto", @"automatic": @YES, @"imageClipboard": @NO, @"currentCallImages": @{@"imageClipboard": @YES}, @"saveAudio": @YES, @"liveCorrection": @YES, @"cloudRecap": @NO, @"tts": @NO, @"busy": @NO,
-                     @"microphonePermission": @(microphonePermission), @"audioCapturePermission": @(audioPermission),
+                     @"microphonePermission": @(microphonePermission), @"audioCapturePermission": @(audioPermission), @"audioCapturePermissionChecking": @(gAudioPermissionChecking),
                      @"accessibilityPermission": @(accessibilityPermission), @"calendarPermission": @(calendarPermission),
                      @"localQueue": ^NSDictionary* { return localQueueFixture ?: @{}; },
                      @"localQueueAction": ^(NSString* action, NSNumber* job) { localQueueActionCalled = action; localQueueJob = job.integerValue; },
