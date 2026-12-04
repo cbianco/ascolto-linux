@@ -1055,7 +1055,12 @@ static const char* permission_state_name(ascolto_permission_state_t state) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         bool started = ascolto_macos_request_audio_capture_permission();
         ascolto_diagnostic("Call audio permission request started=%d", started);
-        if (!started) dispatch_async(dispatch_get_main_queue(), ^{
+        /* A denied or already granted tap starts silently and macOS shows no
+           prompt, so the button must still lead somewhere: System Settings
+           shows the real switch. The delay leaves room for a first prompt. */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((started ? 1.5 : 0) * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (ascolto_macos_audio_capture_permission_state() == ASCOLTO_PERMISSION_GRANTED) return;
             [self openPrivacyPane:@"Privacy_ScreenCapture"];
         });
     });
