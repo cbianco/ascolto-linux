@@ -932,40 +932,12 @@ static void test_real_turbo(ascolto_whistle_t *whistle, const ascolto_audio_buff
         return;
     }
     const char *home = getenv("HOME");
-    char config[1024], database[1024], model_directory[1024];
-    snprintf(config, sizeof(config), "%s/.config/ascolto/config.json", home ? home : "");
-    snprintf(database, sizeof(database), "%s/.config/ascolto/ascolto.sqlite3", home ? home : "");
-    snprintf(model_directory, sizeof(model_directory),
-             "%s/.config/ascolto/local-models/%s", home ? home : "", ASCOLTO_LIVE_REFINER_MODEL);
-    if (!home || access(database, R_OK) || access(model_directory, F_OK)) {
-        printf("[SKIP] real turbo refiner: %s is not installed\n", ASCOLTO_LIVE_REFINER_MODEL);
-        return;
-    }
-    ascolto_local_models_t *models = ascolto_local_models_create(config);
+    char config[1024];
+    int length = snprintf(config, sizeof(config), "%s/.config/ascolto/config.json", home ? home : "");
+    ascolto_local_models_t *models = home && length > 0 && (size_t)length < sizeof(config)
+        ? ascolto_local_models_open_installed(config, ASCOLTO_LIVE_REFINER_MODEL) : NULL;
     if (!models) {
-        check(0, "the real model manager opens");
-        return;
-    }
-    ascolto_local_models_snapshot_t snapshot = {0};
-    for (int attempt = 0; attempt < 6000; attempt++) {
-        ascolto_local_models_snapshot(models, &snapshot);
-        bool scanning = false;
-        for (int index = 1; index < ASCOLTO_LOCAL_MODEL_COUNT; index++)
-            if (snapshot.models[index].state == ASCOLTO_MODEL_CHECKING ||
-                snapshot.models[index].state == ASCOLTO_MODEL_VERIFYING)
-                scanning = true;
-        if (!scanning) break;
-        struct timespec wait = {0, 10000000};
-        nanosleep(&wait, NULL);
-    }
-    bool ready = false;
-    for (int index = 0; index < ASCOLTO_LOCAL_MODEL_COUNT; index++)
-        if (!strcmp(snapshot.models[index].id, ASCOLTO_LIVE_REFINER_MODEL) &&
-            snapshot.models[index].state == ASCOLTO_MODEL_READY)
-            ready = true;
-    if (!ready) {
         printf("[SKIP] real turbo refiner: model is not ready and verified\n");
-        ascolto_local_models_destroy(models);
         return;
     }
 

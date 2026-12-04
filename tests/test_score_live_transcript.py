@@ -38,9 +38,16 @@ def refined(turns, model, channel=None):
 class Numerals(unittest.TestCase):
     def test_italian_cardinals(self):
         expected = {0: "zero", 1: "uno", 16: "sedici", 17: "diciassette", 21: "ventuno",
-                    28: "ventotto", 33: "trentatre", 99: "novantanove", 100: "cento"}
+                    28: "ventotto", 33: "trentatré", 99: "novantanove", 100: "cento"}
         for number, word in expected.items():
             self.assertEqual(scorer.italian_numeral(str(number)), word, number)
+
+    def test_accented_compounds_agree_in_both_directions(self):
+        for number, word in (("3", "tre"), ("13", "tredici"), ("23", "ventitré"),
+                             ("33", "trentatré"), ("93", "novantatré")):
+            self.assertEqual(scorer.measure(number, word)["errors"], 0)
+            self.assertEqual(scorer.measure(word, number)["errors"], 0)
+        self.assertEqual(scorer.measure("è", "e")["errors"], 1)
 
     def test_out_of_range_and_non_digits_are_untouched(self):
         self.assertIsNone(scorer.italian_numeral("101"))
@@ -127,6 +134,20 @@ class LiveTranscript(unittest.TestCase):
         self.assertEqual(row["draft"]["deletions"], 3)
         self.assertEqual(row["draft"]["errors"], 3)
         self.assertEqual(row["refined"][0]["model"], None)
+
+    def test_models_share_the_reference_set_even_when_a_window_has_no_caption(self):
+        events = [caption("SYS", 0, 1, "bad", turn=1),
+                  refined([(1, "one")], "whisper", "SYS"),
+                  refined([(1, "stillwrong")], "second", "SYS")]
+        jsonl, first = self.write(events, "# end_s: 1\none")
+        missed = scorer.parse_reference("# start_s: 2\ntwo three four", "missed")
+        totals = scorer.score_call(jsonl, [first, missed])["totals"]["SYS"]
+        models = {entry["model"]: entry for entry in totals["refined"]}
+        self.assertEqual(set(models), {"whisper", "second"})
+        for entry in (totals["draft"], *models.values()):
+            self.assertEqual((entry["references"], entry["reference_words"]), (2, 4))
+        self.assertEqual(models["whisper"]["wer"], 0.75)
+        self.assertEqual(models["second"]["wer"], 1.0)
 
     def test_totals_are_micro_averaged(self):
         events = [caption("SYS", 0.0, 2.0, "uno", turn=1),

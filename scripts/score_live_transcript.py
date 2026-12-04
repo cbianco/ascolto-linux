@@ -58,17 +58,13 @@ _TENS = {
 
 
 def italian_numeral(token):
-    """Translate a digit token 0-100 to its Italian word, else return None.
-
-    Elision follows the standard spelling: venti+uno -> ventuno,
-    venti+otto -> ventotto, and an accented final "tre" is written plain
-    ("tre") because normalization removes accents from the reference too.
-    """
-    if not isinstance(token, str) or not token.isdigit():
+    """Translate a decimal token in the range 0–100 to its Italian spelling."""
+    if not isinstance(token, str) or not token.isdecimal():
         return None
-    value = int(token)
-    if value < 0 or value > 100:
+    digits = token.lstrip("0") or "0"
+    if len(digits) > 3 or int(digits) > 100:
         return None
+    value = int(digits)
     if value <= 19:
         return _ONES[value]
     if value == 100:
@@ -79,7 +75,7 @@ def italian_numeral(token):
         return word
     if unit in (1, 8):
         word = word[:-1]
-    return word + _ONES[unit]
+    return word + ("tré" if unit == 3 else _ONES[unit])
 
 
 def normalize_text(text):
@@ -180,35 +176,24 @@ def collect_drafts(events):
 
 
 def collect_overrides(events):
-    """Latest refinement per channel and turn: {channel or None: {turn: (model, text)}}."""
+    """Group each model's corrections by channel and turn, in log order."""
     overrides = {channel: {} for channel in CHANNELS}
-    overrides[None] = {}
     for event in events:
-        if event.get("event") != "refined":
+        if event.get("event") != "refined" or not isinstance(event.get("turns"), list):
             continue
-        listed = event.get("turns")
-        if not isinstance(listed, list):
-            continue
-        channel = _channel_of(event)
         model = event.get("model")
         model = model if isinstance(model, str) and model else "unspecified"
-        for item in listed:
-            if not isinstance(item, dict):
-                continue
-            turn = item.get("turn")
-            text = item.get("text")
-            if not isinstance(turn, int) or isinstance(turn, bool) or not isinstance(text, str):
-                continue
-            overrides[channel][turn] = (model, text)
+        channel = _channel_of(event)
+        # Early log records did not identify their channel.
+        for lane in (channel,) if channel else CHANNELS:
+            changes = overrides[lane].setdefault(model, {})
+            for item in event["turns"]:
+                if not isinstance(item, dict):
+                    continue
+                turn, text = item.get("turn"), item.get("text")
+                if type(turn) is int and turn >= 1 and isinstance(text, str):
+                    changes[turn] = text
     return overrides
-
-
-def _override(overrides, channel, turn):
-    for key in (channel, None):
-        found = overrides[key].get(turn)
-        if found is not None:
-            return found
-    return None
 
 
 def _midpoint(turn):
@@ -247,25 +232,10 @@ def summarise(rows):
 def score_reference(reference, drafts, overrides):
     selected = select_turns(drafts, reference)
     draft_text = " ".join(turn["text"] for turn in selected)
-    per_turn = []
-    models = []
-    for turn in selected:
-        found = _override(overrides, reference["channel"], turn["turn"])
-        if found is None:
-            per_turn.append(dict(model=None, text=turn["text"], draft=turn["text"]))
-            continue
-        model, text = found
-        if model not in models:
-            models.append(model)
-        per_turn.append(dict(model=model, text=text, draft=turn["text"]))
     refined = []
-    for model in models:
-        # A model's row uses its own refinement where it owns the latest one and
-        # the draft text everywhere else, so every row reads the whole call.
-        text = " ".join(item["text"] if item["model"] == model else item["draft"]
-                        for item in per_turn)
-        refined.append(dict(model=model, text=text,
-                            **measure(reference["text"], text)))
+    for model, changes in overrides[reference["channel"]].items():
+        text = " ".join(changes.get(turn["turn"], turn["text"]) for turn in selected)
+        refined.append(dict(model=model, text=text, **measure(reference["text"], text)))
     if not refined:
         refined.append(dict(model=None, text=draft_text,
                             **measure(reference["text"], draft_text)))

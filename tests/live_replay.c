@@ -325,33 +325,10 @@ int main(int argc, char **argv) {
                      "%s/.config/ascolto/config.json", home);
             models_config = default_config;
         }
-        models = ascolto_local_models_create(models_config);
+        models = ascolto_local_models_open_installed(models_config, ASCOLTO_LIVE_REFINER_MODEL);
         if (!models) {
-            fprintf(stderr, "error: cannot open the model manager for %s\n", models_config);
-            return 1;
-        }
-        ascolto_local_models_snapshot_t snapshot = {0};
-        for (int attempt = 0; attempt < 6000; attempt++) {
-            ascolto_local_models_snapshot(models, &snapshot);
-            bool scanning = false;
-            for (int index = 1; index < ASCOLTO_LOCAL_MODEL_COUNT; index++)
-                if (snapshot.models[index].state == ASCOLTO_MODEL_CHECKING ||
-                    snapshot.models[index].state == ASCOLTO_MODEL_VERIFYING)
-                    scanning = true;
-            if (!scanning) break;
-            struct timespec wait = {0, 10000000};
-            nanosleep(&wait, NULL);
-        }
-        bool ready = false;
-        for (int index = 0; index < ASCOLTO_LOCAL_MODEL_COUNT; index++)
-            if (!strcmp(snapshot.models[index].id, ASCOLTO_LIVE_REFINER_MODEL) &&
-                snapshot.models[index].state == ASCOLTO_MODEL_READY)
-                ready = true;
-        if (!ready) {
-            fprintf(stderr,
-                    "error: %s is not installed and verified in %s; install it before --refine turbo\n",
+            fprintf(stderr, "error: %s is not installed and verified in %s\n",
                     ASCOLTO_LIVE_REFINER_MODEL, models_config);
-            ascolto_local_models_destroy(models);
             return 1;
         }
         refiner_context = ascolto_live_refiner_create(models);
@@ -390,8 +367,9 @@ int main(int argc, char **argv) {
            timeline, as the capture path does for missing audio. */
         fill_block(mic_block, count, &mic, position);
         fill_block(sys_block, count, &sys, position);
-        ascolto_live_runtime_feed(runtime, ASCOLTO_CHANNEL_MIC, mic_block, count);
+        /* Supply this interval's echo reference before processing its microphone. */
         ascolto_live_runtime_feed(runtime, ASCOLTO_CHANNEL_SYS, sys_block, count);
+        ascolto_live_runtime_feed(runtime, ASCOLTO_CHANNEL_MIC, mic_block, count);
         if (speed > 0.0) {
             double audio_s = (double)(position + count) / (double)ASCOLTO_SAMPLE_RATE;
             sleep_until(poller.origin_s + audio_s / speed);

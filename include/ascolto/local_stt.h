@@ -63,6 +63,9 @@ typedef struct { void *library, *context; const ascolto_stt_api_t *api; char id[
        failures only to its caller (live refinement runs beside a job). */
     bool private_session; } ascolto_local_stt_t;
 ascolto_local_models_t *ascolto_local_models_create(const char *config_path);
+/* Verify one installed package for offline use without opening settings, creating
+ * directories or running download recovery. Returns NULL when unavailable. */
+ascolto_local_models_t *ascolto_local_models_open_installed(const char *config_path, const char *id);
 void ascolto_local_models_destroy(ascolto_local_models_t *);
 void ascolto_local_models_snapshot(ascolto_local_models_t *, ascolto_local_models_snapshot_t *);
 /* Call mutations on a background action queue. Download owns its own worker. */

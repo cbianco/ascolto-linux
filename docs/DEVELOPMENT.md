@@ -164,8 +164,8 @@ it drives the real speech model):
 
 Both WAVs must be 16 kHz mono; the harness fails with a clear message otherwise.
 It writes a private config and database in `DIR`, starts the runtime, feeds 20 ms
-blocks of both channels (a short channel is padded with silence so both keep the
-same timeline), stops it, and prints audio seconds, wall seconds, the number of
+blocks with the system reference before the microphone, and pads a shorter
+channel with silence. It then stops the runtime and prints audio seconds, wall seconds, the number of
 `live_translation` events, the JSONL path and caption delays. `--speed 1` is real
 time, `--speed 2` twice as fast, and `--speed 0` as fast as the process can feed;
 the live worker bounds its queue to two seconds, so an unthrottled replay drops
@@ -190,13 +190,14 @@ A reference is UTF-8 text with optional leading headers `# channel: SYS|MIC`
 the rest is the corrected text. A caption belongs to that reference when its
 channel matches and its midpoint falls inside the range. The `draft` hypothesis
 concatenates the `live_translation` source texts in time order; each `refined`
-hypothesis uses the latest `refined` event that lists a turn (`{"event":"refined",
+hypothesis uses the latest `refined` event from that model that lists a turn (`{"event":"refined",
 "turns":[{"turn":n,"text":"…"}],"model":"…"}`) and the draft for the turns it
 does not list, with one row per model. Text uses the Nemotron normalization plus
 Italian words for digit tokens 0-100 (`28` and `ventotto` are the same token), so
 numbers do not count as recognition errors. The table reports reference words,
 WER with substitutions/deletions/insertions, and micro-averaged totals per
-channel; a channel with no captions in range scores as all deletions. The scorer
+channel. Every model uses the same reference word count as the draft. A window
+with no captions counts as deletions for every model. The scorer
 is stdlib-only and its fixtures run with
 `python3 -m unittest tests.test_score_live_transcript`.
 

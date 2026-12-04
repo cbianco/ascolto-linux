@@ -58,7 +58,7 @@ typedef struct {
 struct ascolto_local_models {
     pthread_mutex_t mutex, operations;
     pthread_t worker;
-    bool joinable, running, cancel, closing;
+    bool joinable, running, cancel, closing, read_only;
     int downloading;
     char config[512], directory[768], runtime[1024];
     ascolto_local_models_snapshot_t snapshot;
@@ -145,7 +145,7 @@ static int verify_descriptor(ascolto_local_models_t *m, int i, int fd, const art
         return -1;
     }
     while ((n = read(fd, buffer, block)) > 0) {
-        if (pthread_equal(pthread_self(), m->worker) && cancelled(m)) {
+        if (!m->read_only && pthread_equal(pthread_self(), m->worker) && cancelled(m)) {
 #ifndef __APPLE__
             EVP_MD_CTX_free(digest);
 #endif
@@ -297,18 +297,21 @@ static void *scan(void *userdata) {
     disk_space(m);
     pthread_mutex_lock(&m->mutex); m->running = false; pthread_mutex_unlock(&m->mutex); return NULL;
 }
-ascolto_local_models_t *ascolto_local_models_create(const char *config) {
+static ascolto_local_models_t *allocate_models(const char *config) {
     if (!config || !*config) return NULL;
     ascolto_local_models_t *m = calloc(1, sizeof(*m)); if (!m) return NULL;
     pthread_mutex_init(&m->mutex, NULL); pthread_mutex_init(&m->operations, NULL); m->downloading = -1;
 #ifdef ASCOLTO_LOCAL_STT_TEST_MANIFEST
     m->first_hash = -1;
 #endif
+    if (strlen(config) >= sizeof(m->config)) {
+        ascolto_local_models_destroy(m);
+        return NULL;
+    }
     snprintf(m->config, sizeof(m->config), "%s", config);
     char parent[512]; snprintf(parent, sizeof(parent), "%s", config); char *slash = strrchr(parent, '/');
     if (slash) *slash = 0; else snprintf(parent, sizeof(parent), ".");
     snprintf(m->directory, sizeof(m->directory), "%s/local-models", parent);
-    ascolto_mkdir_p(m->directory); chmod(m->directory, 0700);
     char executable[1024] = {0};
 #ifdef __APPLE__
     uint32_t len = sizeof(executable); _NSGetExecutablePath(executable, &len);
@@ -321,6 +324,32 @@ ascolto_local_models_t *ascolto_local_models_create(const char *config) {
     else
 #endif
     snprintf(m->runtime, sizeof(m->runtime), "%s/local-stt", executable);
+    return m;
+}
+
+ascolto_local_models_t *ascolto_local_models_open_installed(const char *config, const char *id) {
+    int index = model_index(id);
+    if (index <= 0) return NULL;
+    ascolto_local_models_t *m = allocate_models(config);
+    if (!m) return NULL;
+    m->read_only = true;
+    char adapter[1280];
+    runtime_path(m, index, adapter, sizeof(adapter));
+    if (access(adapter, R_OK) || verify_installed(m, index, NULL)) {
+        ascolto_local_models_destroy(m);
+        return NULL;
+    }
+    ascolto_model_snapshot_t *model = &m->snapshot.models[index];
+    snprintf(model->id, sizeof(model->id), "%s", id);
+    model->state = ASCOLTO_MODEL_READY;
+    return m;
+}
+
+ascolto_local_models_t *ascolto_local_models_create(const char *config) {
+    ascolto_local_models_t *m = allocate_models(config);
+    if (!m) return NULL;
+    ascolto_mkdir_p(m->directory);
+    chmod(m->directory, 0700);
     snprintf(m->snapshot.selected, sizeof(m->snapshot.selected), "whistle");
     ascolto_db_t *db = NULL;
     if (!ascolto_storage_open(config, &db)) {
@@ -453,7 +482,7 @@ static void *download(void *userdata) {
     pthread_mutex_lock(&m->mutex); m->running = false; m->downloading = -1; pthread_mutex_unlock(&m->mutex); return NULL;
 }
 int ascolto_local_models_download(ascolto_local_models_t *m, const char *id) {
-    int i = model_index(id); if (!m || i <= 0) return -1;
+    int i = model_index(id); if (!m || m->read_only || i <= 0) return -1;
     pthread_mutex_lock(&m->operations);
     pthread_mutex_lock(&m->mutex);
     bool busy = m->running || m->closing || m->snapshot.models[i].active || m->snapshot.models[i].state == ASCOLTO_MODEL_UNSUPPORTED;
@@ -479,7 +508,7 @@ void ascolto_local_models_cancel(ascolto_local_models_t *m, const char *id) {
     pthread_mutex_unlock(&m->mutex);
 }
 int ascolto_local_models_select(ascolto_local_models_t *m, const char *id) {
-    int i = model_index(id); if (!m || i < 0) return -1;
+    int i = model_index(id); if (!m || m->read_only || i < 0) return -1;
     pthread_mutex_lock(&m->operations); pthread_mutex_lock(&m->mutex);
     bool ready = i == 0 || m->snapshot.models[i].state == ASCOLTO_MODEL_READY;
     pthread_mutex_unlock(&m->mutex);
@@ -494,7 +523,7 @@ int ascolto_local_models_select(ascolto_local_models_t *m, const char *id) {
     pthread_mutex_unlock(&m->operations); return rc ? -1 : 0;
 }
 int ascolto_local_models_remove(ascolto_local_models_t *m, const char *id) {
-    int i = model_index(id); if (!m || i <= 0) return -1;
+    int i = model_index(id); if (!m || m->read_only || i <= 0) return -1;
     pthread_mutex_lock(&m->operations); pthread_mutex_lock(&m->mutex);
     bool busy = m->snapshot.models[i].selected || m->snapshot.models[i].active || m->running ||
                 m->private_users[i] > 0;
@@ -556,7 +585,8 @@ static int load_model(ascolto_local_models_t *m, ascolto_local_stt_t *session, i
         }
         close_verified(&verified);
         if (!session->context) {
-            if (session->library) dlclose(session->library); memset(session, 0, sizeof(*session));
+            if (session->library) dlclose(session->library);
+            memset(session, 0, sizeof(*session));
             const char *message = error[0] ? error : (selected ?
                 "Selected native runtime is incompatible or unavailable. Reinstall this build or choose Whistle." :
                 "Requested native runtime is incompatible or unavailable. Reinstall this build before retrying the job.");
