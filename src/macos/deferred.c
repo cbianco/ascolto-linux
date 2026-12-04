@@ -26,7 +26,7 @@ struct ascolto_deferred_worker {
     ascolto_live_app_t *source, *context;
     ascolto_deferred_store_t *store;
     ascolto_deferred_snapshot_t snapshot;
-    deferred_command_t *commands, *last_command;
+    deferred_command_t *commands, *last_command, *accepted_retries;
     int64_t active_id;
     double last_refresh;
     bool cancel_active;
@@ -71,6 +71,18 @@ static void drain_commands(ascolto_deferred_worker_t *worker) {
             pthread_mutex_lock(&worker->lock);
             snprintf(worker->snapshot.error_code, sizeof(worker->snapshot.error_code), "queue_command_failed");
             pthread_mutex_unlock(&worker->lock);
+        }
+        if (rc == SQLITE_OK && command->retry) {
+            ascolto_deferred_job_t job = {0};
+            if (ascolto_deferred_get(worker->store, command->id, &job) == SQLITE_OK) {
+                command->id = job.session_id;
+                pthread_mutex_lock(&worker->lock);
+                command->next = worker->accepted_retries;
+                worker->accepted_retries = command;
+                pthread_mutex_unlock(&worker->lock);
+                command = NULL;
+            }
+            ascolto_deferred_job_clear(&job);
         }
         free(command);
         command = next;
@@ -254,26 +266,41 @@ static void release_model(ascolto_deferred_worker_t *worker) {
         ascolto_local_stt_end(worker->context->local_models, &worker->context->local_stt);
 }
 
+/* Connects the queue's view of a job with its durable row. A job whose row is
+ * gone (the call was deleted while the job was claimed) and one already settled
+ * elsewhere both finish here: retrying either would stall every later job. */
+static bool finish_once(ascolto_deferred_worker_t *worker, const ascolto_deferred_job_t *job,
+                        const char *state, const char *error) {
+    int rc = ascolto_deferred_finish(worker->store, job->id, state, error);
+    if (rc == SQLITE_NOTFOUND) {
+        pthread_mutex_lock(&worker->lock);
+        snprintf(worker->snapshot.error_code, sizeof(worker->snapshot.error_code), "queue_job_removed");
+        pthread_mutex_unlock(&worker->lock);
+        return true;
+    }
+    if (rc == SQLITE_OK) return true;
+    pthread_mutex_lock(&worker->lock);
+    snprintf(worker->snapshot.error_code, sizeof(worker->snapshot.error_code), "queue_commit_failed");
+    pthread_mutex_unlock(&worker->lock);
+    return false;
+}
+
 static void finish_job(ascolto_deferred_worker_t *worker, const ascolto_deferred_job_t *job, int result) {
     while (!stopping(worker)) {
         drain_commands(worker);
-        int rc = ascolto_deferred_finish(worker->store, job->id,
-            worker->cancel_active ? "cancelled" : result == 0 ? "completed" : "failed",
-            worker->cancel_active || result == 0 ? NULL : "transcription_failed");
-        if (rc == SQLITE_OK) {
-            /* A cancellation from another connection can win inside finish().
-             * Read the durable result before any source cleanup/finalization. */
-            ascolto_deferred_job_t saved = {0};
-            if (ascolto_deferred_get(worker->store, job->id, &saved) == SQLITE_OK &&
-                !strcmp(saved.state, "completed"))
-                ascolto_deferred_finalize_job(worker->context, &saved);
-            ascolto_deferred_job_clear(&saved);
-            return;
+        if (!finish_once(worker, job, worker->cancel_active ? "cancelled" : result == 0 ? "completed" : "failed",
+                         worker->cancel_active || result == 0 ? NULL : "transcription_failed")) {
+            wait_for_work(worker);
+            continue;
         }
-        pthread_mutex_lock(&worker->lock);
-        snprintf(worker->snapshot.error_code, sizeof(worker->snapshot.error_code), "queue_commit_failed");
-        pthread_mutex_unlock(&worker->lock);
-        wait_for_work(worker);
+        /* A cancellation from another connection can win inside finish().
+         * Read the durable result before any source cleanup/finalization. */
+        ascolto_deferred_job_t saved = {0};
+        if (ascolto_deferred_get(worker->store, job->id, &saved) == SQLITE_OK &&
+            !strcmp(saved.state, "completed"))
+            ascolto_deferred_finalize_job(worker->context, &saved);
+        ascolto_deferred_job_clear(&saved);
+        return;
     }
 }
 
@@ -327,7 +354,7 @@ static void *worker_main(void *context) {
         if (rc != 0) {
             release_model(worker);
             /* This failure is actionable; only checking is retried automatically. */
-            while (!stopping(worker) && ascolto_deferred_finish(worker->store, job.id, "failed", "model_unavailable") != SQLITE_OK)
+            while (!stopping(worker) && !finish_once(worker, &job, "failed", "model_unavailable"))
                 wait_for_work(worker);
         } else {
             rc = ascolto_deferred_process_job(worker->context, worker->store, &job, should_stop, worker);
@@ -355,6 +382,9 @@ ascolto_deferred_worker_t *ascolto_deferred_start(ascolto_live_app_t *app) {
     worker->context->config = app->config;
     worker->context->local_models = app->local_models;
     worker->context->whistle = app->whistle;
+    /* The replay runs on its own thread with the same engine, so it takes the
+       owner's lock rather than an uninitialized copy of its own. */
+    worker->context->asr_mutex = app->asr_mutex ? app->asr_mutex : &app->asr_lock;
     pthread_mutex_init(&worker->lock, NULL);
     pthread_cond_init(&worker->condition, NULL);
     pthread_mutex_init(&worker->context->lock, NULL);
@@ -406,6 +436,7 @@ void ascolto_deferred_stop(ascolto_deferred_worker_t *worker) {
     if (!worker) return;
     ascolto_deferred_shutdown(worker);
     while (worker->commands) { deferred_command_t *next = worker->commands->next; free(worker->commands); worker->commands = next; }
+    while (ascolto_deferred_take_retry_session(worker)) {}
     ascolto_audio_chunker_free(&worker->context->mic_chunks);
     ascolto_audio_chunker_free(&worker->context->sys_chunks);
     pthread_mutex_destroy(&worker->context->snapshot_lock);
@@ -431,6 +462,18 @@ void ascolto_deferred_snapshot(ascolto_deferred_worker_t *worker, ascolto_deferr
     pthread_mutex_lock(&worker->lock);
     *out = worker->snapshot;
     pthread_mutex_unlock(&worker->lock);
+}
+
+int64_t ascolto_deferred_take_retry_session(ascolto_deferred_worker_t *worker) {
+    if (!worker) return 0;
+    pthread_mutex_lock(&worker->lock);
+    deferred_command_t *retry = worker->accepted_retries;
+    if (retry) worker->accepted_retries = retry->next;
+    pthread_mutex_unlock(&worker->lock);
+    if (!retry) return 0;
+    int64_t session = retry->id;
+    free(retry);
+    return session;
 }
 
 static int request(ascolto_deferred_worker_t *worker, int64_t id, bool retry) {

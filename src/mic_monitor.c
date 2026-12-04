@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <AVFoundation/AVFoundation.h>
 #import <EventKit/EventKit.h>
 #import <Foundation/Foundation.h>
 #include "ascolto.h"
@@ -425,8 +426,8 @@ void ascolto_macos_query_call_metadata(
 
         /* 2. Query Active Meeting from macOS Calendar (EventKit) */
         EKAuthorizationStatus calStatus = [EKEventStore authorizationStatusForEntityType:EKEntityTypeEvent];
-        /* EKAuthorizationStatusFullAccess == 3, EKAuthorizationStatusAuthorized == 3 */
-        out_meta->calendar_authorized = (calStatus >= 3);
+        /* Write-only access (4) cannot read events, so only full access counts. */
+        out_meta->calendar_authorized = (calStatus == EKAuthorizationStatusFullAccess);
         if (out_meta->calendar_authorized) {
             EKEventStore* store = shared_event_store();
             NSDate* now = [NSDate date];
@@ -474,6 +475,44 @@ void ascolto_macos_request_accessibility_permission(void) {
     @autoreleasepool {
         NSDictionary* opts = @{(__bridge NSString*)kAXTrustedCheckOptionPrompt: @YES};
         AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+    }
+}
+
+ascolto_permission_state_t ascolto_macos_microphone_permission_state(void) {
+    @autoreleasepool {
+        switch ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]) {
+            case AVAuthorizationStatusAuthorized: return ASCOLTO_PERMISSION_GRANTED;
+            case AVAuthorizationStatusDenied: return ASCOLTO_PERMISSION_DENIED;
+            case AVAuthorizationStatusRestricted: return ASCOLTO_PERMISSION_RESTRICTED;
+            default: return ASCOLTO_PERMISSION_NOT_DETERMINED;
+        }
+    }
+}
+
+ascolto_permission_state_t ascolto_macos_calendar_permission_state(void) {
+    @autoreleasepool {
+        switch ([EKEventStore authorizationStatusForEntityType:EKEntityTypeEvent]) {
+            case EKAuthorizationStatusFullAccess: return ASCOLTO_PERMISSION_GRANTED;
+            case EKAuthorizationStatusWriteOnly:
+            case EKAuthorizationStatusDenied: return ASCOLTO_PERMISSION_DENIED;
+            case EKAuthorizationStatusRestricted: return ASCOLTO_PERMISSION_RESTRICTED;
+            default: return ASCOLTO_PERMISSION_NOT_DETERMINED;
+        }
+    }
+}
+
+void ascolto_macos_request_microphone_permission(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ ascolto_macos_request_microphone_permission(); });
+        return;
+    }
+    @autoreleasepool {
+        if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusNotDetermined)
+            return;
+        ascolto_diagnostic("Requesting microphone permission");
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+            ascolto_diagnostic("Microphone permission request completed granted=%d", granted);
+        }];
     }
 }
 

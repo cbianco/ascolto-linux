@@ -53,7 +53,12 @@ Catalog modality/context fields are documented in the [Models API](https://openr
 A listed model is not a guarantee of account permission, credit or capacity.
 
 OpenCode's model list and inference routes change independently of the model
-name; the provider worker uses returned API metadata. Current docs redirect the
+name. The worker reads each plan's models and routes (npm package, API base)
+from the public [models.dev catalog](https://models.dev/api.json), sent without
+the key, and applies the key's workspace config
+(`opencode.ai/console/api/v2/config`, which needs the key and so verifies it) as
+overrides only: a model it disables is dropped. A deprecated catalog model is
+not offered. Current docs redirect the
 former Zen page to Console models. Go is intended for typical coding-agent
 traffic and requests an honest client user agent and stable session identifier.
 Meeting traffic is outside that documented workload; acknowledging the warning
@@ -134,13 +139,16 @@ validation remain independent of speech recognition.
 `load_turns` accepts the native `start_s/end_s` and Linux `start_sec/end_sec`
 JSONL records. It ignores metadata, uses stable exported database utterance IDs, and falls back
 to physical-line source IDs for unchanged legacy/cloud artifacts.
-Times must be finite and ordered; MIC is ME, SYS uses existing SPEAKER_N, REMOTE
-or UNKNOWN labels. `load_turns(..., allow_empty=True)` permits an empty local
+Times must be finite and ordered; capture labels stay on their channel (MIC is
+ME, SYS uses SPEAKER_N, REMOTE or UNKNOWN). A speaker renamed in the call detail
+is exported by that name on either channel: one line of at most 64 characters,
+no control characters, no surrounding spaces. `load_turns(..., allow_empty=True)` permits an empty local
 transcript for full-audio recovery.
 
-Full transcription is the default cloud scope. A macOS source is the original
-stereo archive, left MIC and right SYS. Linux can pass
-`{"MIC": "/absolute/mic.flac", "SYS": "/absolute/sys.flac"}` instead. The runner
+Full transcription is the default cloud scope. New macOS calls provide two mono
+AAC files, `Audio/microphone.m4a` (MIC) and `Audio/call.m4a` (SYS). Linux provides
+a pair of FLAC files. Older macOS calls provide a stereo archive with MIC on the
+left and SYS on the right. The runner
 decodes each channel independently to private 16 kHz mono PCM and submits all
 30-second intervals, including intervals absent from local ASR. Returned outer
 offsets cover the original audio timeline. ME remains certain on MIC. SYS is
@@ -156,7 +164,10 @@ cannot recover missing local turns. Its distinct artifacts are
 verbose timing; invalid/out-of-range provider offsets fail validation. Missing
 provider timing is an empty array, never fabricated timestamps.
 
-Recap uses redacted transcript text, not audio. Its default source is the selected on-device transcript (Whistle by default).
+Recap uses redacted transcript text. In macOS call detail, generating a recap
+uses the local transcript version on screen, including its saved corrections.
+The job belongs to the original call and records the source version and edit
+revision in `recap_sources`.
 An explicit cloud-derived transcript can be selected with
 `source_kind="cloud_transcription"` or `"cloud_refinement"`; this provenance is
 recorded in the output. Empty cloud-result intervals are not speech evidence. It extracts bounded chunks, validates

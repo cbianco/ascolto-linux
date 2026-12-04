@@ -554,9 +554,9 @@ static int cmd_test(const char* model_path) {
               c2.auto_trigger_mic == false &&
               c2.paused == true &&
               c2.mic_device_id == 94 &&
-              c2.sys_device_id == 54 &&
+              c2.sys_device_id == 0 &&
               fabsf(c2.diarizer_threshold - 0.72f) < 0.01f,
-              "Configuration save/load roundtrip preserves all Menu Bar settings");
+              "Configuration roundtrip preserves Menu Bar settings and keeps call audio on the system tap");
 
         CHECK(str_contains_ci(kw_loaded, "Cristian") && str_contains_ci(kw_loaded, "Whistle"),
               "Keywords file loaded properly for Whistle keyword biasing");

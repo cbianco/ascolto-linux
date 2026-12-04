@@ -19,6 +19,40 @@ static void wait_worker(ascolto_local_models_t *m){for(int n=0;n<500;n++){ascolt
 static void cloud_preferences(ascolto_db_t *db,char *out,size_t cap){sqlite3_stmt *s=NULL;CHECK(!sqlite3_prepare_v2(ascolto_db_sqlite(db),"SELECT enabled||':'||cloud_audio_opt_in||':'||coalesce(model_id,'') FROM transcription_preferences",-1,&s,NULL));CHECK(sqlite3_step(s)==SQLITE_ROW);snprintf(out,cap,"%s",sqlite3_column_text(s,0));sqlite3_finalize(s);}
 typedef struct { ascolto_local_models_t *manager; ascolto_local_stt_t session; int result; } loading_t;
 static void *begin_loading(void *argument){loading_t *load=argument;load->result=ascolto_local_stt_begin(load->manager,&load->session);return NULL;}
+static void read_only_model_tests(void) {
+    char base[] = "/tmp/ascolto-replay-model-XXXXXX";
+    CHECK(mkdtemp(base));
+    char config[512], database[512], staging[512], partial[768], installed[512], weights[768];
+    snprintf(config, sizeof(config), "%s/config.json", base);
+    snprintf(database, sizeof(database), "%s/ascolto.sqlite3", base);
+    snprintf(staging, sizeof(staging), "%s/local-models/whisper-turbo-q5.download", base);
+    snprintf(installed, sizeof(installed), "%s/local-models/whisper-turbo-q5", base);
+    snprintf(partial, sizeof(partial), "%s/model.bin", staging);
+    snprintf(weights, sizeof(weights), "%s/model.bin", installed);
+
+    CHECK(!ascolto_mkdir_p(staging));
+    write_file(partial, "in progress");
+    CHECK(!ascolto_local_models_open_installed(config, "whisper-turbo-q5"));
+    CHECK(!access(partial, F_OK) && access(database, F_OK) != 0);
+
+    CHECK(!ascolto_mkdir_p(installed));
+    write_file(weights, "abc");
+    ascolto_local_models_t *reader = ascolto_local_models_open_installed(config, "whisper-turbo-q5");
+    CHECK(reader);
+    ascolto_local_stt_t session = {0};
+    char error[256];
+    CHECK(!ascolto_local_stt_open_private(reader, &session, "whisper-turbo-q5", error, sizeof(error)));
+    float pcm[320] = {0};
+    ascolto_stt_text_t text;
+    CHECK(!ascolto_local_stt_transcribe(reader, &session, pcm, 320, "it", NULL, &text));
+    ascolto_local_stt_close_private(reader, &session);
+    CHECK(ascolto_local_models_remove(reader, "whisper-turbo-q5") != 0);
+    CHECK(ascolto_local_models_download(reader, "whisper-turbo-q5") != 0);
+    CHECK(ascolto_local_models_select(reader, "whistle") != 0);
+    ascolto_local_models_destroy(reader);
+    CHECK(!access(weights, F_OK) && !access(partial, F_OK) && access(database, F_OK) != 0);
+}
+
 static void explicit_model_tests(void) {
     char temp[]="/tmp/ascolto-frozen-model-XXXXXX"; CHECK(mkdtemp(temp));
     char config[512], directory[768], path[1024], selected[40];
@@ -144,6 +178,7 @@ static void verification_cache_tests(void) {
     }
 }
 int main(void){
+    read_only_model_tests();
     explicit_model_tests();
     verification_cache_tests();
     char temp[]="/tmp/ascolto-local-models-XXXXXX";CHECK(mkdtemp(temp));char config[512],directory[768],path[1024];snprintf(config,sizeof(config),"%s/config.json",temp);
@@ -163,6 +198,30 @@ int main(void){
     ascolto_local_stt_end(m,&session);CHECK(!session.id[0]);CHECK(!ascolto_local_models_remove(m,"whisper-turbo-q5"));
     CHECK(!ascolto_local_models_download(m,"whisper-turbo-q5"));wait_worker(m);ascolto_local_models_snapshot(m,&s);CHECK(s.models[1].state==ASCOLTO_MODEL_READY);CHECK(!strcmp(s.selected,"whistle"));CHECK(s.models[1].transferred==3);
     CHECK(!ascolto_local_models_download(m,"parakeet-v3-q8"));wait_worker(m);ascolto_local_models_snapshot(m,&s);CHECK(s.models[2].state==ASCOLTO_MODEL_READY);
+    /* A live-refinement private session runs beside a normal one: it never
+       claims the active slot, never changes the snapshot error, keeps its model
+       non-removable until closed and reports failures only to its caller. */
+    ascolto_local_stt_t normal={0},private_session={0};char private_error[256]={0},active_before[40],error_before[256];float private_pcm[320]={0};
+    CHECK(!ascolto_local_stt_begin_id(m,&normal,"whisper-turbo-q5"));
+    ascolto_local_models_snapshot(m,&s);snprintf(active_before,sizeof(active_before),"%s",s.active);snprintf(error_before,sizeof(error_before),"%s",s.error);
+    CHECK(!ascolto_local_stt_open_private(m,&private_session,"parakeet-v3-q8",private_error,sizeof(private_error)));
+    CHECK(private_session.private_session&&private_session.context);
+    ascolto_local_models_snapshot(m,&s);CHECK(!strcmp(s.active,active_before)&&!strcmp(s.error,error_before));
+    CHECK(ascolto_local_models_remove(m,"parakeet-v3-q8"));
+    ascolto_local_models_snapshot(m,&s);CHECK(strstr(s.error,"finish its session"));
+    snprintf(error_before,sizeof(error_before),"%s",s.error);
+    ascolto_stt_text_t private_text;ascolto_stt_word_t private_words[4];int private_count=-1;
+    CHECK(ascolto_local_stt_transcribe_words(m,&private_session,private_pcm,320,"en",NULL,&private_text,private_words,4,&private_count));
+    ascolto_local_models_snapshot(m,&s);CHECK(!strcmp(s.error,error_before));
+    CHECK(ascolto_local_stt_transcribe(m,&private_session,private_pcm,320,"en","fail",&private_text));
+    ascolto_local_models_snapshot(m,&s);CHECK(!strcmp(s.error,error_before));
+    ascolto_local_stt_close_private(m,&private_session);CHECK(!private_session.context&&!private_session.private_session);
+    CHECK(!ascolto_local_models_remove(m,"parakeet-v3-q8"));
+    ascolto_local_stt_end(m,&normal);
+    ascolto_local_models_snapshot(m,&s);snprintf(active_before,sizeof(active_before),"%s",s.active);snprintf(error_before,sizeof(error_before),"%s",s.error);
+    private_error[0]=0;CHECK(ascolto_local_stt_open_private(m,&private_session,"parakeet-v3-q8",private_error,sizeof(private_error)));
+    CHECK(private_error[0]&&!private_session.context&&!private_session.private_session);
+    ascolto_local_models_snapshot(m,&s);CHECK(!strcmp(s.active,active_before)&&!strcmp(s.error,error_before));
     CHECK(!ascolto_local_models_download(m,"qwen3-asr-1.7b"));ascolto_local_models_cancel(m,"qwen3-asr-1.7b");wait_worker(m);ascolto_local_models_snapshot(m,&s);CHECK(!strcmp(s.selected,"whistle"));CHECK(s.models[3].state==ASCOLTO_MODEL_ERROR||s.models[3].state==ASCOLTO_MODEL_READY);
     CHECK(s.models[4].state==ASCOLTO_MODEL_MISSING);CHECK(s.models[4].bytes==6);
     CHECK(!ascolto_local_models_download(m,"nemotron-3.5-q8"));wait_worker(m);ascolto_local_models_snapshot(m,&s);

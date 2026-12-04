@@ -113,6 +113,11 @@ int main(void) {
     worker=ascolto_deferred_start(app); CHECK(worker); wait_count(&entered,entered_before+1); wait_count(&inference,inference_before+1);
     CHECK(!ascolto_deferred_request_cancel(worker,cancel)); wait_state(store,cancel,"cancelled");
     atomic_store(&blocked,0); CHECK(!ascolto_deferred_request_retry(worker,cancel)); wait_state(store,cancel,"completed");
+    ascolto_deferred_job_t retried = {0};
+    CHECK(!ascolto_deferred_get(store,cancel,&retried));
+    CHECK(ascolto_deferred_take_retry_session(worker)==retried.session_id);
+    CHECK(ascolto_deferred_take_retry_session(worker)==0);
+    ascolto_deferred_job_clear(&retried);
     CHECK(atomic_load(&inference)==inference_before+1); ascolto_deferred_stop(worker);
 
     /* Shutdown leaves work recoverable; the next exclusive owner continues
@@ -156,6 +161,19 @@ int main(void) {
      * be swept, even during a brief idle source snapshot before capture starts. */
     int64_t live=enqueue(store,"model-a",1,mic,sys); ascolto_deferred_wake(worker); usleep(300000);
     CHECK(state_is(store,live,"recording")); CHECK(!ascolto_deferred_finish(store,live,"failed","fixture_cleanup"));
+
+    /* A call deleted while its job is claimed must not stall the queue: the row
+     * is gone with the session, so finishing is terminal and the next job runs. */
+    atomic_store(&blocked,1); entered_before=atomic_load(&entered);
+    int64_t victim=enqueue(store,"model-a",0,"/missing/mic","/missing/sys");
+    int64_t survivor=enqueue(store,"model-a",0,"/missing/mic","/missing/sys");
+    ascolto_deferred_job_t doomed={0}; CHECK(!ascolto_deferred_get(store,victim,&doomed));
+    ascolto_deferred_wake(worker); wait_count(&entered,entered_before+1);
+    CHECK(!ascolto_db_session_delete(ascolto_deferred_store_database(store),doomed.session_id));
+    atomic_store(&blocked,0);
+    wait_state(store,survivor,"completed");
+    CHECK(ascolto_deferred_get(store,victim,&doomed)==SQLITE_NOTFOUND);
+    ascolto_deferred_job_clear(&doomed);
 
     /* Raw writes that failed during capture are terminal, never automatically
      * promoted into a transcription of the remaining partial PCM. */

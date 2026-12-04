@@ -181,3 +181,61 @@ CREATE TABLE native_transcription_segments(
  end_ms INTEGER NOT NULL CHECK(typeof(end_ms)='integer' AND end_ms>=start_ms),
  checkpoint_version INTEGER NOT NULL CHECK(checkpoint_version>0),
  checkpoint BLOB NOT NULL CHECK(typeof(checkpoint)='blob'), PRIMARY KEY(job_id,ordinal));
+
+-- Call images and transcript corrections schema version 3. Keep this marker for migration.
+-- Images belong to the call session, never to a retranscription version; the file is the call's own copy.
+CREATE TABLE call_images(
+ id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+ path TEXT NOT NULL UNIQUE CHECK(substr(path,1,1)='/'),
+ offset_ms INTEGER NOT NULL CHECK(typeof(offset_ms)='integer' AND offset_ms>=0),
+ source TEXT NOT NULL CHECK(source IN ('screenshot','clipboard','dropped','pasted')),
+ captured_at_ms INTEGER CHECK(captured_at_ms IS NULL OR (typeof(captured_at_ms)='integer' AND captured_at_ms>=0)),
+ created_at_ms INTEGER NOT NULL CHECK(typeof(created_at_ms)='integer' AND created_at_ms>=0));
+CREATE INDEX call_images_session ON call_images(session_id,offset_ms,id);
+-- Append-only history of manual turn corrections; the utterance row keeps the current value.
+CREATE TABLE utterance_edits(
+ id INTEGER PRIMARY KEY, utterance_id INTEGER NOT NULL REFERENCES utterances(id) ON DELETE CASCADE,
+ session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+ field TEXT NOT NULL CHECK(field IN ('text','speaker')),
+ before_value TEXT NOT NULL, after_value TEXT NOT NULL,
+ author TEXT NOT NULL CHECK(length(author)>0),
+ at_ms INTEGER NOT NULL CHECK(typeof(at_ms)='integer' AND at_ms>=0));
+CREATE INDEX utterance_edits_utterance ON utterance_edits(utterance_id,id);
+CREATE INDEX utterance_edits_session ON utterance_edits(session_id,id);
+
+-- Archive ownership and recap source schema version 4. Keep this marker for migration.
+ALTER TABLE call_images RENAME TO call_images_v3;
+CREATE TABLE call_images(
+ id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+ path TEXT NOT NULL CHECK(substr(path,1,1)='/'),
+ offset_ms INTEGER NOT NULL CHECK(typeof(offset_ms)='integer' AND offset_ms>=0),
+ source TEXT NOT NULL CHECK(source IN ('screenshot','clipboard','dropped','pasted')),
+ captured_at_ms INTEGER CHECK(captured_at_ms IS NULL OR (typeof(captured_at_ms)='integer' AND captured_at_ms>=0)),
+ created_at_ms INTEGER NOT NULL CHECK(typeof(created_at_ms)='integer' AND created_at_ms>=0),
+ external_source INTEGER NOT NULL DEFAULT 0 CHECK(external_source IN (0,1)),
+ UNIQUE(session_id,path));
+INSERT INTO call_images(id,session_id,path,offset_ms,source,captured_at_ms,created_at_ms,external_source)
+ SELECT i.id,i.session_id,i.path,i.offset_ms,i.source,i.captured_at_ms,i.created_at_ms,s.legacy_source IS NOT NULL
+ FROM call_images_v3 i JOIN sessions s ON s.id=i.session_id;
+DROP TABLE call_images_v3;
+CREATE INDEX call_images_session ON call_images(session_id,offset_ms,id);
+ALTER TABLE artifacts ADD COLUMN external_source INTEGER NOT NULL DEFAULT 0 CHECK(external_source IN (0,1));
+UPDATE artifacts SET external_source=1 WHERE recap_job_id IS NULL AND EXISTS(
+ SELECT 1 FROM sessions s WHERE s.id=artifacts.session_id AND s.legacy_source IS NOT NULL AND (
+ artifacts.kind IN ('audio_m4a','audio_mic_flac','audio_sys_flac') OR artifacts.path=s.legacy_source OR
+ (artifacts.kind='transcript_md' AND substr(s.legacy_source,-6)='.jsonl' AND
+  (artifacts.path=substr(s.legacy_source,1,length(s.legacy_source)-6)||'.md' OR
+   (substr(s.legacy_source,-22)='/Data/transcript.jsonl' AND
+    artifacts.path=substr(s.legacy_source,1,length(s.legacy_source)-22)||'/transcript.md'))) OR
+ (artifacts.kind='transcript_jsonl' AND substr(s.legacy_source,-3)='.md' AND
+  artifacts.path=substr(s.legacy_source,1,length(s.legacy_source)-3)||'.jsonl')));
+-- A pending v3 deletion has already removed its session and ownership records.
+-- Preserve the exact plan for inspection; the v4 runner consumes macos.trash.*.
+UPDATE native_settings SET key='macos.unverified-trash-v3.' || substr(key,length('macos.trash.')+1)
+ WHERE key GLOB 'macos.trash.*';
+CREATE TABLE call_aux_files(
+ session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+ kind TEXT NOT NULL CHECK(kind IN ('edit_history','image_directory')),
+ path TEXT NOT NULL CHECK(substr(path,1,1)='/'), device INTEGER NOT NULL, inode INTEGER NOT NULL,
+ PRIMARY KEY(session_id,kind), UNIQUE(path));
+CREATE TABLE recap_sources(job_id INTEGER PRIMARY KEY REFERENCES recap_jobs(id) ON DELETE CASCADE, source_session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, edit_revision INTEGER NOT NULL CHECK(edit_revision >= 0));

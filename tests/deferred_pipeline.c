@@ -18,10 +18,29 @@ static const char *mutate_path;
 static bool authority_fixture;
 static bool complete_fixture;
 static bool echo_fixture;
+static bool pause_fixture;
 static int fixture_samples = 170 * ASCOLTO_FRAME_SAMPLES;
 static float *expected_pcm[2];
 static int expected_count;
 #define CHECK(x) do { if(!(x)) { fprintf(stderr,"Failed at %d: %s\n",__LINE__,#x); abort(); } checks++; } while(0)
+static void check_paused_chunk(const float *pcm,int n) {
+    CHECK(n==4*ASCOLTO_SAMPLE_RATE);
+    if(asr_calls%2) {
+        for(int i=ASCOLTO_SAMPLE_RATE;i<3*ASCOLTO_SAMPLE_RATE;i++)CHECK(pcm[i]==0);
+        CHECK(pcm[4000]!=0&&pcm[3*ASCOLTO_SAMPLE_RATE+4000]!=0);
+    } else {
+        float peak=0;
+        for(int i=ASCOLTO_SAMPLE_RATE+800;i<3*ASCOLTO_SAMPLE_RATE-800;i++){
+            float value=fabsf(pcm[i]);if(value>peak)peak=value;
+        }
+        float tail=0;
+        for(int i=2*ASCOLTO_SAMPLE_RATE+800;i<3*ASCOLTO_SAMPLE_RATE-800;i++){
+            float value=fabsf(pcm[i]);if(value>tail)tail=value;
+        }
+        /* The filter's boundary transient decays; no paused tone survives. */
+        CHECK(peak<.06f&&tail<.001f);
+    }
+}
 
 /* All PCM transport, native diarization, capture lifecycle, chunk
  * checkpointing and exports are production code. Only model/hardware/cloud calls
@@ -33,9 +52,21 @@ void ascolto_local_models_snapshot(ascolto_local_models_t *models,ascolto_local_
 }
 int ascolto_local_stt_begin(ascolto_local_models_t *models,ascolto_local_stt_t *session) { (void)models;(void)session;begin_calls++;return -1; }
 void ascolto_local_stt_end(ascolto_local_models_t *models,ascolto_local_stt_t *session) { (void)models;(void)session; }
+/* Live refinement is not exercised here: its private model session fails
+ * exactly like the post-call begin stub. */
+int ascolto_local_stt_open_private(ascolto_local_models_t *models,ascolto_local_stt_t *session,const char *id,char *error,size_t error_cap) {
+    (void)models;(void)session;(void)id;if(error&&error_cap)error[0]=0;return -1;
+}
+void ascolto_local_stt_close_private(ascolto_local_models_t *models,ascolto_local_stt_t *session) { (void)models;(void)session; }
+bool ascolto_local_stt_has_words(const ascolto_local_stt_t *session) { (void)session;return false; }
+int ascolto_local_stt_transcribe_words(ascolto_local_models_t *models,ascolto_local_stt_t *session,const float *pcm,int count,const char *language,const char *keywords,ascolto_stt_text_t *out,ascolto_stt_word_t *words,int words_cap,int *word_count) {
+    (void)models;(void)session;(void)pcm;(void)count;(void)language;(void)keywords;(void)out;(void)words;(void)words_cap;
+    if(word_count)*word_count=0;return -1;
+}
 int ascolto_local_stt_transcribe(ascolto_local_models_t *models,ascolto_local_stt_t *session,const float *pcm,int count,const char *language,const char *keywords,ascolto_stt_text_t *out) {
     (void)models;(void)session;(void)language;(void)keywords;
     asr_calls++; if(asr_calls==fail_call)return -1;
+    if(pause_fixture) { check_paused_chunk(pcm,count); memset(out,0,sizeof(*out)); return 0; }
     if(echo_fixture) {
         int offset=((asr_calls-1)/2)*ASCOLTO_TRANSCRIPTION_CHUNK_SECONDS*ASCOLTO_SAMPLE_RATE;
         int remaining=expected_count-offset;
@@ -78,7 +109,9 @@ int ascolto_local_stt_transcribe(ascolto_local_models_t *models,ascolto_local_st
     snprintf(out->text,sizeof(out->text),"Synthetic remote statement %d.",asr_calls==1?1:2); snprintf(out->language,sizeof(out->language),"en");return 0;
 }
 int ascolto_whistle_transcribe(ascolto_whistle_t *w,const float *pcm,int n,const char *lang,const char *kw,bool words,ascolto_transcript_result_t *out) {
-    (void)w;(void)pcm;(void)n;(void)lang;(void)kw;(void)words;(void)out;abort();
+    (void)w;(void)lang;(void)kw;(void)words;
+    if(pause_fixture) { check_paused_chunk(pcm,n); memset(out,0,sizeof(*out)); return 0; }
+    abort();
 }
 int ascolto_whistle_embed_frames(ascolto_whistle_t *w,const float *pcm,int n,float **out,int *frames) {
     (void)w;(void)pcm;(void)n;*out=NULL;*frames=0;return 0;
@@ -103,10 +136,30 @@ static bool stop_replay(void *context) {
 static int scalar(ascolto_deferred_store_t *store,const char *query) {
     sqlite3_stmt *s=NULL;CHECK(!sqlite3_prepare_v2(ascolto_db_sqlite(ascolto_deferred_store_database(store)),query,-1,&s,NULL));CHECK(sqlite3_step(s)==SQLITE_ROW);int value=sqlite3_column_int(s,0);sqlite3_finalize(s);return value;
 }
+static int scalar_id(ascolto_deferred_store_t *store,const char *query,int64_t id) {
+    sqlite3_stmt *s=NULL;CHECK(!sqlite3_prepare_v2(ascolto_db_sqlite(ascolto_deferred_store_database(store)),query,-1,&s,NULL));CHECK(!sqlite3_bind_int64(s,1,id));CHECK(sqlite3_step(s)==SQLITE_ROW);int value=sqlite3_column_int(s,0);sqlite3_finalize(s);return value;
+}
 static void reset_engine(ascolto_live_app_t *app) { app->local_stt.context=(void*)1;snprintf(app->local_stt.id,sizeof(app->local_stt.id),"fixture-model"); }
 static void capture_fixture(ascolto_live_app_t *app) {
     CHECK(!ascolto_live_app_start_session(app,true));
     float sys[ASCOLTO_FRAME_SAMPLES],mic[ASCOLTO_FRAME_SAMPLES]={0};
+    if(pause_fixture) {
+        /* A loud paused tone between two audible segments: the consumer must
+         * receive equal-duration silence, not the captured interval. */
+        for(int position=0;position<fixture_samples;position+=ASCOLTO_FRAME_SAMPLES) {
+            int count=fixture_samples-position>ASCOLTO_FRAME_SAMPLES?ASCOLTO_FRAME_SAMPLES:fixture_samples-position;
+            if(position==ASCOLTO_SAMPLE_RATE)ascolto_live_app_set_paused(app,true);
+            if(position==3*ASCOLTO_SAMPLE_RATE)ascolto_live_app_set_paused(app,false);
+            float hz=position<ASCOLTO_SAMPLE_RATE?220.f:position<3*ASCOLTO_SAMPLE_RATE?880.f:330.f;
+            for(int i=0;i<count;i++)
+                sys[i]=mic[i]=.5f*sinf(2.f*3.14159265358979323846f*hz*(position+i)/ASCOLTO_SAMPLE_RATE);
+            ascolto_live_app_feed_audio(app,ASCOLTO_CHANNEL_SYS,sys,count);
+            ascolto_live_app_feed_audio(app,ASCOLTO_CHANNEL_MIC,mic,count);
+        }
+        CHECK(!app->session_paused);
+        CHECK(!ascolto_live_app_stop_session(app));CHECK(!app->files.storage_error);
+        return;
+    }
     for(int position=0;position<fixture_samples;position+=ASCOLTO_FRAME_SAMPLES) {
         int frame=position/ASCOLTO_FRAME_SAMPLES;
         int count=fixture_samples-position>ASCOLTO_FRAME_SAMPLES?ASCOLTO_FRAME_SAMPLES:fixture_samples-position;
@@ -137,16 +190,30 @@ static void capture_fixture(ascolto_live_app_t *app) {
 static void claim(ascolto_deferred_store_t *store,ascolto_deferred_job_t *job) { CHECK(!ascolto_deferred_claim_next(store,job)); }
 static int64_t bytes(const char *path) { struct stat info;CHECK(!stat(path,&info));return info.st_size; }
 static char *read_text(const char *path) { FILE *f=fopen(path,"rb");CHECK(f);CHECK(!fseek(f,0,SEEK_END));long size=ftell(f);CHECK(size>=0);rewind(f);char *text=calloc((size_t)size+1,1);CHECK(text);CHECK(fread(text,1,(size_t)size,f)==(size_t)size);fclose(f);return text; }
+static bool pcm_zero(const float *pcm,int from,int to) { for(int i=from;i<to;i++)if(pcm[i]!=0)return false;return true; }
+static bool pcm_signal(const float *pcm,int from,int to) { for(int i=from;i<to;i++)if(fabsf(pcm[i])>.1f)return true;return false; }
+/* One engine, one lock: while the capture side holds it a replay cannot enter
+ * the model, because both use the owner's mutex and not a private copy. */
+static ascolto_live_app_t *blocked_app; static ascolto_deferred_store_t *blocked_store;
+static ascolto_deferred_job_t *blocked_job;
+static void *run_blocked_replay(void *unused) {
+    (void)unused;
+    ascolto_deferred_process_job(blocked_app,blocked_store,blocked_job,stop_replay,NULL);
+    return NULL;
+}
+
 static void *run_pipeline(void *context) {
     (void)context;
     char directory[]="/tmp/ascolto-deferred-pipeline-XXXXXX";CHECK(mkdtemp(directory));
     ascolto_live_app_t *capture=calloc(1,sizeof(*capture)),*replay=calloc(1,sizeof(*replay));CHECK(capture&&replay);
-    pthread_mutex_init(&capture->lock,NULL);pthread_cond_init(&capture->session_cond,NULL);pthread_mutex_init(&capture->snapshot_lock,NULL);
+    pthread_mutex_init(&capture->lock,NULL);pthread_cond_init(&capture->session_cond,NULL);pthread_mutex_init(&capture->snapshot_lock,NULL);pthread_mutex_init(&capture->asr_lock,NULL);capture->asr_mutex=&capture->asr_lock;
     ascolto_config_init_defaults(&capture->config);capture->config.auto_trigger_mic=false;capture->config.save_audio=false;
     snprintf(capture->config.config_path,sizeof(capture->config.config_path),"%s/config.json",directory);snprintf(capture->config.output_dir,sizeof(capture->config.output_dir),"%s/calls",directory);
     capture->deferred_worker=(void*)1;capture->local_models=(void*)1;capture->state=ASCOLTO_STATE_IDLE;
     CHECK(!ascolto_audio_chunker_init(&capture->mic_chunks,ASCOLTO_CHANNEL_MIC));CHECK(!ascolto_audio_chunker_init(&capture->sys_chunks,ASCOLTO_CHANNEL_SYS));
     ascolto_whistle_t whistle={.loaded=true};replay->whistle=&whistle;replay->config=capture->config;replay->local_models=(void*)1;reset_engine(replay);
+    /* ascolto_deferred_start gives the replay context the owner's engine lock. */
+    replay->asr_mutex=&capture->asr_lock;
     ascolto_deferred_store_t *store=NULL;CHECK(!ascolto_deferred_store_open(capture->config.config_path,&store));CHECK(!ascolto_deferred_worker_start(store));
     capture_fixture(capture);ascolto_deferred_job_t job={0};claim(store,&job);
     CHECK(job.sample_count==170*ASCOLTO_FRAME_SAMPLES);CHECK(!strcmp(job.model_id,"fixture-model"));CHECK(scalar(store,"SELECT count(*) FROM utterances")==0);
@@ -174,6 +241,23 @@ static void *run_pipeline(void *context) {
     ascolto_db_artifact_t artifact={.session_id=job.session_id,.kind="audio_m4a",.path=replay->files.m4a_path,.state="ready"};CHECK(!ascolto_db_artifact_put(ascolto_deferred_store_database(store),&artifact));
     CHECK(!unlink(job.mic_path));CHECK(access(job.sys_path,F_OK)==0);
     ascolto_deferred_finalize_job(replay,&job);CHECK(archive_calls==0);CHECK(access(job.sys_path,F_OK)!=0);char *saved_archive=read_text(replay->files.m4a_path);CHECK(!memcmp(saved_archive,payload,sizeof(payload)));free(saved_archive);
+    ascolto_deferred_job_clear(&job);
+    /* The same recovery for a call that keeps its two channel files: both
+     * ready rows and both readable files make the archive authoritative. */
+    asr_calls=0;capture_fixture(capture);claim(store,&job);
+    CHECK(!ascolto_deferred_process_job(replay,store,&job,stop_replay,NULL));CHECK(!ascolto_deferred_finish(store,job.id,"completed",NULL));
+    {
+        char folder[1024],mic[1100],sys[1100];snprintf(folder,sizeof(folder),"%s",replay->files.m4a_path);*strrchr(folder,'/')=0;
+        ascolto_archive_channel_paths(folder,mic,sys,sizeof(mic));
+        const char *paths[2]={mic,sys},*kinds[2]={"audio_mic_flac","audio_sys_flac"};
+        for(int ch=0;ch<2;ch++){
+            FILE *side=fopen(paths[ch],"wb");CHECK(side);CHECK(fwrite(payload,1,sizeof(payload),side)==sizeof(payload));CHECK(!fclose(side));
+            ascolto_db_artifact_t channel={.session_id=job.session_id,.kind=kinds[ch],.path=paths[ch],.state="ready"};CHECK(!ascolto_db_artifact_put(ascolto_deferred_store_database(store),&channel));
+        }
+        CHECK(!unlink(job.mic_path));CHECK(access(job.sys_path,F_OK)==0);
+        ascolto_deferred_finalize_job(replay,&job);CHECK(archive_calls==0);CHECK(access(job.sys_path,F_OK)!=0);
+        for(int ch=0;ch<2;ch++){char *kept=read_text(paths[ch]);CHECK(!memcmp(kept,payload,sizeof(payload)));free(kept);}
+    }
     ascolto_deferred_job_clear(&job);capture->config.save_audio=false;
 
     /* Changing a committed segment before retry invalidates its source digest. */
@@ -257,6 +341,50 @@ static void *run_pipeline(void *context) {
     CHECK(ascolto_deferred_process_job(replay,store,&job,stop_replay,NULL)==-1);CHECK(asr_calls==6);
     CHECK(!ascolto_deferred_finish(store,job.id,"failed","fixture_source_changed"));ascolto_deferred_job_clear(&job);
     free(expected_pcm[0]);free(expected_pcm[1]);echo_fixture=false;
+
+    /* Ticket 23: a paused capture keeps the timeline as silence. The raw files
+     * (future replay input), the chunker and native AEC all see zeros, so no
+     * model text can come from the paused interval. */
+    asr_calls=0;pause_fixture=true;fixture_samples=4*ASCOLTO_SAMPLE_RATE;
+    capture_fixture(capture);claim(store,&job);
+    CHECK(job.sample_count==fixture_samples);
+    CHECK(bytes(job.mic_path)==(int64_t)fixture_samples*(int64_t)sizeof(float));
+    float *paused_mic=(float*)read_text(job.mic_path),*paused_sys=(float*)read_text(job.sys_path);
+    CHECK(pcm_signal(paused_sys,0,ASCOLTO_SAMPLE_RATE));
+    CHECK(pcm_zero(paused_sys,ASCOLTO_SAMPLE_RATE,3*ASCOLTO_SAMPLE_RATE));
+    CHECK(pcm_signal(paused_sys,3*ASCOLTO_SAMPLE_RATE,4*ASCOLTO_SAMPLE_RATE));
+    CHECK(pcm_zero(paused_mic,ASCOLTO_SAMPLE_RATE,3*ASCOLTO_SAMPLE_RATE));
+    free(paused_mic);free(paused_sys);
+    CHECK(!ascolto_deferred_process_job(replay,store,&job,stop_replay,NULL));
+    CHECK(asr_calls==2);
+    CHECK(scalar_id(store,"SELECT count(*) FROM utterances WHERE session_id=?1",job.session_id)==0);
+    CHECK(scalar_id(store,"SELECT count(*) FROM native_transcription_segments WHERE job_id=?1",job.id)==2);
+    CHECK(!ascolto_deferred_finish(store,job.id,"completed",NULL));
+    ascolto_deferred_job_clear(&job);pause_fixture=false;
+    /* An upgraded installation can still finish a job queued by an older build:
+       its metadata must not bring the retired cloud switches back. */
+    archive_calls=0;asr_calls=0;fixture_samples=170*ASCOLTO_FRAME_SAMPLES;capture_fixture(capture);
+    sqlite3 *jobs=ascolto_db_sqlite(ascolto_deferred_store_database(store));
+    CHECK(!sqlite3_exec(jobs,"UPDATE native_transcription_jobs SET metadata_json=json_patch(metadata_json,"
+        "'{\"retain_audio\":true,\"cloud_recap\":true,\"recap_tts\":true}') WHERE state='queued'",NULL,NULL,NULL));
+    claim(store,&job);
+    CHECK(!ascolto_deferred_process_job(replay,store,&job,stop_replay,NULL));
+    CHECK(replay->files.retain_audio);
+    CHECK(!replay->config.cloud_recap&&!replay->config.recap_tts);
+    CHECK(!ascolto_deferred_finish(store,job.id,"completed",NULL));
+    ascolto_deferred_finalize_job(replay,&job);
+    CHECK(archive_calls==1);                 /* Local archiving still runs once. */
+    CHECK(!replay->config.cloud_recap);      /* No legacy upload or TTS was launched. */
+    ascolto_deferred_job_clear(&job);
+    asr_calls=0;fixture_samples=170*ASCOLTO_FRAME_SAMPLES;capture_fixture(capture);claim(store,&job);
+    blocked_app=replay;blocked_store=store;blocked_job=&job;pthread_mutex_lock(&capture->asr_lock);
+    pthread_t blocked_replay;CHECK(!pthread_create(&blocked_replay,NULL,run_blocked_replay,NULL));
+    usleep(200000);
+    CHECK(asr_calls==0);   /* The held engine lock keeps the replay out. */
+    pthread_mutex_unlock(&capture->asr_lock);
+    pthread_join(blocked_replay,NULL);CHECK(asr_calls>=1);
+    printf("Shared engine lock: %d checks passed so far\n",checks);
+    ascolto_deferred_job_clear(&job);
     ascolto_deferred_store_close(store);ascolto_audio_chunker_free(&capture->mic_chunks);ascolto_audio_chunker_free(&capture->sys_chunks);ascolto_audio_chunker_free(&replay->mic_chunks);ascolto_audio_chunker_free(&replay->sys_chunks);pthread_mutex_destroy(&capture->snapshot_lock);pthread_cond_destroy(&capture->session_cond);pthread_mutex_destroy(&capture->lock);free(capture);free(replay);
     printf("Deferred pipeline: %d checks passed\n",checks);return NULL;
 }

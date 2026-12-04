@@ -28,6 +28,16 @@ static void wav(const char *path, unsigned channels, unsigned rate) {
     }
     CHECK(!fclose(f));
 }
+/* One mono 16-bit WAV channel file holding a constant value for frames. */
+static void channel_wav(const char *path, int16_t value, unsigned frames) {
+    FILE *f = fopen(path, "wb"); CHECK(f);
+    unsigned bytes = frames * 2;
+    fwrite("RIFF", 1, 4, f); u32(f, 36 + bytes); fwrite("WAVEfmt ", 1, 8, f);
+    u32(f, 16); u16(f, 1); u16(f, 1); u32(f, 16000); u32(f, 32000);
+    u16(f, 2); u16(f, 16); fwrite("data", 1, 4, f); u32(f, bytes);
+    for (unsigned i = 0; i < frames; i++) u16(f, (uint16_t)value);
+    CHECK(!fclose(f));
+}
 static void m4a(const char *path) {
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, strlen(path), false);
     CHECK(url);
@@ -261,6 +271,55 @@ int main(void) {
     CHECK(!strncmp(job.mic_path, legacy_history, strlen(legacy_history)));
     CHECK(versions(legacy_call) == 1); ascolto_deferred_job_clear(&job);
     for (int i = 0; i < 3; i++) { digest(legacy_originals[i], after); CHECK(!memcmp(hashes[i], after, sizeof(after))); }
+    /* A recent call keeps each side as its own channel file: each decodes into
+     * its own channel, and the shorter side ends in silence so both channels
+     * keep the same duration. */
+    {
+        char channels_call[1024], channel_data[1200], channel_audio[1200], mic_audio[1300], sys_audio[1300];
+        snprintf(channels_call, sizeof(channels_call), "%s/Channels-call", root); CHECK(!mkdir(channels_call, 0700));
+        snprintf(channel_data, sizeof(channel_data), "%s/Data", channels_call); CHECK(!mkdir(channel_data, 0700));
+        snprintf(channel_audio, sizeof(channel_audio), "%s/Audio", channels_call); CHECK(!mkdir(channel_audio, 0700));
+        snprintf(mic_audio, sizeof(mic_audio), "%s/microphone.wav", channel_audio); channel_wav(mic_audio, 8192, 16000);
+        snprintf(sys_audio, sizeof(sys_audio), "%s/call.wav", channel_audio); channel_wav(sys_audio, -16384, 12000);
+        int64_t channels = source(database, channels_call, mic_audio);
+        char query[300];
+        snprintf(query, sizeof(query), "UPDATE artifacts SET kind='audio_mic_flac' WHERE session_id=%lld AND kind='audio_m4a'", (long long)channels);
+        CHECK(sqlite3_exec(db, query, NULL, NULL, NULL) == SQLITE_OK);
+        ascolto_db_artifact_t side = {.session_id = channels, .state = "ready", .created_at_ms = 2000,
+            .kind = "audio_sys_flac", .path = sys_audio};
+        CHECK(!ascolto_db_artifact_put(database, &side));
+        CHECK(!ascolto_retranscribe_enqueue(config, &catalog, channels, "whistle", "it", NULL, NULL, &id, error, sizeof(error)));
+        CHECK(!ascolto_deferred_get(store, id, &job));
+        CHECK(job.sample_count == 16000);
+        FILE *mic = fopen(job.mic_path, "rb"), *sys = fopen(job.sys_path, "rb"); CHECK(mic && sys);
+        float left[16000], right[16000];
+        CHECK(fread(left, sizeof(float), 16000, mic) == 16000 && fread(right, sizeof(float), 16000, sys) == 16000);
+        CHECK(fgetc(mic) == EOF && fgetc(sys) == EOF);
+        CHECK(fabs(left[0] - .25) < 1e-6 && fabs(left[15999] - .25) < 1e-6);
+        CHECK(fabs(right[0] + .5) < 1e-6 && fabs(right[11999] + .5) < 1e-6 && right[12000] == 0 && right[15999] == 0);
+        CHECK(!fclose(mic)); CHECK(!fclose(sys));
+        CHECK(versions(channels_call) == 1); ascolto_deferred_job_clear(&job);
+        CHECK(!ascolto_deferred_cancel(store, id));
+        /* A call whose call side is missing has nothing reliable to decode. */
+        CHECK(!unlink(sys_audio));
+        CHECK(ascolto_retranscribe_enqueue(config, &catalog, channels, "whistle", "it", NULL, NULL, &id, error, sizeof(error)) != SQLITE_OK);
+        CHECK(versions(channels_call) == 1);
+        char fallback[1300];
+        snprintf(fallback, sizeof(fallback), "%s/legacy.wav", channel_audio);
+        wav(fallback, 2, 16000);
+        side.kind = "audio_m4a"; side.path = fallback;
+        CHECK(!ascolto_db_artifact_put(database, &side));
+        for (unsigned attempt = 0; attempt < 4; attempt++) {
+            const char *missing = attempt < 2 ? sys_audio : mic_audio;
+            channel_wav(mic_audio, 4096, 16000); channel_wav(sys_audio, 4096, 16000);
+            if (attempt % 2 == 0) CHECK(!unlink(missing));
+            else { FILE *bad = fopen(missing, "w"); CHECK(bad && fputs("invalid recording", bad) >= 0 && !fclose(bad)); }
+            CHECK(!ascolto_retranscribe_enqueue(config, &catalog, channels, "whistle", "it", NULL, NULL, &id, error, sizeof(error)));
+            CHECK(!ascolto_deferred_get(store, id, &job)); verify_channels(&job, false);
+            ascolto_deferred_job_clear(&job);
+            CHECK(!ascolto_deferred_cancel(store, id));
+        }
+    }
     /* Mono archives are ambiguous; never invent channel identity. */
     char mono_call[1024], mono_audio[1200]; snprintf(mono_call, sizeof(mono_call), "%s/Mono-call", root); CHECK(!mkdir(mono_call, 0700));
     snprintf(data, sizeof(data), "%s/Data", mono_call); CHECK(!mkdir(data, 0700));

@@ -24,6 +24,11 @@ void ascolto_config_init_defaults(ascolto_config_t *cfg) {
   cfg->auto_trigger_mic = true;
   cfg->paused = false;
   cfg->save_audio = true;
+  cfg->live_translation = false;
+  cfg->live_correction = true;
+  cfg->image_screenshots = true;
+  cfg->image_clipboard = true;
+  cfg->image_notifications = true;
   snprintf(cfg->recap_python, sizeof(cfg->recap_python), "python3");
   snprintf(cfg->language, sizeof(cfg->language), "auto");
   cfg->mic_device_id = 0;
@@ -67,18 +72,41 @@ int ascolto_config_load(ascolto_config_t *cfg, const char *override) {
   if (!ascolto_storage_get(db, "save_audio", value, sizeof(value))) {
     cfg->save_audio = atoi(value) != 0;
   }
-  if (!ascolto_storage_get(db, "cloud_recap", value, sizeof(value))) {
-    cfg->cloud_recap = atoi(value) != 0;
+  if (!ascolto_storage_get(db, "live_translation", value, sizeof(value))) {
+    cfg->live_translation = atoi(value) != 0;
   }
-  if (!ascolto_storage_get(db, "recap_tts", value, sizeof(value))) {
-    cfg->recap_tts = atoi(value) != 0;
+  if (!ascolto_storage_get(db, "live_correction", value, sizeof(value))) {
+    cfg->live_correction = atoi(value) != 0;
+  }
+  if (!ascolto_storage_get(db, "image_screenshots", value, sizeof(value)))
+    cfg->image_screenshots = atoi(value) != 0;
+  if (!ascolto_storage_get(db, "image_clipboard", value, sizeof(value)))
+    cfg->image_clipboard = atoi(value) != 0;
+  if (!ascolto_storage_get(db, "image_notifications", value, sizeof(value)))
+    cfg->image_notifications = atoi(value) != 0;
+  /* UI v2 removed the legacy cloud switches. Loading a configuration written
+   * by an earlier build retires both preferences, so no upload can continue
+   * with no switch left to stop it; spoken recap is not carried over. Other
+   * settings stay as they are. */
+  cfg->cloud_recap = false;
+  cfg->recap_tts = false;
+  if (!ascolto_storage_get(db, "cloud_recap", value, sizeof(value)) && atoi(value)) {
+    ascolto_storage_set(db, "cloud_recap", "0");
+  }
+  if (!ascolto_storage_get(db, "recap_tts", value, sizeof(value)) && atoi(value)) {
+    ascolto_storage_set(db, "recap_tts", "0");
   }
   ascolto_storage_read_text(db, "transcription_language", cfg->language, sizeof(cfg->language));
   if (!ascolto_storage_get(db, "mic_device_ref", value, sizeof(value))) {
     cfg->mic_device_id = (uint32_t)strtoul(value, NULL, 10);
   }
-  if (!ascolto_storage_get(db, "sys_device_ref", value, sizeof(value))) {
-    cfg->sys_device_id = (uint32_t)strtoul(value, NULL, 10);
+  /* macOS records SYS only from the process tap. A device chosen by an
+   * earlier build is a raw AudioDeviceID of an input, which recorded a
+   * microphone instead of the call; reset it once so it is not kept. */
+  cfg->sys_device_id = 0;
+  if (!ascolto_storage_get(db, "sys_device_ref", value, sizeof(value)) &&
+      strcmp(value, "default") != 0) {
+    ascolto_storage_set(db, "sys_device_ref", "default");
   }
   if (!ascolto_storage_get(db, "diarizer_threshold", value, sizeof(value))) {
     cfg->diarizer_threshold = strtof(value, NULL);
@@ -101,19 +129,23 @@ int ascolto_config_save(const ascolto_config_t *cfg, const char *override) {
   if (ascolto_storage_open(path, &db))
     return -1;
   int rc = ascolto_db_begin(db);
-  char mic[32], sys[32], threshold[32];
+  char mic[32], threshold[32];
   snprintf(mic, sizeof(mic), "%u", cfg->mic_device_id);
-  snprintf(sys, sizeof(sys), "%u", cfg->sys_device_id);
   snprintf(threshold, sizeof(threshold), "%g", cfg->diarizer_threshold);
   const ascolto_storage_setting_t settings[] = {
       {"platform", "macos"}, {"capture_backend", "coreaudio"},
       {"auto_monitoring", cfg->auto_trigger_mic ? "1" : "0"},
       {"paused", cfg->paused ? "1" : "0"},
       {"save_audio", cfg->save_audio ? "1" : "0"},
+      {"live_translation", cfg->live_translation ? "1" : "0"},
+      {"live_correction", cfg->live_correction ? "1" : "0"},
+      {"image_screenshots", cfg->image_screenshots ? "1" : "0"},
+      {"image_clipboard", cfg->image_clipboard ? "1" : "0"},
+      {"image_notifications", cfg->image_notifications ? "1" : "0"},
       {"cloud_recap", cfg->cloud_recap ? "1" : "0"},
       {"recap_tts", cfg->recap_tts ? "1" : "0"},
       {"transcription_language", cfg->language},
-      {"mic_device_ref", mic}, {"sys_device_ref", sys},
+      {"mic_device_ref", mic}, {"sys_device_ref", "default"},
       {"diarizer_threshold", threshold}, {"output_dir", cfg->output_dir},
       {"keywords_path", cfg->keywords_path}, {"model_path", cfg->model_path},
       {"control_socket", cfg->control_socket}, {"recap_python", cfg->recap_python}};
@@ -138,4 +170,23 @@ int ascolto_config_load_keywords(const ascolto_config_t *cfg, char *out,
   int rc = ascolto_storage_keywords(db, out, cap);
   ascolto_db_close(db);
   return rc ? -1 : (int)strlen(out);
+}
+
+void ascolto_keywords_append_attendees(char *keywords, size_t cap,
+                                       const char *attendees) {
+  if (!keywords || !cap)
+    return;
+  size_t used = 0;
+  while (used + 1 < cap && keywords[used])
+    used++;
+  keywords[used] = 0;
+  if (!attendees || !attendees[0])
+    return;
+  if (used + 2 >= cap)
+    return;
+  if (used)
+    keywords[used++] = '\n';
+  for (const char *p = attendees; *p && used + 1 < cap; p++)
+    keywords[used++] = *p == ',' ? '\n' : *p;
+  keywords[used] = 0;
 }

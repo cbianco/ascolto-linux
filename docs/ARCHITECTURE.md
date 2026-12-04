@@ -28,8 +28,13 @@ Native MIC/SYS capture
 Both channels carry 16 kHz mono float PCM. A processing frame contains 320 samples
 (20 ms). Capture producers enqueue samples; they never run speech recognition.
 The queue retains startup offsets, pads missing channels after a bounded wait,
-and represents overflow as equal-duration silence on both channels. Stopping
-capture drains every queued sample before transcript/audio resources close.
+and represents overflow as equal-duration silence on both channels. Pause is
+recorded on that sample timeline rather than on the current flag: the enqueue
+path stays unchanged, and the consumer replaces exactly the paused interval with
+equal-duration silence on both channels whenever it drains, including after a
+resume or a stop. The session stays open, files and transcript times keep one
+timeline and no paused audio reaches transcription or live translation.
+Stopping capture drains every queued sample before transcript/audio resources close.
 
 ## Portable modules
 
@@ -39,7 +44,7 @@ capture drains every queued sample before transcript/audio resources close.
 - `audio_processing.c`: RMS telemetry and bounded, lossless audio request assembly.
   Both controllers preserve the full timeline, including silence and quiet speech.
   No energy gate or lexical/hallucination filter discards input or model text.
-- `echo.c`: native SpeexDSP acoustic echo cancellation on the working MIC copy
+- `echo.c`: native SpeexDSP acoustic echo cancellation on the working MIC copy and on the live MIC lane
   of new macOS post-call jobs. SYS and source archives stay original. Internal
   latency is drained and compensated, preserving exact sample counts. Live Linux
   and macOS harness paths retain original PCM.
@@ -73,7 +78,8 @@ capture drains every queued sample before transcript/audio resources close.
 | Audio archive and recap launch | `audio_recorder.c`, `recap.c` | `macos/recap.c` |
 | Control protocol | `control.c` | `macos/control.m` |
 | Socket transport and telemetry | `observability.c` | `macos/control.m`, `diagnostics.c` |
-| UI | `tray_ui.c` | `menubar_macos.m` |
+| UI | `tray_ui.c` | `menubar_macos.m`, `macos/live_panel.m`, `macos/live_text.m` |
+| Call history and transcript playback | — (Linux keeps its live UI) | `macos/calls.m`, `macos/history.m`, `macos/player.m` |
 | Settings UI and adapters | `linux/settings.inc`, `types_config.c` | `macos/settings.m`, `config.c` |
 | Engine and diarization | `whistle_engine.c`, `diarizer.c` | Corresponding files under `macos/` |
 

@@ -157,6 +157,40 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue((self.folder/'call.jsonl').exists())
         self.assertFalse(list(self.folder.glob('*.wav')))
 
+    def test_recap_reads_the_selected_version_and_registers_its_revision_on_the_parent(self):
+        parent = self.session()
+        with self.manager.database() as db:
+            child = db.connection.execute(
+                "INSERT INTO sessions(started_at_ms,state,capture_backend,metadata_json) VALUES(0,'completed','coreaudio',?)",
+                (json.dumps({'native_transcription_source_session': parent}),)).lastrowid
+            utterance = db.append_utterance(child, 'MIC', 100, 900, 'A corrected child sentence.', 'ME', 'en')
+            revision = db.connection.execute(
+                "INSERT INTO utterance_edits(utterance_id,session_id,field,before_value,after_value,author,at_ms) VALUES(?,?,'text',?,?,'user',1)",
+                (utterance, child, 'Previous child sentence.', 'A corrected child sentence.')).lastrowid
+            db.publish_exports(child, self.folder/'version.md', self.folder/'version.jsonl')
+        self.transport.fail = True
+        with self.assertRaises(ProviderError):
+            self.manager.handle({'action': 'recap', 'session_id': parent, 'source_session_id': child})
+        self.transport.fail = False
+        call = self.manager.handle({'action': 'diagnostics'})['result']['calls'][0]
+        self.assertEqual(call['retry_request']['source_session_id'], child)
+        self.transport.calls.clear()
+        result = self.manager.handle(call['retry_request'])['result']
+        prompt = next(json.loads(body['messages'][-1]['content']) for url, body in self.transport.calls if url.endswith('/chat/completions'))
+        self.assertEqual([turn['text'] for turn in prompt['transcript']], ['A corrected child sentence.'])
+        with self.manager.database() as db:
+            self.assertEqual(tuple(db.connection.execute(
+                "SELECT j.session_id,r.source_session_id,r.edit_revision FROM recap_jobs j JOIN recap_sources r ON r.job_id=j.id WHERE j.id=?",
+                (result['job_id'],)).fetchone()), (parent, child, revision))
+            unrelated = db.connection.execute("INSERT INTO sessions(started_at_ms,state,capture_backend) VALUES(0,'completed','coreaudio')").lastrowid
+            db.connection.execute("UPDATE sessions SET state='recording',ended_at_ms=NULL WHERE id=?", (child,))
+        self.assertEqual(Path(result['session_dir']), (self.folder/'call').resolve())
+        for invalid in (unrelated, child, True, 99999):
+            with self.assertRaises(WorkflowError) as error:
+                handle_request(self.manager, {'action': 'recap', 'session_id': parent, 'source_session_id': invalid})
+            self.assertEqual(error.exception.code, 'invalid_source')
+        self.assertEqual(sum(url.endswith('/chat/completions') for url, _ in self.transport.calls), 1)
+
     def test_recaps_stay_with_their_call_and_preserve_attempts_after_output_change(self):
         self.session()
         archive = (self.folder/'archive').resolve()
@@ -198,6 +232,30 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(db.connection.execute('SELECT count(*) FROM artifacts WHERE recap_job_id IS NOT NULL').fetchone()[0], 2)
             self.assertEqual(db.task_selection('recap')['model'], 'fixture/text')
 
+    def test_transcription_stays_bound_to_the_confirmed_selection(self):
+        self.session(audio=True); self.select_stt(enabled=False, consent=True)
+        selection = self.manager.database().task_selection('transcription')
+        # A stale confirmation from the sheet must not upload: the displayed
+        # provider or model changed between opening it and clicking Send.
+        for field, value in (('provider', 'other'), ('model', 'changed/model')):
+            request = {'action': 'transcription', 'expected_provider': selection['provider'],
+                       'expected_model': selection['model']}
+            request['expected_' + field] = value
+            with self.assertRaises(WorkflowError) as error:
+                handle_request(self.manager, request)
+            self.assertEqual(error.exception.code, 'selection_changed')
+        self.assertFalse(any(url.endswith('/audio/transcriptions') for url, body in self.transport.calls))
+        with self.manager.database() as db:
+            self.assertEqual(db.connection.execute('SELECT count(*) FROM recap_jobs').fetchone()[0], 0)
+        # The selection the sheet showed is accepted, and only it is submitted.
+        result = handle_request(self.manager, {'action': 'transcription',
+            'expected_provider': selection['provider'], 'expected_model': selection['model']})
+        self.assertTrue(result['job_id'])
+        with self.manager.database() as db:
+            row = db.connection.execute('SELECT provider_code_snapshot,model_id_snapshot FROM recap_jobs WHERE id=?', (result['job_id'],)).fetchone()
+            self.assertEqual(tuple(row), (selection['provider'], selection['model']))
+        self.assertTrue(any(url.endswith('/audio/transcriptions') for url, body in self.transport.calls))
+
     def test_failed_provider_job_retains_originals_and_safe_error(self):
         self.session(); original = (self.folder/'call.jsonl').read_bytes()
         self.transport.fail = True
@@ -222,6 +280,45 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(events[-1]['capture_dropped_samples'], 60800)
         self.assertEqual(events[0]['calendar_notes'], 'Agenda Ω')
         self.assertEqual(events[1]['rms_db'], -27)
+
+    def test_recap_recovers_speaker_edits_without_overwriting_legacy_transcripts(self):
+        self.connect()
+        for with_json in (False, True):
+            with self.subTest(with_json=with_json):
+                root = self.folder / str(with_json)
+                root.mkdir()
+                md = root / '2026-10-15_10-30-00_call.md'
+                md.write_text('- **[00:01 - 00:03] SPEAKER_1** *(canale SYS · app: Meet)*: Original words.\n')
+                originals = {md: md.read_bytes()}
+                if with_json:
+                    trace = md.with_suffix('.jsonl')
+                    trace.write_text(json.dumps({'channel': 'SYS', 'speaker': 'SPEAKER_1', 'text': 'Original words.',
+                                                 'start_s': 1, 'end_s': 3}) + '\n')
+                    originals[trace] = trace.read_bytes()
+                with self.manager.database() as db:
+                    session = db.import_session(md, 'UTC')
+                    with db.transaction():
+                        db.connection.execute("UPDATE speakers SET label='Alice' WHERE session_id=?", (session,))
+                        db.queue_export(session)
+                result = handle_request(self.manager, {'action': 'recap', 'transcript': str(md)})
+                self.assertTrue(result['job_id'])
+                body = next(body for url, body in reversed(self.transport.calls) if url.endswith('/chat/completions'))
+                prompt = json.loads(body['messages'][-1]['content'])
+                self.assertEqual(prompt['transcript'][0]['speaker'], 'Alice')
+                with self.manager.database() as db:
+                    edited = {row['kind']: Path(row['path']) for row in db.connection.execute(
+                        "SELECT kind,path FROM artifacts WHERE session_id=? AND kind LIKE 'transcript_%' ORDER BY id", (session,))}
+                    self.assertTrue(set(edited.values()).isdisjoint(originals))
+                    for file in edited.values():
+                        self.assertIn('Alice', file.read_text())
+                    self.assertFalse(db.connection.execute('SELECT 1 FROM export_outbox WHERE session_id=?', (session,)).fetchone())
+                    db.connection.execute("UPDATE speakers SET label='ALICE' WHERE session_id=?", (session,))
+                    db.queue_export(session)
+                    recover_exports(db)
+                    for file in edited.values():
+                        self.assertIn('ALICE', file.read_text())
+                    self.assertIsNone(db.import_session(md, 'UTC'))
+                self.assertEqual(originals, {file: file.read_bytes() for file in originals})
 
     def test_source_ids_survive_a_late_earlier_utterance(self):
         from ai_workflows import load_turns

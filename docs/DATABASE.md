@@ -20,7 +20,12 @@ use copied snapshots; capture producers only enqueue PCM.
 Config startup runs standard-library bootstrap before the UI/control server.
 A `bootstrap_state` marker distinguishes adoption from defaults created by an AI
 worker. Later native saves update SQLite, leaving imported JSON/INI/keyword files
-unchanged. The `native_settings.local_transcription_model` key stores the next-session local
+unchanged. macOS configuration load retires the legacy `cloud_recap` and
+`recap_tts` preferences stored by earlier builds, persisting both as off so no
+upload can continue; every other setting keeps its value. macOS stores
+`live_correction` (default on) in the same native settings and reads it when a
+live session starts, so a running session keeps the value it started with. The
+`native_settings.local_transcription_model` key stores the next-session local
 engine ID (default `whistle` when absent). It is independent of cloud transcription
 preferences; missing/invalid artifacts never rewrite the selection. Model files
 live beside the configuration under `local-models/`, not in SQLite. Session and
@@ -30,7 +35,8 @@ null and unavailable word timing/probabilities are absent.
 The small `native_settings` table retains legacy values and the explicit
 OpenCode Go acknowledgment. `ascolto_db_setting_get/set()` allowlist app columns;
 `oauth_host_id` is generated once and read-only. Native devices retain their
-platform identifiers. Config adapters use explicit conversions and key/value
+platform identifiers, except macOS `sys_device_ref`, which is always `default`:
+`SYS` comes from the process tap and a legacy stored device ID is reset at load. Config adapters use explicit conversions and key/value
 lists; settings and Linux keywords commit in the caller's transaction.
 
 At recording start, `ascolto_storage_session()` commits the session and pending
@@ -59,11 +65,47 @@ scoped to session and channel; its foreign key rejects cross-call/channel links.
 
 Utterance metadata retains acoustic/ASR diagnostics. Session metadata retains
 calendar organizer, attendees, agenda, application/audio names and capture
-counters. Audio stays on disk: mark M4A or MIC/SYS FLAC artifacts ready only after
-successful finalization. No database API deletes filesystem resources. Paths are
+counters. Audio stays on disk: mark M4A or MIC/SYS channel artifacts ready only after
+successful finalization. `audio_mic_flac` and `audio_sys_flac` name one channel's
+recording whatever its codec: Linux writes FLAC, macOS writes `microphone.m4a` and
+`call.m4a` (AAC), both rows in one transaction; `audio_m4a` is the stereo archive
+of older macOS calls. No database API deletes filesystem resources. Paths are
 normalized absolute bound values, supporting apostrophes/Unicode and surviving
 future output-directory changes. `ascolto_db_sqlite()` exposes the same connection
 for additional bound queries, without bypassing its transaction/foreign keys.
+
+## Call images and transcript corrections (schema version 4)
+
+A captured or attached image has a managed copy in `Screenshots/` beside the
+call's writable Markdown transcript. An imported image refers to its original.
+`call_images.external_source` records this distinction. Multiple calls can refer
+to the same original. The first attachment or edit of an imported call reserves
+its writable transcript paths. Removing an imported image or deleting the call
+preserves the original image, transcripts and audio.
+
+`utterance_edits` records each correction and restore with the turn ID, field,
+before and after values, author and timestamp. Both publishers include the edit
+events in transcript JSONL and write a companion named after the Markdown stem
+(e.g. `transcript-edits.jsonl` or `2026-10-15_10-20-30_call-edits.jsonl`).
+`call_aux_files` records the path and filesystem identity of each managed
+companion and newly created image directory. A pre-existing or replaced file is
+left in place. V3 image references on imported sessions also stay external because
+v3 did not record which ones were attached after import. A v3 companion without
+a recorded filesystem identity is retained when a call is deleted. Image links include fractional seconds for subsecond offsets.
+Folder import accepts those links and whole seconds, embedded history, and
+legacy sidecars. In a flat archive a shared legacy sidecar can be matched only
+when there is a single call. The organizer copies each call's images, rewrites
+its Markdown links and relocates its history before deleting managed originals.
+
+A pending macOS Trash plan created by v3 has already lost its deleted session's
+ownership records. Migration preserves the original JSON under
+`macos.unverified-trash-v3.<original suffix>` in `native_settings`. Automatic
+recovery processes v4 `macos.trash.*` plans. Inspect the old volume, paths and
+identities with a read-only query:
+
+```sh
+sqlite3 -readonly /path/to/ascolto.sqlite3 "SELECT key,value FROM native_settings WHERE key GLOB 'macos.unverified-trash-v3.*';"
+```
 
 ## Exports and restart recovery
 
@@ -71,7 +113,10 @@ Native and Python publishers derive Markdown/JSONL from committed rows. JSONL
 includes both `start_s/end_s` and `start_sec/end_sec`, diagnostics and immutable
 `db:<session>:<utterance>` source IDs. An earlier late turn cannot renumber recap
 citations. New Markdown uses English prose; original imported transcripts are
-never rewritten or republished merely because bootstrap ran.
+never overwritten. A speaker edit on an imported call publishes both formats
+to a private folder under `Edited transcripts` beside the database. The archive
+and recap worker read these copies, and paths to the originals still resolve
+to the same call.
 
 Publication reserves a database write transaction while rendering and replacing
 both files. Each uses a sibling owner-only temporary file, flush/fsync, atomic
@@ -212,6 +257,18 @@ removed. JSONL is preferred; Markdown-only imports retain supported speaker/time
 syntax. Invalid data, cross-call references, invalid offsets or inconsistent
 duration abort the import.
 
+On macOS, the Call list header's **Import folder…** action (backed by
+`import_folder()` in `scripts/ascolto_database.py` and `scripts/ascolto_runtime.py
+import-folder`) lets users pick any external or backup directory off the UI thread.
+It scans the same native session patterns as bootstrap across all supported
+layouts, imports each session in its own transaction, keeps imported artifacts at
+their original paths without copying into the active archive, and never rewrites,
+renames or removes original files. Re-importing an unchanged folder or already-known
+artifact path is a no-op (`already_present`), a changed previously imported source
+is reported as failed (`changed since import; needs reconciliation`) without
+overwriting database history, and missing audio files remain non-fatal so the
+transcript imports and displays the existing unavailable audio state.
+
 Legacy names contain local wall time without an offset. Use an explicit IANA
 zone when known; otherwise adoption records the machine-local interpretation.
 macOS `session_end.duration_s` establishes the legacy end timestamp. Linux files
@@ -230,8 +287,9 @@ transactions.
 application wiring tests. Coverage includes commit failure, copied queued buffers,
 interrupted two-file publication, metadata, Unicode/apostrophes and relative config
 paths. Tests use temporary data and mocks, without credentials or cloud calls.
-`make test-history` verifies AppKit restart/archive actions; `make test-tray` covers
-GTK, zero restored live counters and menu responsiveness with a busy writer.
+`make test-history` verifies AppKit restart/archive actions and the legacy cloud
+preference retirement; `make test-tray` covers GTK, zero restored live counters
+and menu responsiveness with a busy writer.
 Linux verification compiles an isolated source copy, never the host's macOS
 `bin/` or `build/` outputs.
 
@@ -256,8 +314,8 @@ session retains the original call timestamps, while the job's queue timestamp
 records when the new version was requested. Each version uses its own transcript
 artifacts, speaker rows and export outbox.
 
-Activity groups child sessions under their source call, and all implicit
+Activity groups child sessions under their source call, the Calls list shows one
+card per call (searching the versions' text), and all implicit
 latest-call/archive selectors exclude children. No additional schema migration
 is required. Explicit re-transcription never automatically launches recap or cloud
-work. Future session deletion or archive-moving operations must account for this
-metadata relationship and for native jobs' frozen PCM paths.
+work. macOS call deletion includes the related versions and each native job's recorded PCM paths. It takes the per-session writer reservations and records a macOS Trash plan under a unique `macos.trash.*` key in `native_settings` in the same transaction as the row deletion. The plan records the volume, inode and creation time before any file moves. Reopening Calls retries committed plans and protects replacement files and paths now registered to another session.

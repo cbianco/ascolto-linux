@@ -26,5 +26,7 @@ void ascolto_deferred_wake(ascolto_deferred_worker_t *worker);
 /* Snapshot copies and command enqueueing perform no filesystem/database I/O. */
 void ascolto_deferred_snapshot(ascolto_deferred_worker_t *worker, ascolto_deferred_snapshot_t *out);
 int ascolto_deferred_request_cancel(ascolto_deferred_worker_t *worker, int64_t job_id);
+/* Consume each accepted retry once, even when it finishes between UI polls. */
+int64_t ascolto_deferred_take_retry_session(ascolto_deferred_worker_t *worker);
 int ascolto_deferred_request_retry(ascolto_deferred_worker_t *worker, int64_t job_id);
 #endif

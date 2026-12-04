@@ -8,13 +8,13 @@ import os
 from pathlib import Path
 import sys
 
-from ascolto_database import Database, DatabaseError, now_ms
+from ascolto_database import Database, DatabaseError, import_folder, now_ms, session_candidates
 from ascolto_files import atomic_text
 from ascolto_job_diagnostics import JobDiagnostics, DiagnosticStorageError
 
 
 def session_directory(db, session):
-    source = db.connection.execute("SELECT path FROM artifacts WHERE session_id=? AND kind='transcript_md' AND state='ready'", (session,)).fetchone()
+    source = db.connection.execute("SELECT path FROM artifacts WHERE session_id=? AND kind='transcript_md' AND state='ready' ORDER BY id LIMIT 1", (session,)).fetchone()
     if not source:
         raise DatabaseError('The session has no saved transcript')
     path = Path(source[0])
@@ -52,12 +52,8 @@ def bootstrap(config, platform):
                 # Only real native session names in the configured archive root are candidates.
                 # No repository, fixture, benchmark, recursive or global search is performed.
                 if output:
-                    folder = Path(output).expanduser()
-                    candidates = list(folder.glob('????-??-??_??-??-??*_call.jsonl')) if platform == 'macos' else list(folder.glob('call_????-??-??_??-??-??_*/transcript.jsonl'))
-                    candidates += list(folder.glob('????-??-??_*/Data/transcript.jsonl'))
-                    candidates += [p for p in (folder.glob('????-??-??_??-??-??*_call.md') if platform == 'macos' else folder.glob('call_????-??-??_??-??-??_*/transcript.md')) if not p.with_suffix('.jsonl').exists()]
                     known = {r[0] for r in db.connection.execute('SELECT path FROM artifacts')}
-                    for source in sorted(candidates):
+                    for source in session_candidates(output, 'macos' if platform == 'macos' else 'linux'):
                         if str(source.resolve()) not in known:
                             db.import_session(source)
                 db.connection.execute('INSERT INTO bootstrap_state VALUES(?,?)', (str(config), now_ms()))
@@ -84,11 +80,16 @@ def reconcile_jobs(db, config):
                 clear_cancellation(config, job['id'])
 
 
-def recover_exports(db):
-    pending = list(db.connection.execute("SELECT o.session_id, max(CASE a.kind WHEN 'transcript_md' THEN a.path END) md,max(CASE a.kind WHEN 'transcript_jsonl' THEN a.path END) jsonl FROM export_outbox o JOIN artifacts a ON a.session_id=o.session_id GROUP BY o.session_id"))
+def recover_exports(db, session_id=None):
+    pending = list(db.connection.execute("""
+        SELECT s.id,s.legacy_source,
+               (SELECT path FROM artifacts WHERE session_id=s.id AND kind='transcript_md' ORDER BY id DESC LIMIT 1) md,
+               (SELECT path FROM artifacts WHERE session_id=s.id AND kind='transcript_jsonl' ORDER BY id DESC LIMIT 1) jsonl
+        FROM export_outbox o JOIN sessions s ON s.id=o.session_id
+        WHERE (? IS NULL OR s.id=?)""", (session_id, session_id)))
     for row in pending:
-        if row['md'] and row['jsonl']:
-            db.publish_exports(row['session_id'], row['md'], row['jsonl'])
+        if row['legacy_source'] or (row['md'] and row['jsonl']):
+            db.publish_exports(row['id'], row['md'], row['jsonl'])
 
 
 def _session(db, transcript=None, session_id=None):
@@ -157,7 +158,19 @@ def handle_request(manager, request):
                 db.connection.execute('UPDATE transcription_preferences SET connection_id=?,model_id=?,language=?,enabled=?,cloud_audio_opt_in=? WHERE id=1', (identifier, model, language, int(enabled), int(consent)))
             return {'message': 'Post-call transcription preferences saved. The on-device model selection is unchanged.'}
         session = _session(db, request.get('transcript'), request.get('session_id'))
-        source = db.connection.execute("SELECT path FROM artifacts WHERE session_id=? AND kind='transcript_jsonl' AND state='ready'", (session,)).fetchone()
+        source_session = request.get('source_session_id', session)
+        if type(source_session) is not int or not 0 < source_session < 2**63:
+            raise WorkflowError('invalid_source', 'Choose a valid transcript version.')
+        if source_session != session:
+            version = db.connection.execute(
+                """SELECT 1 FROM sessions s WHERE s.id=? AND s.state='completed'
+                   AND CASE WHEN json_valid(s.metadata_json) THEN json_extract(s.metadata_json,'$.native_transcription_source_session') END=?
+                   AND NOT EXISTS (SELECT 1 FROM native_transcription_jobs j WHERE j.session_id=s.id AND j.state!='completed')""",
+                (source_session, session)).fetchone()
+            if operation != 'recap' or not version:
+                raise WorkflowError('invalid_source', 'Select a completed transcript version belonging to this call.')
+        recover_exports(db, source_session)
+        source = db.transcript_source(source_session)
         if not source:
             raise WorkflowError('invalid_source', 'The committed local transcript has not been exported. Retry after saving finishes.')
         transcription = operation in ('transcription', 'plan_transcription')
@@ -206,6 +219,8 @@ def handle_request(manager, request):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise WorkflowError('task_busy', 'This session already has an active request for this task.') from None
+            if db.transcript_source(source_session) != source:
+                raise WorkflowError('invalid_source', 'This call changed while the request was being prepared.')
             if request.get('automatic') and db.connection.execute("SELECT 1 FROM recap_jobs WHERE session_id=? AND task=? AND phase='final'", (session, task)).fetchone():
                 return {'message': 'The automatic task is already queued or completed.'}
             from dataclasses import asdict
@@ -219,11 +234,15 @@ def handle_request(manager, request):
             previous_job = db.connection.execute("SELECT status FROM recap_jobs WHERE session_id=? AND task=? AND phase=? ORDER BY id DESC LIMIT 1",
                                                 (session, task, 'provisional' if operation == 'provisional_recap' else 'final')).fetchone()
             resume = bool(previous_job and previous_job['status'] in ('failed', 'cancelled'))
-            job = db.enqueue_job(task, session, preference['connection_id'], chosen.model, selection['language'], digest)
+            with db.transaction():
+                job = db.enqueue_job(task, session, preference['connection_id'], chosen.model, selection['language'], digest)
+                if not transcription:
+                    db.connection.execute('INSERT INTO recap_sources(job_id,source_session_id,edit_revision) VALUES(?,?,?)',
+                                          (job, source_session, source['revision']))
+                if operation == 'provisional_recap':
+                    db.connection.execute("UPDATE recap_jobs SET phase='provisional' WHERE id=?", (job,))
             from ascolto_diagnostics import CancellableManager, clear_cancellation
             cancellable = CancellableManager(manager, manager.path, job)
-            if operation == 'provisional_recap':
-                db.connection.execute("UPDATE recap_jobs SET phase='provisional' WHERE id=?", (job,))
             call_directory = session_directory(db, session)
             output_root = call_directory / ('Data/Transcription-history' if transcription else 'Recap-history')
             output = output_root / f'job-{job}'
@@ -294,13 +313,32 @@ def main(argv=None):
     parser.add_argument('--config', required=True)
     parser.add_argument('--platform', choices=['macos', 'linux'])
     parser.add_argument('--transcript')
+    parser.add_argument('--folder')
+    parser.add_argument('--session-id', type=int)
     parser.add_argument('--input-budget', type=int, default=12000, help='Per-attempt recap source byte budget, also bounded by the model context')
-    parser.add_argument('action', choices=['bootstrap', 'automatic', 'automatic_audio', 'recap', 'transcription', 'plan_transcription'])
+    parser.add_argument('action', choices=['bootstrap', 'publish', 'automatic', 'automatic_audio', 'recap', 'transcription', 'plan_transcription', 'import-folder', 'prepare-import-edit'])
     args = parser.parse_args(argv)
     try:
         if args.action == 'bootstrap':
             bootstrap(args.config, args.platform)
             result = {'message': 'Storage bootstrap and export recovery completed.'}
+        elif args.action == 'import-folder':
+            if not args.folder:
+                raise DatabaseError('Choose a folder to import')
+            config = Path(args.config).expanduser().absolute()
+            config.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with Database(config.with_name('ascolto.sqlite3')) as db:
+                result = import_folder(db, args.folder, args.platform)
+        elif args.action in ('publish', 'prepare-import-edit'):
+            if not args.session_id or args.session_id < 1:
+                raise DatabaseError('Choose a valid persisted session')
+            with Database(Path(args.config).with_name('ascolto.sqlite3')) as db:
+                if args.action == 'prepare-import-edit':
+                    db.reserve_import_targets(args.session_id)
+                    result = {'message': 'Writable transcript paths reserved.'}
+                else:
+                    recover_exports(db, args.session_id)
+                    result = {'message': 'Transcript exports published.'}
         else:
             from ai_providers import ProviderManager
             manager = ProviderManager(args.config)

@@ -6,7 +6,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define ASCOLTO_DATABASE_VERSION 2
+#define ASCOLTO_DATABASE_VERSION 4
 #define ASCOLTO_DATABASE_APPLICATION_ID 0x4153434c
 #define ASCOLTO_DATABASE_BUSY_TIMEOUT_MS 1500
 
@@ -35,6 +35,11 @@ int ascolto_db_commit(ascolto_db_t *db);
 int ascolto_db_rollback(ascolto_db_t *db);
 int ascolto_db_session_create(ascolto_db_t *db, const ascolto_db_session_t *session, int64_t *id);
 int ascolto_db_session_state(ascolto_db_t *db, int64_t id, const char *state, int64_t ended_at_ms, const char *metadata_json);
+/* Removes a call together with its local retranscription versions and their jobs. */
+int ascolto_db_session_delete(ascolto_db_t *db, int64_t id);
+/* Requests a durable export for one session: the publisher writes the next
+   revision, so a speaker edit reaches the generated transcript too. */
+int ascolto_db_export_queue(ascolto_db_t *db, int64_t session);
 /* Speaker insertion, utterance insertion and durable export request are one transaction. */
 int ascolto_db_utterance_append(ascolto_db_t *db, const ascolto_db_utterance_t *utterance);
 int ascolto_db_artifact_put(ascolto_db_t *db, const ascolto_db_artifact_t *artifact);

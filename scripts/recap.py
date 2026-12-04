@@ -285,24 +285,30 @@ def notify(title, body):
 
 
 def prepare_archive(archive, directory, ffmpeg="ffmpeg"):
-    """Adapt the macOS stereo archive, preserving every original local artifact."""
+    """Prepare a conventional macOS channel pair or a legacy stereo recording."""
     archive, directory = Path(archive).resolve(), Path(directory)
-    if not archive.is_file():
-        raise FileNotFoundError(archive)
+    pair = [archive.with_name(name) for name in ("microphone.m4a", "call.m4a")]
+    separate = (archive.name == "recording.m4a" and archive.parent.name == "Audio"
+                and all(path.is_file() and os.access(path, os.R_OK) for path in pair))
+    inputs = pair if separate else [archive, archive]
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     probe = str(Path(ffmpeg).with_name("ffprobe"))
-    metadata = subprocess.run([probe, "-v", "error", "-select_streams", "a:0", "-show_entries",
-                               "stream=channels", "-of", "json", str(archive)],
-                              check=True, capture_output=True, text=True)
-    streams = json.loads(metadata.stdout).get("streams", [])
-    if not streams or streams[0].get("channels") != 2:
-        raise ValueError("The macOS archive must have exactly two channels: left MIC, right SYS")
+    for path in dict.fromkeys(inputs):
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        metadata = subprocess.run([probe, "-v", "error", "-select_streams", "a:0", "-show_entries",
+                                   "stream=channels", "-of", "json", str(path)],
+                                  check=True, capture_output=True, text=True)
+        streams = json.loads(metadata.stdout).get("streams", [])
+        if not streams or streams[0].get("channels") != (1 if separate else 2):
+            raise ValueError("Expected one mono file per channel" if separate else
+                             "The macOS archive must have exactly two channels: left MIC, right SYS")
     with tempfile.TemporaryDirectory(prefix=".prepare-", dir=directory) as temporary:
         for channel, name in enumerate(("mic", "sys")):
             output = Path(temporary) / f"{name}.flac"
-            subprocess.run([ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(archive),
-                            "-af", f"pan=mono|c0=c{channel}", "-ar", str(SAMPLE_RATE),
-                            "-c:a", "flac", str(output)], check=True)
+            pan = [] if separate else ["-af", f"pan=mono|c0=c{channel}"]
+            subprocess.run([ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(inputs[channel]),
+                            "-map", "0:a:0", *pan, "-ar", str(SAMPLE_RATE), "-c:a", "flac", str(output)], check=True)
             os.chmod(output, 0o600)
         # Both conversions must succeed before either final channel is replaced.
         for name in ("mic.flac", "sys.flac"):
@@ -311,7 +317,7 @@ def prepare_archive(archive, directory, ffmpeg="ffmpeg"):
         source = ((archive.parent.parent/'Data'/'transcript.jsonl' if suffix == '.jsonl' else archive.parent.parent/'transcript.md') if archive.parent.name == 'Audio' else archive.with_suffix(suffix))
         if source.is_file():
             atomic_text(directory / ("transcript" + suffix), source.read_text(encoding="utf-8"))
-    atomic_text(directory / "source.json", json.dumps({"archive": str(archive)}, indent=2) + "\n")
+    atomic_text(directory / "source.json", json.dumps({"channels": list(map(str, pair))} if separate else {"archive": str(archive)}, indent=2) + "\n")
     return str(directory)
 
 

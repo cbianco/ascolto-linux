@@ -4,6 +4,10 @@
 #include <string.h>
 #include <limits.h>
 
+/* Pause intervals stay bounded: consumed ones are pruned on every pop, and a
+   full table coalesces into the last interval instead of losing a boundary. */
+#define ASCOLTO_CAPTURE_PAUSE_MARKS 32
+
 struct ascolto_capture_buffer_s {
     float* samples[2];
     int capacity;
@@ -12,6 +16,11 @@ struct ascolto_capture_buffer_s {
     int64_t dropped_samples;
     int64_t pending_gap_samples;
     int64_t padded_samples[2];
+    int64_t pause_start[ASCOLTO_CAPTURE_PAUSE_MARKS];
+    int64_t pause_end[ASCOLTO_CAPTURE_PAUSE_MARKS];
+    int pause_marks;
+    int64_t paused_samples;
+    bool paused;
 };
 
 ascolto_capture_buffer_t* ascolto_capture_buffer_create(int capacity) {
@@ -36,8 +45,69 @@ void ascolto_capture_buffer_reset(ascolto_capture_buffer_t* b) {
     b->dropped_samples = 0;
     b->pending_gap_samples = 0;
     b->padded_samples[0] = b->padded_samples[1] = 0;
+    b->pause_marks = 0;
+    b->paused_samples = 0;
+    b->paused = false;
     memset(b->samples[0], 0, (size_t)b->capacity * sizeof(float));
     memset(b->samples[1], 0, (size_t)b->capacity * sizeof(float));
+}
+
+/* Drop intervals the reader has left behind, so the table only holds silence
+   that still has to be delivered. */
+static void prune_pauses(ascolto_capture_buffer_t* b) {
+    int kept = 0;
+    for (int i = 0; i < b->pause_marks; i++) {
+        if (b->pause_end[i] <= b->read_sample) continue;
+        b->pause_start[kept] = b->pause_start[i];
+        b->pause_end[kept] = b->pause_end[i];
+        kept++;
+    }
+    b->pause_marks = kept;
+}
+
+void ascolto_capture_buffer_set_paused(ascolto_capture_buffer_t* b, bool paused) {
+    if (!b || b->paused == paused) return;
+    prune_pauses(b);
+    /* Both channels must switch at one position, so the boundary is the newest
+       sample any producer has queued, never below the reader. */
+    int64_t boundary = b->write_sample[0] > b->write_sample[1] ? b->write_sample[0] : b->write_sample[1];
+    if (boundary < b->read_sample) boundary = b->read_sample;
+    if (paused) {
+        if (b->pause_marks == ASCOLTO_CAPTURE_PAUSE_MARKS) {
+            /* Reopening the last interval over-silences rather than leaking audio. */
+            b->pause_end[b->pause_marks - 1] = INT64_MAX;
+        } else {
+            b->pause_start[b->pause_marks] = boundary;
+            b->pause_end[b->pause_marks] = INT64_MAX;
+            b->pause_marks++;
+        }
+    } else if (b->pause_marks > 0) {
+        b->pause_end[b->pause_marks - 1] = boundary;
+    }
+    b->paused = paused;
+}
+
+bool ascolto_capture_buffer_paused(const ascolto_capture_buffer_t* b) {
+    return b && b->paused;
+}
+
+int64_t ascolto_capture_buffer_paused_samples(const ascolto_capture_buffer_t* b) {
+    return b ? b->paused_samples : 0;
+}
+
+/* Silence one delivered block on both channels, exactly where the timeline says
+   the call was paused. */
+static void apply_pauses(ascolto_capture_buffer_t* b, float* mic, float* sys, int count) {
+    int64_t block_end = b->read_sample + count;
+    for (int i = 0; i < b->pause_marks; i++) {
+        int64_t from = b->pause_start[i] > b->read_sample ? b->pause_start[i] : b->read_sample;
+        int64_t to = b->pause_end[i] < block_end ? b->pause_end[i] : block_end;
+        for (int64_t p = from; p < to; p++) {
+            mic[p - b->read_sample] = 0;
+            sys[p - b->read_sample] = 0;
+            b->paused_samples++;
+        }
+    }
 }
 
 void ascolto_capture_buffer_push(ascolto_capture_buffer_t* b, ascolto_channel_t ch,
@@ -76,6 +146,7 @@ int ascolto_capture_buffer_available(const ascolto_capture_buffer_t* b, ascolto_
 int ascolto_capture_buffer_pop(ascolto_capture_buffer_t* b, float* mic, float* sys,
                                int count, bool pad_missing) {
     if (!b || !mic || !sys || count <= 0) return 0;
+    prune_pauses(b);
     /* Preserve discarded time before delivering retained audio. The producer has
        already advanced read_sample; consuming this gap must not advance it twice. */
     if (b->pending_gap_samples > 0) {
@@ -99,6 +170,7 @@ int ascolto_capture_buffer_pop(ascolto_capture_buffer_t* b, float* mic, float* s
         if (p >= b->write_sample[0]) b->padded_samples[0]++;
         if (p >= b->write_sample[1]) b->padded_samples[1]++;
     }
+    apply_pauses(b, mic, sys, count);
     b->read_sample += count;
     return count;
 }

@@ -1,5 +1,6 @@
 #include "ascolto.h"
 #include "macos/transcript.h"
+#include "macos/live_refiner.h"
 #include "ascolto/storage.h"
 #include "ascolto/filesystem.h"
 #include "ascolto/deferred_store.h"
@@ -46,7 +47,12 @@ static void publish_snapshot_unlocked(ascolto_live_app_t* app) {
     ascolto_live_snapshot_t* snapshot = &app->snapshot;
     snapshot->config = app->config;
     snapshot->state = app->state;
+    snapshot->session_paused = app->session_paused;
     snapshot->sys_audio_permission_ok = app->sys_audio_permission_ok;
+    snapshot->microphone_permission = app->microphone_permission;
+    snapshot->audio_capture_permission = app->audio_capture_permission;
+    snapshot->accessibility_permission = app->accessibility_permission;
+    snapshot->calendar_permission = app->calendar_permission;
     snapshot->mic_hardware_active = app->mic_hardware_active;
     snapshot->transcription_error = app->transcription_error;
     snapshot->last_mic_rms_db = app->last_mic_rms_db;
@@ -67,6 +73,8 @@ static void publish_snapshot_unlocked(ascolto_live_app_t* app) {
     snapshot->sys_samples = app->sys_chunks.total_samples_processed;
     snapshot->capture_dropped_samples = app->capture_dropped_samples;
     snapshot->mic_padding = app->capture_padded_samples[ASCOLTO_CHANNEL_MIC];
+    snapshot->sys_padding = app->capture_padded_samples[ASCOLTO_CHANNEL_SYS];
+    snapshot->database_session = app->files.database_session;
     pthread_mutex_unlock(&app->snapshot_lock);
 }
 
@@ -75,6 +83,13 @@ void ascolto_live_app_read_snapshot(ascolto_live_app_t* app, ascolto_live_snapsh
     pthread_mutex_lock(&app->snapshot_lock);
     *snapshot = app->snapshot;
     pthread_mutex_unlock(&app->snapshot_lock);
+}
+
+void ascolto_live_app_publish_snapshot(ascolto_live_app_t* app) {
+    if (!app) return;
+    pthread_mutex_lock(&app->lock);
+    publish_snapshot_unlocked(app);
+    pthread_mutex_unlock(&app->lock);
 }
 
 /* Checkpoints contain no PCM. Their explicit version and source digest prevent
@@ -95,6 +110,11 @@ struct ascolto_deferred_replay_state {
     unsigned checkpoint_version;
     int mic_source;
 };
+
+/* One engine, one lock: a context that shares the engine shares its lock. */
+static pthread_mutex_t *engine_lock(ascolto_live_app_t *app) {
+    return app->asr_mutex ? app->asr_mutex : &app->asr_lock;
+}
 
 static int deferred_cached(ascolto_live_app_t *app, ascolto_channel_t channel,
                            const float *pcm, int count, double start, double end,
@@ -180,15 +200,7 @@ static void on_audio_chunk(ascolto_channel_t channel, const float *pcm,
     char kw_buf[4096];
     if (!r) {
         ascolto_config_load_keywords(&app->config, kw_buf, sizeof(kw_buf));
-        if (app->call_meta.calendar_attendees[0]) {
-            size_t len = strlen(kw_buf);
-            if (len + 2 < sizeof(kw_buf)) {
-                if (len > 0) kw_buf[len++] = '\n';
-                for (const char *p = app->call_meta.calendar_attendees; *p && len + 1 < sizeof(kw_buf); p++)
-                    kw_buf[len++] = *p == ',' ? '\n' : *p;
-                kw_buf[len] = 0;
-            }
-        }
+        ascolto_keywords_append_attendees(kw_buf, sizeof(kw_buf), app->call_meta.calendar_attendees);
     }
     const char *keywords = r ? r->job->keywords : kw_buf;
     deferred_checkpoint_t checkpoint = {0};
@@ -197,6 +209,7 @@ static void on_audio_chunk(ascolto_channel_t channel, const float *pcm,
     ascolto_transcript_result_t *tr = &checkpoint.transcript;
     if (!cached) {
         int tok;
+        pthread_mutex_lock(engine_lock(app));
         if (app->local_stt.context) {
             ascolto_stt_text_t result = {0};
             tok = ascolto_local_stt_transcribe(app->local_models, &app->local_stt, pcm, num_samples,
@@ -209,6 +222,7 @@ static void on_audio_chunk(ascolto_channel_t channel, const float *pcm,
             tok = ascolto_whistle_transcribe(app->whistle, pcm, num_samples, app->config.language,
                 keywords && keywords[0] ? keywords : NULL, true, tr);
         }
+        pthread_mutex_unlock(engine_lock(app));
         if (tok < 0 || (app->local_stt.context && tok != 0)) { app->transcription_error = true; return; }
     }
     if (!tr->text[0]) {
@@ -218,7 +232,9 @@ static void on_audio_chunk(ascolto_channel_t channel, const float *pcm,
     if (!checkpoint.voiceprint_ready) {
         float *emb = NULL;
         int n_frames = 0;
+        pthread_mutex_lock(engine_lock(app));
         ascolto_whistle_embed_frames(app->whistle, pcm, num_samples, &emb, &n_frames);
+        pthread_mutex_unlock(engine_lock(app));
         ascolto_extract_voiceprint(pcm, num_samples, emb, n_frames, &checkpoint.voiceprint);
         free(emb);
         checkpoint.voiceprint_ready = true;
@@ -239,6 +255,9 @@ int ascolto_live_app_init(ascolto_live_app_t* app, ascolto_whistle_t* whistle, c
     pthread_mutex_init(&app->lock, NULL);
     pthread_cond_init(&app->session_cond, NULL);
     pthread_mutex_init(&app->snapshot_lock, NULL);
+    pthread_mutex_init(&app->asr_lock, NULL);
+    app->asr_mutex = &app->asr_lock;
+    pthread_mutex_init(&app->live_lock, NULL);
 
     ascolto_config_init_defaults(&app->config);
     if (ascolto_config_load(&app->config, config_path) == -1 || ascolto_config_save(&app->config, config_path)) return -1;
@@ -251,7 +270,7 @@ int ascolto_live_app_init(ascolto_live_app_t* app, ascolto_whistle_t* whistle, c
     if (ascolto_audio_chunker_init(&app->mic_chunks, ASCOLTO_CHANNEL_MIC) ||
         ascolto_audio_chunker_init(&app->sys_chunks, ASCOLTO_CHANNEL_SYS)) return -1;
 
-    app->state = app->config.paused ? ASCOLTO_STATE_PAUSED : ASCOLTO_STATE_IDLE;
+    app->state = ASCOLTO_STATE_IDLE;
     app->sys_audio_permission_ok = false;
     app->last_mic_rms_db = -100.0f;
     app->last_sys_rms_db = -100.0f;
@@ -278,8 +297,53 @@ int ascolto_live_app_init(ascolto_live_app_t* app, ascolto_whistle_t* whistle, c
     return 0;
 }
 
+static void set_paused_unlocked(ascolto_live_app_t* app, bool paused);
+
+/* Live correction is on when its model is installed and verified. Starting is
+ * lazy: the runtime loads it on the refinement thread, not on session start. */
+static bool live_refiner_ready(ascolto_live_app_t* app) {
+    if (!app || !app->local_models) return false;
+    ascolto_local_models_snapshot_t models = {0};
+    ascolto_local_models_snapshot(app->local_models, &models);
+    for (int index = 0; index < ASCOLTO_LOCAL_MODEL_COUNT; ++index)
+        if (!strcmp(models.models[index].id, ASCOLTO_LIVE_REFINER_MODEL) &&
+            models.models[index].state == ASCOLTO_MODEL_READY)
+            return true;
+    return false;
+}
+
+static void start_live_runtime_unlocked(ascolto_live_app_t* app) {
+    if (!app || app->live_runtime) return;
+    /* The choice is read here, at runtime start: a running session keeps it. */
+    ascolto_live_refiner_context_t *refiner =
+        app->config.live_correction && live_refiner_ready(app)
+            ? ascolto_live_refiner_create(app->local_models) : NULL;
+    const ascolto_live_refiner_t *interface = ascolto_live_refiner_interface(refiner);
+    app->live_runtime = interface
+        ? ascolto_live_runtime_start_with_refiner(app, interface)
+        : ascolto_live_runtime_start(app);
+    if (app->live_runtime && interface) app->live_refiner = refiner;
+    else ascolto_live_refiner_destroy(refiner);
+}
+
+/* The runtime stop joins its refinement thread, so the private model session
+ * is closed only after it returns. */
+static void stop_live_runtime_unlocked(ascolto_live_app_t* app) {
+    if (!app) return;
+    if (app->live_runtime) {
+        ascolto_live_runtime_stop(app->live_runtime);
+        app->live_runtime = NULL;
+    }
+    ascolto_live_refiner_destroy(app->live_refiner);
+    app->live_refiner = NULL;
+}
+
 static int start_session_unlocked(ascolto_live_app_t* app, bool is_manual) {
-    if (app->state == ASCOLTO_STATE_RECORDING) return 0;
+    /* A manual start while the open session is paused resumes that call. */
+    if (app->state == ASCOLTO_STATE_RECORDING) {
+        set_paused_unlocked(app, false);
+        return 0;
+    }
     if (app->state == ASCOLTO_STATE_STOPPING) return -2;
 
     /* Publish detected input before a potentially long model load. UI/status
@@ -300,6 +364,14 @@ static int start_session_unlocked(ascolto_live_app_t* app, bool is_manual) {
         return -1;
     }
 
+    /* A new call starts with an empty panel: earlier turns belong to the call
+       that produced them, and only that one. */
+    pthread_mutex_lock(&app->live_lock);
+    ascolto_live_turns_reset(&app->live_turns);
+    pthread_mutex_unlock(&app->live_lock);
+    /* The live transcript starts with the call; translation stays off until the
+       user asks for it, so the panel shows text without sending it anywhere. */
+    start_live_runtime_unlocked(app);
     ascolto_diarizer_init(&app->diarizer, app->config.diarizer_threshold);
     ascolto_audio_chunker_reset(&app->mic_chunks);
     ascolto_audio_chunker_reset(&app->sys_chunks);
@@ -309,9 +381,9 @@ static int start_session_unlocked(ascolto_live_app_t* app, bool is_manual) {
     app->capture_dropped_samples = 0;
     memset(app->capture_padded_samples, 0, sizeof(app->capture_padded_samples));
 
+    app->session_paused = false;
     app->session_generation++;
-    app->session_start_epoch_s = now_monotonic_s();
-    app->session_utterance_count = 0;
+    app->session_start_epoch_s = now_monotonic_s();    app->session_utterance_count = 0;
     app->manual_override_active = is_manual;
     app->state = ASCOLTO_STATE_RECORDING;
     return 0;
@@ -325,6 +397,8 @@ static int stop_session_unlocked(ascolto_live_app_t* app) {
 
     for (int ch = ASCOLTO_CHANNEL_SYS; ch >= ASCOLTO_CHANNEL_MIC; ch--) {
         if (app->pending_audio_count[ch] > 0) {
+            /* The live runtime already received these samples when they arrived;
+               feeding the partial frame again would duplicate the tail. */
             process_audio_unlocked(app, (ascolto_channel_t)ch, app->pending_audio[ch], app->pending_audio_count[ch]);
             app->pending_audio_count[ch] = 0;
         }
@@ -334,13 +408,15 @@ static int stop_session_unlocked(ascolto_live_app_t* app) {
         ascolto_audio_chunker_flush(&app->mic_chunks, on_audio_chunk, app);
     }
 
+    stop_live_runtime_unlocked(app);
     double elapsed = (double)(app->mic_chunks.total_samples_processed > app->sys_chunks.total_samples_processed ? app->mic_chunks.total_samples_processed : app->sys_chunks.total_samples_processed) / ASCOLTO_SAMPLE_RATE;
 
     ascolto_transcript_close(app, elapsed);
     if (!app->deferred_worker) ascolto_local_stt_end(app->local_models, &app->local_stt);
 
     app->manual_override_active = false;
-    app->state = app->config.paused ? ASCOLTO_STATE_PAUSED : ASCOLTO_STATE_IDLE;
+    app->session_paused = false;
+    app->state = ASCOLTO_STATE_IDLE;
     return 0;
 }
 
@@ -353,7 +429,6 @@ int ascolto_live_app_start_session(ascolto_live_app_t* app, bool is_manual) {
         return -2;
     }
     if (is_manual) {
-        app->config.paused = false;
         app->manual_stop_for_current_call = false;
     }
     int rc = start_session_unlocked(app, is_manual);
@@ -410,10 +485,11 @@ void ascolto_live_app_on_mic_hardware_change(ascolto_live_app_t* app, bool mic_a
     if (!mic_active) app->manual_stop_for_current_call = false;
     app->mic_hardware_active = mic_active;
     if (mic_name && mic_name[0]) snprintf(app->active_mic_name, sizeof(app->active_mic_name), "%s", mic_name);
-    if (app->config.auto_trigger_mic && !app->config.paused) {
+    if (app->config.auto_trigger_mic) {
         if (mic_active && app->state == ASCOLTO_STATE_IDLE && !app->manual_stop_for_current_call) {
             start_session_unlocked(app, false);
         } else if (!mic_active && app->state == ASCOLTO_STATE_RECORDING && !app->manual_override_active) {
+            /* The automatic end closes a paused automatic session too. */
             stop_session_locked(app);
         }
     }
@@ -429,22 +505,23 @@ static bool save_preferences_unlocked(ascolto_live_app_t *app, const ascolto_con
     return !app->settings_error;
 }
 
+/* Pause belongs to the open session and is never persisted. The transition is
+ * published to the capture queue, which owns the sample positions: it replaces
+ * exactly the paused interval with equal-duration silence on both channels, even
+ * when those samples only drain after a resume or a stop. Producers that feed
+ * the controller directly have no queue and no hook, so feed_audio applies the
+ * flag to the block it is given. */
+static void set_paused_unlocked(ascolto_live_app_t* app, bool paused) {
+    bool changed = app->session_paused != paused;
+    app->session_paused = paused;
+    if (changed && app->capture_pause_hook)
+        app->capture_pause_hook(app->capture_pause_context, paused);
+}
+
 void ascolto_live_app_set_paused(ascolto_live_app_t* app, bool paused) {
     if (!app) return;
     pthread_mutex_lock(&app->lock);
-    ascolto_config_t previous = app->config;
-    app->config.paused = paused;
-    if (!save_preferences_unlocked(app, &previous)) { pthread_mutex_unlock(&app->lock); return; }
-    if (paused && app->state == ASCOLTO_STATE_RECORDING && !app->manual_override_active) {
-        stop_session_locked(app);
-    } else if (!paused && app->state == ASCOLTO_STATE_PAUSED) {
-        app->state = ASCOLTO_STATE_IDLE;
-        if (app->config.auto_trigger_mic && app->mic_hardware_active && !app->manual_stop_for_current_call) {
-            start_session_unlocked(app, false);
-        }
-    } else if (paused && app->state == ASCOLTO_STATE_IDLE) {
-        app->state = ASCOLTO_STATE_PAUSED;
-    }
+    if (app->state == ASCOLTO_STATE_RECORDING) set_paused_unlocked(app, paused);
     publish_snapshot_unlocked(app);
     pthread_mutex_unlock(&app->lock);
 }
@@ -455,7 +532,7 @@ void ascolto_live_app_set_auto_trigger(ascolto_live_app_t* app, bool enabled) {
     ascolto_config_t previous = app->config;
     app->config.auto_trigger_mic = enabled;
     if (!save_preferences_unlocked(app, &previous)) { pthread_mutex_unlock(&app->lock); return; }
-    if (enabled && !app->config.paused && app->mic_hardware_active && app->state == ASCOLTO_STATE_IDLE) {
+    if (enabled && app->mic_hardware_active && app->state == ASCOLTO_STATE_IDLE) {
         start_session_unlocked(app, false);
     }
     publish_snapshot_unlocked(app);
@@ -499,6 +576,61 @@ void ascolto_live_app_set_diarizer_threshold(ascolto_live_app_t* app, float thre
     save_preferences_unlocked(app, &previous);
     app->diarizer.similarity_threshold = app->config.diarizer_threshold;
     pthread_mutex_unlock(&app->lock);
+}
+
+void ascolto_live_app_set_live_translation(ascolto_live_app_t* app, bool enabled) {
+    if (!app) return;
+    pthread_mutex_lock(&app->lock);
+    ascolto_config_t previous = app->config;
+    app->config.live_translation = enabled;
+    if (!save_preferences_unlocked(app, &previous)) {
+        pthread_mutex_unlock(&app->lock);
+        return;
+    }
+    if (app->live_runtime) {
+        /* The runtime already owns the captions: only translation changes. */
+        ascolto_live_runtime_set_translation(app->live_runtime, enabled);
+    } else if (enabled && app->state == ASCOLTO_STATE_RECORDING) {
+        start_live_runtime_unlocked(app);
+    }
+    /* The transcript runtime stays attached while the call is open: turning
+       translation off only stops the translation, never the captions. */
+    pthread_mutex_unlock(&app->lock);
+}
+
+void ascolto_live_app_set_live_correction(ascolto_live_app_t* app, bool enabled) {
+    if (!app) return;
+    pthread_mutex_lock(&app->lock);
+    ascolto_config_t previous = app->config;
+    app->config.live_correction = enabled;
+    /* No live runtime change here: the next session reads the saved value. */
+    save_preferences_unlocked(app, &previous);
+    pthread_mutex_unlock(&app->lock);
+}
+
+void ascolto_live_app_set_image_option(ascolto_live_app_t* app, ascolto_image_option_t option, bool enabled) {
+    if (!app) return;
+    pthread_mutex_lock(&app->lock);
+    ascolto_config_t previous = app->config;
+    if (option == ASCOLTO_IMAGE_SCREENSHOTS) app->config.image_screenshots = enabled;
+    else if (option == ASCOLTO_IMAGE_CLIPBOARD) app->config.image_clipboard = enabled;
+    else app->config.image_notifications = enabled;
+    save_preferences_unlocked(app, &previous);
+    pthread_mutex_unlock(&app->lock);
+}
+
+void ascolto_live_app_copy_live_state(ascolto_live_app_t* app, ascolto_live_turns_t* turns,
+                                      char* status, size_t status_cap, bool* active,
+                                      bool* language_missing) {
+    if (!app) return;
+    pthread_mutex_lock(&app->live_lock);
+    /* A plain struct copy: callers build strings and views after the unlock and
+       never hold this mutex while doing UI work. */
+    if (turns) *turns = app->live_turns;
+    if (status && status_cap) snprintf(status, status_cap, "%s", app->live_status);
+    if (active) *active = app->live_active;
+    if (language_missing) *language_missing = app->live_language_missing;
+    pthread_mutex_unlock(&app->live_lock);
 }
 
 void ascolto_live_app_set_save_audio(ascolto_live_app_t* app, bool enabled) {
@@ -570,11 +702,31 @@ void ascolto_live_app_feed_audio(ascolto_live_app_t* app, ascolto_channel_t chan
     if (!app || !samples || num_samples <= 0 || channel < 0 || channel > ASCOLTO_CHANNEL_SYS) return;
     pthread_mutex_lock(&app->lock);
     if (app->state == ASCOLTO_STATE_RECORDING || app->state == ASCOLTO_STATE_STOPPING) {
+        /* Capture only enqueues PCM. The capture queue owns the pause timeline and
+         * already delivers the paused interval as silence, so only a producer that
+         * feeds this controller directly needs the flag applied here. Reading it
+         * once per block keeps both channels of a pair on the same decision. */
+        bool silenced = app->session_paused && !app->capture_pause_hook;
+        /* Both channels reach the live panel: the microphone is the user and
+           system audio is everybody else. */
+        if (app->live_runtime) {
+            if (!silenced) {
+                ascolto_live_runtime_feed(app->live_runtime, channel, samples, num_samples);
+            } else {
+                float zeros[ASCOLTO_FRAME_SAMPLES] = {0};
+                for (int remaining = num_samples; remaining > 0; ) {
+                    int n = remaining > ASCOLTO_FRAME_SAMPLES ? ASCOLTO_FRAME_SAMPLES : remaining;
+                    ascolto_live_runtime_feed(app->live_runtime, channel, zeros, n);
+                    remaining -= n;
+                }
+            }
+        }
         int ch = (int)channel;
         while (num_samples > 0) {
             int n = 320 - app->pending_audio_count[ch];
             if (n > num_samples) n = num_samples;
-            memcpy(app->pending_audio[ch] + app->pending_audio_count[ch], samples, (size_t)n * sizeof(float));
+            if (silenced) memset(app->pending_audio[ch] + app->pending_audio_count[ch], 0, (size_t)n * sizeof(float));
+            else memcpy(app->pending_audio[ch] + app->pending_audio_count[ch], samples, (size_t)n * sizeof(float));
             app->pending_audio_count[ch] += n;
             samples += n;
             num_samples -= n;
@@ -592,12 +744,16 @@ void ascolto_live_app_format_statusbar(ascolto_live_app_t* app, char* out_buf, s
     if (!app || !out_buf || out_cap == 0) return;
     ascolto_live_snapshot_t snapshot;
     ascolto_live_app_read_snapshot(app, &snapshot);
-    if (snapshot.state == ASCOLTO_STATE_RECORDING) {
+    if (snapshot.state == ASCOLTO_STATE_STOPPING) {
+        snprintf(out_buf, out_cap, "Ascolto…");
+    } else if (snapshot.session_paused) {
+        char tbuf[16];
+        format_mm_ss(now_monotonic_s() - snapshot.session_start_s, tbuf, sizeof(tbuf));
+        snprintf(out_buf, out_cap, "⏸️ %s", tbuf);
+    } else if (snapshot.state == ASCOLTO_STATE_RECORDING) {
         char tbuf[16];
         format_mm_ss(now_monotonic_s() - snapshot.session_start_s, tbuf, sizeof(tbuf));
         snprintf(out_buf, out_cap, "🔴 %s", tbuf);
-    } else if (snapshot.state == ASCOLTO_STATE_STOPPING) {
-        snprintf(out_buf, out_cap, "Ascolto…");
     } else if (snapshot.state == ASCOLTO_STATE_PAUSED) {
         snprintf(out_buf, out_cap, "⏸️ Ascolto");
     } else {
@@ -615,6 +771,9 @@ void ascolto_live_app_free(ascolto_live_app_t* app) {
     ascolto_audio_chunker_free(&app->mic_chunks);
     ascolto_audio_chunker_free(&app->sys_chunks);
     pthread_mutex_unlock(&app->lock);
+    stop_live_runtime_unlocked(app);
+    pthread_mutex_destroy(&app->asr_lock);
+    pthread_mutex_destroy(&app->live_lock);
     pthread_mutex_destroy(&app->lock);
     pthread_cond_destroy(&app->session_cond);
     pthread_mutex_destroy(&app->snapshot_lock);
@@ -643,8 +802,11 @@ static int deferred_job_metadata(ascolto_live_app_t *app, ascolto_deferred_store
             snprintf(dest[i], cap[i], "%s", value ? value : "");
         }
         app->files.retain_audio = sqlite3_column_int(q, 5) != 0;
-        app->config.cloud_recap = sqlite3_column_int(q, 6) != 0;
-        app->config.recap_tts = sqlite3_column_int(q, 7) != 0;
+        /* The legacy cloud recap and TTS switches are retired. A job queued
+         * before the upgrade still carries them, and finishing it must not
+         * upload audio or speak through a flow that no longer has a UI. */
+        app->config.cloud_recap = false;
+        app->config.recap_tts = false;
         const char *python = (const char *)sqlite3_column_text(q, 8);
         if (python && strlen(python) < sizeof(app->config.recap_python))
             snprintf(app->config.recap_python, sizeof(app->config.recap_python), "%s", python);
@@ -793,13 +955,31 @@ void ascolto_deferred_finalize_job(ascolto_live_app_t *app, const ascolto_deferr
     bool archived = false, has_turns = false, retranscription = false;
     sqlite3_stmt *q = NULL;
     sqlite3 *db = ascolto_db_sqlite(ascolto_deferred_store_database(store));
-    if (!rc) rc = sqlite3_prepare_v2(db, "SELECT EXISTS(SELECT 1 FROM artifacts WHERE session_id=?1 AND kind='audio_m4a' AND state='ready' AND path=?2),EXISTS(SELECT 1 FROM utterances WHERE session_id=?1),coalesce(json_extract(?3,'$.native_transcription_source_session'),0)>0", -1, &q, NULL);
-    if (rc == SQLITE_OK) {
+    /* An upgrade can leave both representations registered. Check each whole
+       representation independently before discarding the surviving raw capture. */
+    if (!rc) rc = sqlite3_prepare_v2(db,
+        "SELECT EXISTS(SELECT 1 FROM utterances WHERE session_id=?1),"
+        "coalesce(json_extract(?2,'$.native_transcription_source_session'),0)>0,a.kind,a.path "
+        "FROM (SELECT 1) LEFT JOIN artifacts a ON a.session_id=?1 AND a.state='ready' "
+        "AND a.kind IN ('audio_m4a','audio_mic_flac','audio_sys_flac')", -1, &q, NULL);
+    if (!rc) {
         sqlite3_bind_int64(q, 1, job->session_id);
-        sqlite3_bind_text(q, 2, app->files.m4a_path, -1, SQLITE_STATIC);
-        sqlite3_bind_text(q, 3, job->metadata_json ? job->metadata_json : "{}", -1, SQLITE_STATIC);
-        if (sqlite3_step(q) == SQLITE_ROW) { archived = sqlite3_column_int(q, 0); has_turns = sqlite3_column_int(q, 1); retranscription = sqlite3_column_int(q, 2); }
-        else rc = -1;
+        sqlite3_bind_text(q, 2, job->metadata_json ? job->metadata_json : "{}", -1, SQLITE_STATIC);
+        bool mic = false, sys = false, stereo = false;
+        int step;
+        while ((step = sqlite3_step(q)) == SQLITE_ROW) {
+            has_turns = sqlite3_column_int(q, 0);
+            retranscription = sqlite3_column_int(q, 1);
+            const char *kind = (const char *)sqlite3_column_text(q, 2);
+            const char *path = (const char *)sqlite3_column_text(q, 3);
+            struct stat file;
+            if (!kind || !path || stat(path, &file) || !S_ISREG(file.st_mode) || access(path, R_OK)) continue;
+            if (!strcmp(kind, "audio_m4a")) stereo = true;
+            if (!strcmp(kind, "audio_mic_flac")) mic = true;
+            if (!strcmp(kind, "audio_sys_flac")) sys = true;
+        }
+        if (step != SQLITE_DONE) rc = step;
+        archived = stereo || (mic && sys);
     }
     sqlite3_finalize(q);
     ascolto_deferred_store_close(store);
@@ -818,7 +998,7 @@ void ascolto_deferred_finalize_job(ascolto_live_app_t *app, const ascolto_deferr
     /* A prior successful compression may have crashed between the two unlinks.
      * A committed readable archive is authoritative; never overwrite it by
      * attempting compression with just one remaining channel. */
-    if (archived && access(app->files.m4a_path, R_OK) == 0) {
+    if (archived) {
         unlink(job->mic_path); unlink(job->sys_path);
         ascolto_ai_task_start(app->config.config_path, app->files.md_path, "automatic_audio");
         return;

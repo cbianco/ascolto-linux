@@ -22,6 +22,7 @@
 /* Permission callbacks can outlive a capture controller. Keep their state at
    process scope and never let a callback dereference a stopped controller. */
 static _Atomic bool mic_permission_pending;
+static _Atomic bool tap_audio_observed;
 
 /* Record the exact HAL operation that stalls, without holding a log/file lock. */
 #define TRACE_HAL(status, operation) do { \
@@ -50,16 +51,18 @@ typedef struct {
     AudioObjectID tap_id;
     AudioDeviceID agg_device_id;
     AudioDeviceIOProcID io_proc_id;
-    double tap_sample_rate;
+    /* Written by the start path and the aggregate rate listener, read by the IOProc. */
+    _Atomic double tap_sample_rate;
     double resample_phase;
     uint32_t tap_channels;
+    /* Retained AudioObjectPropertyListenerBlock; a plain pointer keeps the struct memset-safe. */
+    void* rate_listener;
     _Atomic bool running;
 } ca_sys_tap_t;
 
 struct ascolto_macos_capture_s {
     ascolto_live_app_t* app;
     aq_stream_t mic_stream;
-    aq_stream_t sys_aq_stream;
     ca_sys_tap_t sys_tap;
 
     pthread_mutex_t stream_lock;
@@ -68,6 +71,9 @@ struct ascolto_macos_capture_s {
     pthread_cond_t ring_cond;
     ascolto_capture_buffer_t* buffer;
     uint64_t capture_epoch_ns;
+    bool uses_process_tap;
+    float session_sys_peak;
+    int64_t session_peak_frames;
     bool producers_stopped;
     bool session_draining;
     bool worker_busy;
@@ -76,6 +82,10 @@ struct ascolto_macos_capture_s {
     pthread_t worker_thread;
     _Atomic bool stop_requested;
     CFAbsoluteTime permission_wait_started;
+    CFAbsoluteTime permission_checked;
+    ascolto_permission_state_t microphone_permission;
+    ascolto_permission_state_t audio_capture_permission;
+    ascolto_permission_state_t calendar_permission;
 };
 
 static bool capture_permissions_ready(ascolto_macos_capture_t* cap) {
@@ -127,9 +137,21 @@ static void ring_push_samples(ascolto_macos_capture_t* cap, ascolto_channel_t ch
     pthread_mutex_unlock(&cap->ring_lock);
 }
 
-static void ring_reset(ascolto_macos_capture_t* cap) {
+static void capture_pause_hook(void* context, bool paused) {
+    ascolto_macos_capture_t* cap = (ascolto_macos_capture_t*)context;
+    if (!cap || !cap->buffer) return;
+    pthread_mutex_lock(&cap->ring_lock);
+    ascolto_capture_buffer_set_paused(cap->buffer, paused);
+    pthread_mutex_unlock(&cap->ring_lock);
+}
+
+static void ring_reset(ascolto_macos_capture_t* cap, bool uses_process_tap) {
     pthread_mutex_lock(&cap->ring_lock);
     ascolto_capture_buffer_reset(cap->buffer);
+    cap->uses_process_tap = uses_process_tap;
+    cap->session_sys_peak = 0;
+    cap->session_peak_frames = 0;
+    if (uses_process_tap) atomic_store(&tap_audio_observed, false);
     cap->capture_epoch_ns = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime());
     pthread_mutex_unlock(&cap->ring_lock);
 }
@@ -153,7 +175,11 @@ static OSStatus sys_tap_io_proc(
         return noErr;
     }
 
-    const AudioBuffer* buf = &inInputData->mBuffers[0];
+    /* Never assume mBuffers[0]: an output device that also exposes input
+       streams (headset, AirPods, USB interface) contributes its own buffers
+       before the tap, and a headset can add them mid-call. The single tap is
+       always appended last. */
+    const AudioBuffer* buf = &inInputData->mBuffers[inInputData->mNumberBuffers - 1];
     if (!buf->mData || buf->mDataByteSize == 0) return noErr;
 
     uint32_t n_ch = (buf->mNumberChannels > 0) ? buf->mNumberChannels : 1;
@@ -162,7 +188,8 @@ static OSStatus sys_tap_io_proc(
     if (in_frames <= 0) return noErr;
 
     const float* src = (const float*)buf->mData;
-    double sr = (tap->tap_sample_rate > 8000.0) ? tap->tap_sample_rate : 48000.0;
+    double sr = atomic_load(&tap->tap_sample_rate);
+    if (!(sr >= 8000.0)) sr = 48000.0;
     double ratio = sr / (double)ASCOLTO_SAMPLE_RATE;
 
     float out_16k[2048];
@@ -202,6 +229,81 @@ static OSStatus sys_tap_io_proc(
     return noErr;
 }
 
+/* Count the input buffers a sub-device contributes to the aggregate; the tap
+   buffer follows them. Zero when the query fails or the device has no input. */
+static uint32_t sub_device_input_buffers(AudioDeviceID device) {
+    if (device == kAudioObjectUnknown) return 0;
+    AudioObjectPropertyAddress addr = {
+        kAudioDevicePropertyStreamConfiguration,
+        kAudioObjectPropertyScopeInput,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(device, &addr, 0, NULL, &size) != noErr) return 0;
+    if (size < sizeof(AudioBufferList)) return 0;
+    AudioBufferList* list = (AudioBufferList*)malloc(size);
+    if (!list) return 0;
+    uint32_t count = 0;
+    if (AudioObjectGetPropertyData(device, &addr, 0, NULL, &size, list) == noErr) {
+        count = (uint32_t)list->mNumberBuffers;
+    }
+    free(list);
+    return count;
+}
+
+static AudioDeviceID device_id_for_uid(NSString* uid) {
+    if (uid.length == 0) return kAudioObjectUnknown;
+    AudioDeviceID device = kAudioObjectUnknown;
+    UInt32 size = sizeof(device);
+    CFStringRef cf_uid = (__bridge CFStringRef)uid;
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyTranslateUIDToDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, sizeof(cf_uid), &cf_uid,
+                                   &size, &device) != noErr) {
+        return kAudioObjectUnknown;
+    }
+    return device;
+}
+
+static double aggregate_nominal_rate(AudioDeviceID device) {
+    double rate = 0.0;
+    UInt32 size = sizeof(rate);
+    AudioObjectPropertyAddress addr = {
+        kAudioDevicePropertyNominalSampleRate,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectGetPropertyData(device, &addr, 0, NULL, &size, &rate) != noErr) return 0.0;
+    return rate;
+}
+
+static dispatch_queue_t rate_listener_queue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("com.cristianbianco.ascolto.tap-rate", DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
+}
+
+static void remove_rate_listener(ca_sys_tap_t* tap) {
+    if (!tap->rate_listener || tap->agg_device_id == kAudioObjectUnknown) return;
+    AudioObjectPropertyAddress addr = {
+        kAudioDevicePropertyNominalSampleRate,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    AudioObjectRemovePropertyListenerBlock(tap->agg_device_id, &addr, rate_listener_queue(),
+                                           (__bridge AudioObjectPropertyListenerBlock)tap->rate_listener);
+    /* Wait for a listener already queued so it never outlives the aggregate. */
+    dispatch_sync(rate_listener_queue(), ^{});
+    CFBridgingRelease(tap->rate_listener);
+    tap->rate_listener = NULL;
+}
+
 static int start_ca_sys_tap(ca_sys_tap_t* tap, ascolto_live_app_t* app, ascolto_macos_capture_t* cap) {
     if (!tap || tap->running) return 0;
     @autoreleasepool {
@@ -231,6 +333,19 @@ static int start_ca_sys_tap(ca_sys_tap_t* tap, ascolto_live_app_t* app, ascolto_
         };
         AudioObjectGetPropertyData(def_out, &uid_addr, 0, NULL, &sz, &out_uid_ref);
         NSString* out_uid = (__bridge_transfer NSString*)out_uid_ref;
+
+        /* Deterministic regression hook for an input-capable sub-device; opt-in
+           tests only. Keep the default output device in production. */
+        NSString* sub_uid = out_uid;
+        AudioDeviceID sub_device = def_out;
+        const char* sub_uid_env = getenv("ASCOLTO_CAPTURE_TEST_TAP_SUBDEVICE_UID");
+        if (sub_uid_env && sub_uid_env[0]) {
+            NSString* override_uid = [NSString stringWithUTF8String:sub_uid_env];
+            if (override_uid.length > 0) {
+                sub_uid = override_uid;
+                sub_device = device_id_for_uid(override_uid);
+            }
+        }
 
         /* Create CoreAudio Global Mono Tap (excludes nothing, captures all system output audio) */
         CATapDescription* desc = [[CATapDescription alloc] initMonoGlobalTapButExcludeProcesses:@[]];
@@ -274,10 +389,10 @@ static int start_ca_sys_tap(ca_sys_tap_t* tap, ascolto_live_app_t* app, ascolto_
                 }
             ]
         }];
-        if (out_uid) {
-            agg_dict[@kAudioAggregateDeviceMainSubDeviceKey] = out_uid;
+        if (sub_uid) {
+            agg_dict[@kAudioAggregateDeviceMainSubDeviceKey] = sub_uid;
             agg_dict[@kAudioAggregateDeviceSubDeviceListKey] = @[
-                @{ @kAudioSubDeviceUIDKey: out_uid }
+                @{ @kAudioSubDeviceUIDKey: sub_uid }
             ];
         }
 
@@ -288,8 +403,43 @@ static int start_ca_sys_tap(ca_sys_tap_t* tap, ascolto_live_app_t* app, ascolto_
             return -2;
         }
 
+        uint32_t sub_input_buffers = sub_device_input_buffers(sub_device);
+
+        /* Resample from the rate the aggregate actually runs at: a headset in
+           call mode can run at 16/24 kHz while the tap format still says 48 kHz,
+           and it can switch rate when the call starts after recording. */
+        double format_rate = atomic_load(&tap->tap_sample_rate);
+        AudioDeviceID agg_device = tap->agg_device_id;
+        double aggregate_rate = aggregate_nominal_rate(agg_device);
+        if (aggregate_rate >= 8000.0) {
+            atomic_store(&tap->tap_sample_rate, aggregate_rate);
+        } else if (!(format_rate >= 8000.0)) {
+            atomic_store(&tap->tap_sample_rate, 48000.0);
+        }
+        AudioObjectPropertyAddress rate_addr = {
+            kAudioDevicePropertyNominalSampleRate,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        AudioObjectPropertyListenerBlock listener = ^(UInt32 count, const AudioObjectPropertyAddress* addresses) {
+            (void)count;
+            (void)addresses;
+            double rate = aggregate_nominal_rate(agg_device);
+            if (rate >= 8000.0) {
+                atomic_store(&tap->tap_sample_rate, rate);
+                ascolto_diagnostic("sys tap aggregate_rate changed to %.0f", rate);
+            }
+        };
+        if (AudioObjectAddPropertyListenerBlock(agg_device, &rate_addr, rate_listener_queue(), listener) == noErr) {
+            tap->rate_listener = (void*)CFBridgingRetain(listener);
+        }
+        ascolto_diagnostic("sys tap layout sub_input_buffers=%u tap_buffer=%u tap_format_rate=%.0f aggregate_rate=%.0f channels=%u",
+                           (unsigned)sub_input_buffers, (unsigned)sub_input_buffers,
+                           format_rate, aggregate_rate, (unsigned)tap->tap_channels);
+
         TRACE_HAL(st, AudioDeviceCreateIOProcID(tap->agg_device_id, sys_tap_io_proc, tap, &tap->io_proc_id));
         if (st != noErr) {
+            remove_rate_listener(tap);
             AudioHardwareDestroyAggregateDevice(tap->agg_device_id);
             AudioHardwareDestroyProcessTap(tap->tap_id);
             tap->agg_device_id = kAudioObjectUnknown;
@@ -302,6 +452,7 @@ static int start_ca_sys_tap(ca_sys_tap_t* tap, ascolto_live_app_t* app, ascolto_
         if (st != noErr) {
             tap->running = false;
             AudioDeviceDestroyIOProcID(tap->agg_device_id, tap->io_proc_id);
+            remove_rate_listener(tap);
             AudioHardwareDestroyAggregateDevice(tap->agg_device_id);
             AudioHardwareDestroyProcessTap(tap->tap_id);
             tap->io_proc_id = NULL;
@@ -310,9 +461,6 @@ static int start_ca_sys_tap(ca_sys_tap_t* tap, ascolto_live_app_t* app, ascolto_
             return -4;
         }
 
-        pthread_mutex_lock(&app->lock);
-        app->sys_audio_permission_ok = true;
-        pthread_mutex_unlock(&app->lock);
         return 0;
     }
 }
@@ -326,6 +474,7 @@ static void stop_ca_sys_tap(ca_sys_tap_t* tap) {
         TRACE_HAL(status, AudioDeviceDestroyIOProcID(tap->agg_device_id, tap->io_proc_id));
         tap->io_proc_id = NULL;
     }
+    remove_rate_listener(tap);
     if (tap->agg_device_id != kAudioObjectUnknown) {
         TRACE_HAL(status, AudioHardwareDestroyAggregateDevice(tap->agg_device_id));
         tap->agg_device_id = kAudioObjectUnknown;
@@ -335,6 +484,21 @@ static void stop_ca_sys_tap(ca_sys_tap_t* tap) {
         tap->tap_id = kAudioObjectUnknown;
     }
 }
+
+ascolto_permission_state_t ascolto_macos_audio_capture_permission_state(void) {
+    return atomic_load(&tap_audio_observed) ? ASCOLTO_PERMISSION_GRANTED
+                                            : ASCOLTO_PERMISSION_NOT_DETERMINED;
+}
+
+bool ascolto_macos_request_audio_capture_permission(void) {
+    /* Starting the aggregate device requests audio-only access. The temporary
+       tap has no capture context, so its I/O callback discards every buffer. */
+    ca_sys_tap_t tap = {0};
+    if (start_ca_sys_tap(&tap, NULL, NULL) != 0) return false;
+    stop_ca_sys_tap(&tap);
+    return true;
+}
+
 
 static void aq_input_callback(
     void* inUserData,
@@ -452,6 +616,9 @@ static void* capture_worker_thread_fn(void* arg) {
         ascolto_macos_capture_t* cap = arg;
         float sys_chunk[320], mic_chunk[320];
         double missing_since = 0;
+        float sys_peak = 0;
+        int peak_frames = 0;
+        uint64_t measured_epoch = 0;
         for (;;) {
             pthread_mutex_lock(&cap->ring_lock);
             int n = 0;
@@ -481,16 +648,37 @@ static void* capture_worker_thread_fn(void* arg) {
             int64_t dropped = ascolto_capture_buffer_dropped(cap->buffer);
             int64_t padded_mic = ascolto_capture_buffer_padded(cap->buffer, ASCOLTO_CHANNEL_MIC);
             int64_t padded_sys = ascolto_capture_buffer_padded(cap->buffer, ASCOLTO_CHANNEL_SYS);
+            bool uses_tap = cap->uses_process_tap;
+            uint64_t epoch = cap->capture_epoch_ns;
             pthread_mutex_unlock(&cap->ring_lock);
+            if (measured_epoch != epoch) {
+                sys_peak = 0;
+                peak_frames = 0;
+                measured_epoch = epoch;
+            }
+            float chunk_peak = ascolto_audio_peak(sys_chunk, n);
+            if (uses_tap && chunk_peak > 0) atomic_store(&tap_audio_observed, true);
             pthread_mutex_lock(&cap->app->lock);
+            cap->app->sys_audio_permission_ok = atomic_load(&tap_audio_observed);
             cap->app->capture_dropped_samples = dropped;
             cap->app->capture_padded_samples[0] = padded_mic;
             cap->app->capture_padded_samples[1] = padded_sys;
             pthread_mutex_unlock(&cap->app->lock);
+            sys_peak = fmaxf(sys_peak, chunk_peak);
+            peak_frames += n;
+            if (peak_frames >= 5 * ASCOLTO_SAMPLE_RATE) {
+                ascolto_diagnostic("SYS capture peak=%.5f samples=%d", sys_peak, peak_frames);
+                sys_peak = 0;
+                peak_frames = 0;
+            }
             /* Feed matching 20ms intervals, SYS first, outside the callback queue lock. */
             ascolto_live_app_feed_audio(cap->app, ASCOLTO_CHANNEL_SYS, sys_chunk, n);
             ascolto_live_app_feed_audio(cap->app, ASCOLTO_CHANNEL_MIC, mic_chunk, n);
             pthread_mutex_lock(&cap->ring_lock);
+            if (cap->capture_epoch_ns == epoch) {
+                cap->session_sys_peak = fmaxf(cap->session_sys_peak, chunk_peak);
+                cap->session_peak_frames += n;
+            }
             cap->worker_busy = false;
             pthread_cond_broadcast(&cap->ring_cond);
             pthread_mutex_unlock(&cap->ring_lock);
@@ -523,8 +711,21 @@ static void* capture_monitor_thread_fn(void* arg) {
             ascolto_call_metadata_t meta;
             ascolto_macos_query_call_metadata(in_apps[0] ? in_apps : out_apps, &meta);
 
+            CFAbsoluteTime permission_now = CFAbsoluteTimeGetCurrent();
+            if (permission_now - cap->permission_checked >= 1.0) {
+                cap->permission_checked = permission_now;
+                cap->microphone_permission = ascolto_macos_microphone_permission_state();
+                cap->audio_capture_permission = ascolto_macos_audio_capture_permission_state();
+                cap->calendar_permission = ascolto_macos_calendar_permission_state();
+            }
+
             pthread_mutex_lock(&app->lock);
             app->call_meta = meta;
+            app->microphone_permission = cap->microphone_permission;
+            app->audio_capture_permission = cap->audio_capture_permission;
+            app->accessibility_permission = meta.ax_trusted ? ASCOLTO_PERMISSION_GRANTED
+                                                             : ASCOLTO_PERMISSION_NOT_DETERMINED;
+            app->calendar_permission = cap->calendar_permission;
             if (in_apps[0]) {
                 snprintf(app->active_in_apps, sizeof(app->active_in_apps), "%s", in_apps);
             } else {
@@ -538,11 +739,11 @@ static void* capture_monitor_thread_fn(void* arg) {
             pthread_mutex_unlock(&app->lock);
 
             ascolto_live_app_on_mic_hardware_change(app, ext_mic_active, dev_name);
+            ascolto_live_app_publish_snapshot(app);
 
             pthread_mutex_lock(&app->lock);
             ascolto_app_state_t st = app->state;
             uint32_t cfg_mic = app->config.mic_device_id;
-            uint32_t cfg_sys = app->config.sys_device_id;
             uint64_t generation = app->session_generation;
             pthread_mutex_unlock(&app->lock);
 
@@ -564,7 +765,7 @@ static void* capture_monitor_thread_fn(void* arg) {
             pthread_mutex_unlock(&app->lock);
             if (st == ASCOLTO_STATE_RECORDING && permissions_ready && generation == observed_generation &&
                 generation != cap->suspended_generation && !cap->stop_requested) {
-                if (!cap->mic_stream.running && !cap->sys_tap.running && !cap->sys_aq_stream.running) ring_reset(cap);
+                if (!cap->mic_stream.running && !cap->sys_tap.running) ring_reset(cap, true);
                 AVAuthorizationStatus authorization = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
                 /* Both producers share host timestamps; MIC can start before the SYS tap. */
                 if (authorization == AVAuthorizationStatusAuthorized && !cap->mic_stream.running) {
@@ -572,21 +773,15 @@ static void* capture_monitor_thread_fn(void* arg) {
                     int rc = start_aq_stream(&cap->mic_stream, app, cap, ASCOLTO_CHANNEL_MIC, (AudioDeviceID)cfg_mic);
                     fprintf(stderr, "[capture] Microphone start result: %d\n", rc);
                 }
-                if (cfg_sys == 0) {
-                    if (!cap->sys_tap.running) {
-                        start_ca_sys_tap(&cap->sys_tap, app, cap);
-                    }
-                } else {
-                    if (!cap->sys_aq_stream.running) {
-                        start_aq_stream(&cap->sys_aq_stream, app, cap, ASCOLTO_CHANNEL_SYS, (AudioDeviceID)cfg_sys);
-                    }
+                /* SYS always comes from the process tap (docs/MACOS.md rule 1). */
+                if (!cap->sys_tap.running) {
+                    start_ca_sys_tap(&cap->sys_tap, app, cap);
                 }
             } else if (st != ASCOLTO_STATE_RECORDING && st != ASCOLTO_STATE_STOPPING) {
-                bool was_running = (cap->mic_stream.running || cap->sys_aq_stream.running || cap->sys_tap.running);
+                bool was_running = (cap->mic_stream.running || cap->sys_tap.running);
                 if (cap->mic_stream.running) stop_aq_stream(&cap->mic_stream);
-                if (cap->sys_aq_stream.running) stop_aq_stream(&cap->sys_aq_stream);
                 if (cap->sys_tap.running) stop_ca_sys_tap(&cap->sys_tap);
-                if (was_running) ring_reset(cap);
+                if (was_running) ring_reset(cap, true);
             }
 
             pthread_mutex_unlock(&cap->stream_lock);
@@ -595,7 +790,6 @@ static void* capture_monitor_thread_fn(void* arg) {
 
         pthread_mutex_lock(&cap->stream_lock);
         stop_aq_stream(&cap->mic_stream);
-        stop_aq_stream(&cap->sys_aq_stream);
         stop_ca_sys_tap(&cap->sys_tap);
         pthread_mutex_unlock(&cap->stream_lock);
     }
@@ -645,6 +839,8 @@ ascolto_macos_capture_t* ascolto_macos_capture_start(ascolto_live_app_t* app) {
     }
     pthread_mutex_lock(&app->lock);
     app->capture = cap;
+    app->capture_pause_hook = capture_pause_hook;
+    app->capture_pause_context = cap;
     pthread_mutex_unlock(&app->lock);
     return cap;
 }
@@ -664,6 +860,8 @@ void ascolto_macos_capture_stop(ascolto_macos_capture_t* cap) {
     pthread_mutex_destroy(&cap->stream_lock);
     pthread_mutex_lock(&cap->app->lock);
     cap->app->capture = NULL;
+    cap->app->capture_pause_hook = NULL;
+    cap->app->capture_pause_context = NULL;
     pthread_mutex_unlock(&cap->app->lock);
     free(cap);
 }
@@ -684,7 +882,6 @@ void ascolto_macos_capture_finish_session(ascolto_macos_capture_t* cap, uint64_t
     }
     cap->suspended_generation = generation;
     stop_aq_stream(&cap->mic_stream);
-    stop_aq_stream(&cap->sys_aq_stream);
     stop_ca_sys_tap(&cap->sys_tap);
     pthread_mutex_unlock(&cap->stream_lock);
     pthread_mutex_lock(&cap->ring_lock);
@@ -695,6 +892,11 @@ void ascolto_macos_capture_finish_session(ascolto_macos_capture_t* cap, uint64_t
         pthread_cond_wait(&cap->ring_cond, &cap->ring_lock);
     }
     cap->session_draining = false;
+    float peak = cap->session_sys_peak;
+    int64_t samples = cap->session_peak_frames;
+    cap->session_sys_peak = 0;
+    cap->session_peak_frames = 0;
     pthread_mutex_unlock(&cap->ring_lock);
+    ascolto_diagnostic("SYS capture final peak=%.5f samples=%lld", peak, (long long)samples);
     ascolto_diagnostic("Capture drain end duration_ms=%.0f", (CFAbsoluteTimeGetCurrent() - started) * 1000.0);
 }

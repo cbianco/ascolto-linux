@@ -17,13 +17,13 @@
 typedef struct {
     int64_t started, ended;
     char *backend, *title, *meeting, *app, *vocabulary, *metadata;
-    char *audio, *transcript, *keywords;
+    char *mic, *sys, *stereo, *transcript, *keywords;
     double threshold;
 } source_t;
 
 static void source_clear(source_t *s) {
     free(s->backend); free(s->title); free(s->meeting); free(s->app);
-    free(s->vocabulary); free(s->metadata); free(s->audio);
+    free(s->vocabulary); free(s->metadata); free(s->mic); free(s->sys); free(s->stereo);
     free(s->transcript); free(s->keywords);
 }
 static void bind_text(sqlite3_stmt *q, int n, const char *s) {
@@ -91,10 +91,12 @@ static int load_source(ascolto_db_t *database, int64_t id, source_t *s) {
     sqlite3_stmt *q = NULL;
     int rc = sqlite3_prepare_v2(db,
         "SELECT started_at_ms,coalesce(ended_at_ms,0),capture_backend,coalesce(call_title,''),coalesce(meeting_title,''),coalesce(source_app,''),vocabulary_snapshot_json,metadata_json,"
-        "(SELECT path FROM artifacts WHERE session_id=s.id AND kind='audio_m4a' AND state='ready' ORDER BY id DESC LIMIT 1),"
+        "(SELECT path FROM artifacts WHERE session_id=s.id AND kind='audio_mic_flac' AND state='ready' ORDER BY id DESC LIMIT 1),"
         "(SELECT path FROM artifacts WHERE session_id=s.id AND kind='transcript_md' ORDER BY id DESC LIMIT 1),"
         "coalesce((SELECT diarizer_threshold FROM native_transcription_jobs WHERE session_id=s.id ORDER BY id DESC LIMIT 1),json_extract(metadata_json,'$.diarizer_threshold')),"
-        "(SELECT keywords FROM native_transcription_jobs WHERE session_id=s.id ORDER BY id DESC LIMIT 1) "
+        "(SELECT keywords FROM native_transcription_jobs WHERE session_id=s.id ORDER BY id DESC LIMIT 1),"
+        "(SELECT path FROM artifacts WHERE session_id=s.id AND kind='audio_sys_flac' AND state='ready' ORDER BY id DESC LIMIT 1),"
+        "(SELECT path FROM artifacts WHERE session_id=s.id AND kind='audio_m4a' AND state='ready' ORDER BY id DESC LIMIT 1) "
         "FROM sessions s WHERE id=?", -1, &q, NULL);
     if (rc) return rc;
     sqlite3_bind_int64(q, 1, id);
@@ -102,7 +104,7 @@ static int load_source(ascolto_db_t *database, int64_t id, source_t *s) {
     if (rc == SQLITE_ROW) {
         s->started = sqlite3_column_int64(q, 0); s->ended = sqlite3_column_int64(q, 1);
         char **strings[] = {&s->backend, &s->title, &s->meeting, &s->app,
-            &s->vocabulary, &s->metadata, &s->audio, &s->transcript};
+            &s->vocabulary, &s->metadata, &s->mic, &s->transcript};
         rc = SQLITE_OK;
         for (int i = 0; i < 8; i++) {
             const char *value = (const char *)sqlite3_column_text(q, i + 2);
@@ -115,6 +117,10 @@ static int load_source(ascolto_db_t *database, int64_t id, source_t *s) {
             s->keywords = strdup(keywords);
             if (!s->keywords) rc = SQLITE_NOMEM;
         }
+        const char *sys = (const char *)sqlite3_column_text(q, 12);
+        if (sys) { s->sys = strdup(sys); if (!s->sys) rc = SQLITE_NOMEM; }
+        const char *stereo = (const char *)sqlite3_column_text(q, 13);
+        if (stereo) { s->stereo = strdup(stereo); if (!s->stereo) rc = SQLITE_NOMEM; }
     } else if (rc == SQLITE_DONE) rc = SQLITE_NOTFOUND;
     sqlite3_finalize(q);
     if (rc) return rc;
@@ -173,10 +179,13 @@ static int write_all(int fd, const float *samples, size_t count) {
     return 0;
 }
 
-static int decode(const char *archive, const char *mic_path, const char *sys_path,
-                  bool (*cancelled)(void *), void *context, int64_t *samples,
-                  const char **error) {
-    int source = -1, output[2] = {-1, -1}, rc = SQLITE_IOERR;
+/* Decodes one archive file at 16 kHz float into the given outputs: a stereo
+ * archive feeds MIC and SYS, a channel file feeds its own side. The file must
+ * stay the same one from open to end of read. */
+static int decode_file(const char *archive, UInt32 channels, const int outputs[],
+                       bool (*cancelled)(void *), void *context, int64_t *samples,
+                       const char **error) {
+    int source = -1, rc = SQLITE_IOERR;
     struct stat before, after, named;
     ExtAudioFileRef audio = NULL;
     CFURLRef url = NULL;
@@ -188,36 +197,77 @@ static int decode(const char *archive, const char *mic_path, const char *sys_pat
     if (!url || ExtAudioFileOpenURL(url, &audio)) goto done;
     AudioStreamBasicDescription format = {0}; UInt32 size = sizeof(format);
     if (ExtAudioFileGetProperty(audio, kExtAudioFileProperty_FileDataFormat, &size, &format)) goto done;
-    if (format.mChannelsPerFrame != 2) { *error = "source_audio_not_stereo"; rc = SQLITE_FORMAT; goto done; }
+    if (format.mChannelsPerFrame != channels) {
+        *error = channels == 2 ? "source_audio_not_stereo" : "source_audio_not_mono";
+        rc = SQLITE_FORMAT; goto done;
+    }
     format = (AudioStreamBasicDescription){.mSampleRate = 16000, .mFormatID = kAudioFormatLinearPCM,
-        .mFormatFlags = kAudioFormatFlagsNativeFloatPacked, .mBytesPerPacket = 2 * sizeof(float),
-        .mFramesPerPacket = 1, .mBytesPerFrame = 2 * sizeof(float), .mChannelsPerFrame = 2, .mBitsPerChannel = 32};
+        .mFormatFlags = kAudioFormatFlagsNativeFloatPacked, .mBytesPerPacket = channels * sizeof(float),
+        .mFramesPerPacket = 1, .mBytesPerFrame = channels * sizeof(float), .mChannelsPerFrame = channels,
+        .mBitsPerChannel = 32};
     if (ExtAudioFileSetProperty(audio, kExtAudioFileProperty_ClientDataFormat, sizeof(format), &format)) goto done;
-    output[0] = open(mic_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-    output[1] = open(sys_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-    if (output[0] < 0 || output[1] < 0) { *error = "storage_error"; goto done; }
     *samples = 0;
     for (;;) {
         if (is_cancelled(cancelled, context)) { *error = "cancelled"; rc = SQLITE_INTERRUPT; goto done; }
-        float interleaved[8192], channels[2][4096];
+        float interleaved[8192], split[2][4096];
         AudioBufferList buffers = {.mNumberBuffers = 1,
-            .mBuffers = {{.mNumberChannels = 2, .mDataByteSize = sizeof(interleaved), .mData = interleaved}}};
+            .mBuffers = {{.mNumberChannels = channels, .mDataByteSize = (UInt32)(4096 * channels * sizeof(float)),
+                          .mData = interleaved}}};
         UInt32 count = 4096;
         if (ExtAudioFileRead(audio, &count, &buffers)) goto done;
         if (!count) break;
-        for (UInt32 i = 0; i < count; i++) for (int ch = 0; ch < 2; ch++) {
-            float value = interleaved[2 * i + ch];
+        for (UInt32 i = 0; i < count; i++) for (UInt32 ch = 0; ch < channels; ch++) {
+            float value = interleaved[channels * i + ch];
             if (!isfinite(value)) goto done;
-            channels[ch][i] = value;
+            split[ch][i] = value;
         }
-        if (write_all(output[0], channels[0], count) || write_all(output[1], channels[1], count)) {
-            *error = "storage_error"; goto done;
-        }
+        for (UInt32 ch = 0; ch < channels; ch++)
+            if (write_all(outputs[ch], split[ch], count)) { *error = "storage_error"; goto done; }
         if (*samples > INT64_MAX - count) goto done;
         *samples += count;
     }
     if (!*samples || fstat(source, &after) || lstat(archive, &named) ||
         !same_file(&before, &after) || !same_file(&before, &named)) goto done;
+    rc = SQLITE_OK;
+done:
+    if (audio) ExtAudioFileDispose(audio);
+    if (url) CFRelease(url);
+    if (source >= 0) close(source);
+    return rc;
+}
+
+/* Equal-duration channels: the shorter side ends in silence. */
+static int pad_silence(int fd, int64_t count) {
+    static const float zeros[1024];
+    while (count > 0) {
+        size_t n = count > 1024 ? 1024 : (size_t)count;
+        if (write_all(fd, zeros, n)) return -1;
+        count -= (int64_t)n;
+    }
+    return 0;
+}
+
+static int decode(const char *archive, const char *archive_sys, const char *mic_path,
+                  const char *sys_path, bool (*cancelled)(void *), void *context,
+                  int64_t *samples, const char **error) {
+    int output[2] = {-1, -1}, rc = SQLITE_IOERR;
+    output[0] = open(mic_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    output[1] = open(sys_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (output[0] < 0 || output[1] < 0) { *error = "storage_error"; goto done; }
+    if (!archive_sys) {
+        rc = decode_file(archive, 2, output, cancelled, context, samples, error);
+    } else {
+        int64_t length[2] = {0, 0};
+        rc = decode_file(archive, 1, &output[0], cancelled, context, &length[0], error);
+        if (!rc) rc = decode_file(archive_sys, 1, &output[1], cancelled, context, &length[1], error);
+        if (!rc) {
+            *samples = length[0] > length[1] ? length[0] : length[1];
+            for (int ch = 0; ch < 2 && !rc; ch++)
+                if (pad_silence(output[ch], *samples - length[ch])) { *error = "storage_error"; rc = SQLITE_IOERR; }
+        }
+    }
+    if (rc) goto done;
+    rc = SQLITE_IOERR;
     for (int ch = 0; ch < 2; ch++) {
         if (fsync(output[ch])) { *error = "storage_error"; goto done; }
         int fd = output[ch]; output[ch] = -1;
@@ -225,9 +275,6 @@ static int decode(const char *archive, const char *mic_path, const char *sys_pat
     }
     rc = SQLITE_OK;
 done:
-    if (audio) ExtAudioFileDispose(audio);
-    if (url) CFRelease(url);
-    if (source >= 0) close(source);
     for (int ch = 0; ch < 2; ch++) if (output[ch] >= 0) close(output[ch]);
     return rc;
 }
@@ -283,7 +330,10 @@ int ascolto_retranscribe_enqueue(const char *config,
     if (rc) goto done;
     rc = load_source(database, source_id, &source);
     if (rc) goto done;
-    if (!source.audio || source.audio[0] != '/' || !source.transcript || source.transcript[0] != '/') {
+    bool pair = source.mic && source.sys && source.mic[0] == '/' && source.sys[0] == '/' &&
+        !access(source.mic, R_OK) && !access(source.sys, R_OK);
+    const char *selected = pair ? source.mic : source.stereo;
+    if (!selected || selected[0] != '/' || !source.transcript || source.transcript[0] != '/') {
         code = "source_audio_missing"; rc = SQLITE_NOTFOUND; goto done;
     }
     char call[PATH_MAX];
@@ -318,7 +368,14 @@ int ascolto_retranscribe_enqueue(const char *config,
     if (directory(audio_dir) || directory(version_data)) { rc = SQLITE_CANTOPEN; goto done; }
     int64_t samples = 0;
     code = "decode_failed";
-    rc = decode(source.audio, mic, sys, cancelled, context, &samples, &code);
+    rc = decode(selected, pair ? source.sys : NULL, mic, sys, cancelled, context, &samples, &code);
+    if (rc && pair && source.stereo && source.stereo[0] == '/' && rc != SQLITE_INTERRUPT && strcmp(code, "storage_error")) {
+        unlink(mic); unlink(sys);
+        selected = source.stereo;
+        pair = false;
+        code = "decode_failed";
+        rc = decode(selected, NULL, mic, sys, cancelled, context, &samples, &code);
+    }
     if (rc) goto done;
     code = "storage_error";
     if (sync_directory(audio_dir) || sync_directory(version_data) || sync_directory(version) ||
@@ -334,9 +391,14 @@ int ascolto_retranscribe_enqueue(const char *config,
     if (rc) goto done;
     /* Recheck the authoritative archive reference after the long decode. */
     sqlite3_stmt *q = NULL;
-    rc = sqlite3_prepare_v2(db, "SELECT 1 FROM artifacts WHERE session_id=?1 AND kind='audio_m4a' AND state='ready' AND path=?2", -1, &q, NULL);
+    rc = sqlite3_prepare_v2(db, pair
+        ? "SELECT 1 FROM artifacts a JOIN artifacts b ON b.session_id=a.session_id WHERE a.session_id=?1"
+          " AND a.kind='audio_mic_flac' AND a.state='ready' AND a.path=?2"
+          " AND b.kind='audio_sys_flac' AND b.state='ready' AND b.path=?3"
+        : "SELECT 1 FROM artifacts WHERE session_id=?1 AND kind='audio_m4a' AND state='ready' AND path=?2", -1, &q, NULL);
     if (!rc) {
-        sqlite3_bind_int64(q, 1, source_id); bind_text(q, 2, source.audio);
+        sqlite3_bind_int64(q, 1, source_id); bind_text(q, 2, selected);
+        if (pair) bind_text(q, 3, source.sys);
         rc = sqlite3_step(q) == SQLITE_ROW ? SQLITE_OK : SQLITE_NOTFOUND;
     }
     sqlite3_finalize(q);

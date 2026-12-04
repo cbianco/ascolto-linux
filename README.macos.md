@@ -11,11 +11,21 @@ and the boundaries between the two implementations.
 
 ## Requirements
 
-- Apple Silicon Mac with an SDK and runtime supporting CoreAudio process taps.
+- Apple Silicon Mac with macOS 26 or later for the distributed app. The pinned
+  Whistle SDK declares macOS 26.0 as its deployment target. Building the native
+  app from source requires an SDK with Core Audio process taps.
 - Xcode Command Line Tools (`clang`, `make`, and `codesign`).
 - `ffmpeg` available in `/opt/homebrew/bin`, `/usr/local/bin`, or `PATH`.
 - Microphone and system audio capture permissions; Accessibility and Calendar
   permissions are optional and supply call metadata.
+- Optional: the macOS 26 Translation SDK and a Swift toolchain for live
+  translation. `make` detects the SDK; without it the app, capture and local
+  transcription still build and bundle, the live panel says translation is
+  unavailable, and the Translation settings toggle has nothing to enable.
+- A stable signing identity for permission prompts (Developer ID or Apple
+  Development, chosen once in an untracked `Makefile.local`). Ad-hoc builds can capture the microphone but macOS refuses to
+  prompt them for Screen & System Audio Recording; add those builds manually
+  with `+` in System Settings.
 
 ## Build and run
 
@@ -54,8 +64,9 @@ The AAC archive is stereo at 16 kHz and 48 kbps: left is MIC, right is SYS.
 
 ```sh
 make test
-make room-bench
 make test-capture
+make test-permissions
+make room-bench
 ./bin/ascolto-harness probe-macos
 ./bin/ascolto-harness simulate --mic mic.wav --sys sys.wav --lang it
 ./bin/ascolto-harness reprocess call.m4a --lang it
@@ -93,7 +104,9 @@ local speaker evidence recorded separately. ChatGPT sign-in supports text only.
 No provider or model fallback occurs.
 
 Each new call has a timestamped, title-based folder containing `transcript.md`
-and the latest final `recap.md`. `Audio/` contains `recording.m4a`; `Data/` contains
+and the latest final `recap.md`. New recordings store `Audio/microphone.m4a` and
+`Audio/call.m4a`. Earlier calls use `Audio/recording.m4a`. The player, local
+retranscription and `PREPARE_RECAP` can read either layout. `Data/` contains
 `transcript.jsonl` and the latest `recap.json`. Immutable AI attempts remain in
 `Recap-history/job-<id>/`; optional cloud transcripts use
 `Data/Transcription-history/job-<id>/`. Linux uses the same layout with separate
@@ -115,7 +128,7 @@ backup and SQLite snapshot before copying files, verifies file hashes, updates
 artifact paths without changing session/utterance IDs, and only then removes old
 copies. Missing transcripts are reported and left untouched. The backup remains.
 
-Prepare the Python runtime before packaging:
+Prepare the development bundle and run its worker tests:
 
 ```sh
 make recap-deps
@@ -125,10 +138,11 @@ make test-ai test-recap test-integration test-settings
 
 The app includes the workers, schema and prepared virtual environment under
 `Contents/Resources`. It resolves them relative to its executable, including
-when launched with `/` as its working directory. This local bundle still uses
-the host Python installation referenced by the virtual environment; it is not a
-standalone redistributable Python distribution. Bootstrap uses only Python's
-standard library. Provider features require the packaged dependencies.
+when launched with `/` as its working directory. The development bundle uses
+the host Python installation referenced by its virtual environment. For
+distribution, run `make dmg`. The disk image includes a standalone Apple
+Silicon CPython and the worker dependencies, so recipients can use the
+installed app without a separate Python installation.
 
 ## Legacy cloud recap and TTS
 

@@ -1,6 +1,19 @@
 # Ascolto design reference
 
 `ascolto.figcraft` is the editable reference for the Ascolto UI and SQLite model.
+The next macOS UI is the **Ascolto / v2 (macOS)** page; its behavior rules and
+implementation stages are in [ui-v2.md](ui-v2.md).
+It contains the approved reference page and a second, dedicated page,
+**Ascolto / Redesign proposal (macOS)**. Its 24 boards cover foundations,
+onboarding (welcome, permissions, transcription and live translation, optional
+AI, ready), Home, Calls, call detail, the floating live panel, menu bar,
+settings, edge states and a handoff summary. Italian and English key screens are
+included; the redesign is macOS-only and Linux keeps its current UI.
+
+The macOS shell, onboarding, the Calls list and the live panel now follow those
+boards, as do the settings pages. The v2 shell drops Home and opens on Call.
+See [the implemented redesign](redesign.md) for the completed surfaces, the
+preview hooks and the open items.
 It contains approved identity vectors, light/dark menu states,
 General, Transcription, Recording and Storage controls, the three AI provider
 profiles, and three database diagrams. Obsolete proposals, duplicate studies,

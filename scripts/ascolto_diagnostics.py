@@ -134,6 +134,8 @@ class CancellableManager:
 def _job(db, row, stamp, config):
     item = {key: row[key] for key in ('id', 'task', 'phase', 'attempt', 'status', 'error_code', 'queued_at_ms', 'started_at_ms', 'finished_at_ms')}
     item.update(provider=row['provider_code_snapshot'], model=row['model_id_snapshot'], model_label=row['model_label_snapshot'])
+    if row['source_session_id'] is not None:
+        item['source_session_id'] = row['source_session_id']
     item['elapsed_ms'] = max(0, (row['finished_at_ms'] or stamp) - (row['started_at_ms'] or row['queued_at_ms']))
     item['cancel_requested'] = row['status'] in ACTIVE and cancellation_requested(config, row['id'])
     item['reason'] = (error_reason(row['error_code']) if row['status'] in ('failed', 'cancelled') else
@@ -207,16 +209,18 @@ def _local_version(db, session, ordinal):
 def _local_transcription(db, session, children):
     versions = [_local_version(db, row, ordinal) for ordinal, row in enumerate([session, *children])]
     original = versions[0]
-    audio = any(_readable_regular(row['path']) for row in db.connection.execute(
-        "SELECT path FROM artifacts WHERE session_id=? AND kind='audio_m4a' AND state='ready'", (session['id'],)))
+    readable = {row['kind'] for row in db.connection.execute(
+        "SELECT kind,path FROM artifacts WHERE session_id=? AND state='ready' AND kind IN "
+        "('audio_m4a','audio_mic_flac','audio_sys_flac')", (session['id'],)) if _readable_regular(row['path'])}
+    audio = 'audio_m4a' in readable or {'audio_mic_flac', 'audio_sys_flac'} <= readable
     if session['state'] not in ('completed', 'failed'):
         reason = 'Wait until this call finishes saving.'
     elif original['job_id'] and original['state'] in ('recording', 'queued', 'running'):
         reason = 'Wait until the original local transcription finishes.'
     elif session['capture_backend'] != 'coreaudio':
-        reason = 'Local re-transcription requires a supported stereo M4A call archive.'
+        reason = 'Local re-transcription requires a supported macOS call archive.'
     elif not audio:
-        reason = 'The original saved M4A audio is unavailable or unreadable.'
+        reason = 'The original saved audio is unavailable or unreadable.'
     else:
         reason = ''
     return dict(can_retranscribe=not reason, reason=reason, language=original['language'], versions=versions)
@@ -232,7 +236,9 @@ def snapshot(db, config):
     except Exception:
         selection = None
     calls = []
-    sessions = list(db.connection.execute('SELECT id,started_at_ms,ended_at_ms,state,capture_backend,metadata_json FROM sessions ORDER BY started_at_ms DESC,id DESC'))
+    sessions = list(db.connection.execute("SELECT id,started_at_ms,ended_at_ms,state,capture_backend,metadata_json,"
+                                        "coalesce(nullif(call_title,''),nullif(meeting_title,''),'') title "
+                                        "FROM sessions ORDER BY started_at_ms DESC,id DESC"))
     children = {}
     originals = []
     for session in sessions:
@@ -265,7 +271,9 @@ def snapshot(db, config):
             folder = path.parent if path.name == 'transcript.md' else path.with_suffix('')
             if folder.is_dir():
                 artifacts.insert(0, dict(label='Open call folder',kind='call_directory',path=str(folder),is_directory=True))
-        attempts = [_job(db,r,stamp,config) for r in db.connection.execute('SELECT * FROM recap_jobs WHERE session_id=? ORDER BY id DESC', (sid,))]
+        attempts = [_job(db,r,stamp,config) for r in db.connection.execute(
+            "SELECT j.*,r.source_session_id FROM recap_jobs j LEFT JOIN recap_sources r ON r.job_id=j.id "
+            "WHERE j.session_id=? ORDER BY j.id DESC", (sid,))]
         local = _local_transcription(db, session, list(reversed(children.get(sid, []))))
         operations = []
         live = session['state'] in ('recording', 'paused', 'stopping')
@@ -288,9 +296,13 @@ def snapshot(db, config):
             if final:
                 status = 'needs_attention' if final['status']=='failed' else 'cancelled' if final['status']=='cancelled' else 'ready' if final['status']=='completed' else final['status']
                 reason = final['reason']
+                # The attempt states the readability of its own output: a row can
+                # never show a green completion whose saved file is gone.
+                final['output_ready'] = final['status'] != 'completed'
                 if final['status'] == 'completed':
                     output_kind = 'recap_md' if task == 'recap' else 'cloud_md'
                     readable = any(a['recap_job_id'] == final['id'] and a['kind'] == output_kind and Path(a['path']).is_file() for a in raw)
+                    final['output_ready'] = readable
                     if not readable:
                         status = 'needs_attention'
                         reason = 'This attempt completed, but its saved output is no longer readable. Earlier ready artifacts, if any, remain available.'
@@ -305,6 +317,7 @@ def snapshot(db, config):
         provisional = next((j for j in attempts if j['task']=='recap' and j['phase']=='provisional'),None)
         if provisional:
             status = 'needs_attention' if provisional['status']=='failed' else 'ready' if provisional['status']=='completed' else provisional['status']
+            provisional['output_ready'] = status == 'ready'
             operations.append(dict(task='recap_provisional',name='Provisional recap',status=status,reason=provisional['reason']))
         native_versions = [v for v in local['versions'] if v['job_id']]
         if native_versions:
@@ -326,9 +339,18 @@ def snapshot(db, config):
         outcome = ('Processing in progress' if active else 'Saving session' if session['state']=='stopping' else 'Recording paused' if session['state']=='paused' else 'Recording in progress' if live else 'Call needs attention' if attention else 'Transcript and recap ready' if any(j['task']=='recap' and j['phase']=='final' and j['status']=='completed' for j in attempts) else 'Transcript saved' if count else 'No speech detected')
         reason = next((o['reason'] for o in operations if o['status']=='needs_attention'),transcript_reason)
         retry, retry_reason = None, ''
-        if not live and count and md and kinds.get('transcript_jsonl') and not pending_export and not any(j['task']=='recap' and j['status'] in ACTIVE for j in attempts):
+        last_recap = next((j for j in attempts if j['task'] == 'recap' and j['phase'] == 'final'), {})
+        source_id = last_recap.get('source_session_id', sid)
+        source_ready = count and kinds.get('transcript_jsonl') and not pending_export
+        if source_id != sid:
+            version = next((v for v in local['versions'] if v['session_id'] == source_id), None)
+            source = db.transcript_source(source_id)
+            source_ready = version and version['state'] == 'completed' and source and source['has_turns'] and _readable_regular(source['path'])
+        if not live and md and source_ready and not any(j['task']=='recap' and j['status'] in ACTIVE for j in attempts):
             if selection:
                 retry = dict(action='recap',session_id=sid,expected_provider=selection['provider'],expected_model=selection['model'])
+                if source_id != sid:
+                    retry['source_session_id'] = source_id
                 retry_reason = f"A new final recap attempt will send the saved transcript to {selection['provider']} / {selection['model']}."
             else:
                 retry_reason = 'Select an available recap connection and model in Settings first.'
@@ -339,7 +361,7 @@ def snapshot(db, config):
         else:
             retry_reason = 'A nonempty, fully exported local transcript is required.'
         label = datetime.fromtimestamp(session['started_at_ms']/1000).astimezone().strftime('%d %b %Y · %H:%M:%S')
-        call = dict(id=sid,label=label,started_at_ms=session['started_at_ms'],state=session['state'],status=status,outcome=outcome,reason=reason,turn_count=count,needs_attention=attention,operations=operations,artifacts=artifacts,attempts=attempts,retry_request=retry,retry_reason=retry_reason,local_transcription=local)
+        call = dict(id=sid,label=label,title=session['title'],started_at_ms=session['started_at_ms'],state=session['state'],status=status,outcome=outcome,reason=reason,turn_count=count,needs_attention=attention,operations=operations,artifacts=artifacts,attempts=attempts,retry_request=retry,retry_reason=retry_reason,local_transcription=local)
         # Explicit allowlist excludes paths, app/calendar labels, content and identity.
         report = {k:call[k] for k in ('id','started_at_ms','state','status','turn_count')}
         report['operations'] = [{k:o[k] for k in ('task','status')} for o in operations]

@@ -7,6 +7,12 @@ const char *ascolto_channel_name(ascolto_channel_t ch) {
     return ch == ASCOLTO_CHANNEL_MIC ? "MIC" : "SYS";
 }
 
+float ascolto_audio_peak(const float *samples, int count) {
+    float peak = 0;
+    for (int i = 0; i < count; i++) peak = fmaxf(peak, fabsf(samples[i]));
+    return peak;
+}
+
 float ascolto_audio_rms_db(const float *samples, int count) {
     if (!samples || count <= 0) return -100.0f;
     double energy = 0;

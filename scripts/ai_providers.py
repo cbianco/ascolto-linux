@@ -34,6 +34,10 @@ AUTH = "https://auth.openai.com"
 RESOURCE = "https://api.openai.com/v1"
 SCOPE = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
 MAX_RESPONSE = 8 * 1024 * 1024
+# Public catalog with each OpenCode plan's models and routes; the workspace
+# config (fetched with the key) only overrides it, e.g. disabled models.
+OPENCODE_CATALOG = "https://models.dev/api.json"
+OPENCODE_CATALOG_MAX = 32 * 1024 * 1024
 LANGUAGES = ("Italian", "English", "German", "French", "Spanish", "Dutch", "Polish")
 
 
@@ -202,7 +206,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Transport:
-    def request(self, url, token=None, body=None, form=None, headers=None, stream=False):
+    def request(self, url, token=None, body=None, form=None, headers=None, stream=False, max_bytes=MAX_RESPONSE):
         request_headers = {"User-Agent": "Ascolto/1.0 (call recap; local transcription)", "Accept": "application/json"}
         request_headers.update(headers or {})
         if token:
@@ -232,8 +236,8 @@ class Transport:
         if stream:
             return response
         with response:
-            data = response.read(MAX_RESPONSE + 1)
-        if len(data) > MAX_RESPONSE:
+            data = response.read(max_bytes + 1)
+        if len(data) > max_bytes:
             raise ProviderError("invalid_response", "The provider returned an oversized response.")
         if not data:
             return {}
@@ -288,6 +292,49 @@ def check_openrouter_error(data):
         error.code = 'provider_unavailable'
         error.args = ('The selected provider is temporarily unavailable. No provider or model fallback was used.',)
     raise error
+
+
+def opencode_models(config):
+    models = []
+    for model, metadata in config.get("models", {}).items():
+        if not isinstance(metadata, dict):
+            continue
+        if metadata.get("disabled") or "text" not in metadata.get("capabilities", {}).get("output", ["text"]):
+            continue
+        api = opencode_api(config, metadata)
+        if not api:
+            continue
+        models.append({"id": model, "name": metadata.get("name", model), "api": api,
+                       "input_modalities": metadata.get("capabilities", {}).get("input", ["text"]),
+                       "output_modalities": metadata.get("capabilities", {}).get("output", ["text"])})
+    return models
+
+
+def opencode_plan_config(catalog, workspace, plan):
+    """One plan's models in the workspace-config shape opencode_models reads.
+
+    Routes come from the catalog only; the workspace may only disable or
+    rename a model, so its headers and any other field are never retained."""
+    entry = catalog.get(plan)
+    if not isinstance(entry, dict) or not isinstance(entry.get("models"), dict):
+        return {"models": {}}
+    overrides = workspace.get(plan, {}) if isinstance(workspace.get(plan), dict) else {}
+    overrides = overrides.get("models", {}) if isinstance(overrides.get("models"), dict) else {}
+    models = {}
+    for model, metadata in entry["models"].items():
+        if not isinstance(metadata, dict) or metadata.get("status") == "deprecated":
+            continue
+        route = metadata.get("provider") if isinstance(metadata.get("provider"), dict) else {}
+        modalities = metadata.get("modalities") if isinstance(metadata.get("modalities"), dict) else {}
+        merged = {"name": metadata.get("name", model),
+                  "package": "aisdk:" + str(route.get("npm", entry.get("npm", ""))),
+                  "settings": {"baseURL": str(route.get("api", entry.get("api", "")))},
+                  "capabilities": {"input": modalities.get("input", ["text"]), "output": modalities.get("output", ["text"])}}
+        override = overrides.get(model)
+        if isinstance(override, dict):
+            merged.update({key: override[key] for key in ("disabled", "name") if key in override})
+        models[model] = merged
+    return {"models": models}
 
 
 def opencode_api(config, metadata):
@@ -349,9 +396,28 @@ class ProviderManager:
         except Exception:
             raise ProviderError("settings_error", "The settings database could not be updated. The previous committed settings have been kept.") from None
 
+    def go_policy_acknowledged(self):
+        with self.database() as database:
+            row = database.connection.execute("SELECT value FROM native_settings WHERE key='go_policy_acknowledged'").fetchone()
+        return bool(row and row[0] == '1')
+
+    def require_go_policy(self, request):
+        """Go needs one explicit acknowledgement, saved where recaps read it;
+        after that any page may select Go without asking again."""
+        if request.get("acknowledge_go_policy"):
+            with self.database() as database:
+                database.connection.execute("INSERT INTO native_settings VALUES('go_policy_acknowledged','1') ON CONFLICT(key) DO UPDATE SET value='1'")
+        elif not self.go_policy_acknowledged():
+            raise ProviderError("provider_policy_acknowledgement_required", "Acknowledge OpenCode Go's coding-plan restriction before selecting it for call recaps.")
+
     def status(self, settings):
+        selected_provider = settings.get("selected_provider", "")
+        selected_model = settings.get("profiles", {}).get(selected_provider, {}).get("model", "") if selected_provider else ""
         result = {"automatic_recaps": bool(settings.get("automatic_recaps")),
-                  "selected_provider": settings.get("selected_provider", ""),
+                  "selected_provider": selected_provider,
+                  # One place names the route the switch will use, so a page cannot
+                  # claim a provider it is not bound to.
+                  "automatic_route": {"provider": selected_provider, "model": selected_model},
                   "language": settings.get("language", "Italian"), "transcription": settings.get("transcription", {}), "profiles": {},
                   "accounts": settings.get("accounts", []), "secure_store": "available",
                   "runtime_ready": all(importlib.util.find_spec(module) for module in ("numpy", "requests", "jwt", "cryptography"))}
@@ -360,6 +426,8 @@ class ProviderManager:
             reconcile_jobs(database, self.path)
             result['keywords'] = ', '.join(row[0] for row in database.connection.execute('SELECT text FROM keywords WHERE enabled=1 ORDER BY id'))
             result['settings_section'] = database.settings()['settings_section']
+            acknowledged = database.connection.execute("SELECT value FROM native_settings WHERE key='go_policy_acknowledged'").fetchone()
+            result['go_policy_acknowledged'] = bool(acknowledged and acknowledged[0] == '1')
             result['archive'] = archive_status(database)
             result['jobs'] = [dict(row) for row in database.connection.execute('SELECT id,task,status,model_label_snapshot,error_code FROM recap_jobs ORDER BY id DESC LIMIT 5')]
             result['latest_session_state'] = (database.connection.execute("SELECT state FROM sessions WHERE CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json,'$.native_transcription_source_session') END IS NULL ORDER BY started_at_ms DESC,id DESC LIMIT 1").fetchone() or [''])[0]
@@ -391,24 +459,25 @@ class ProviderManager:
     def models(self, provider, credential):
         token = credential.get("key") or credential["access_token"]
         if provider.startswith("opencode-"):
-            # The public model list accepts anonymous requests and does not verify a key.
+            # The workspace config needs the key (401 otherwise), so it verifies
+            # it; it carries only overrides. The catalog is public: no key sent.
             workspace = self.transport.request("https://opencode.ai/console/api/v2/config", token)
+            catalog = self.transport.request(OPENCODE_CATALOG, max_bytes=OPENCODE_CATALOG_MAX)
             wanted = "opencode-go" if provider == "opencode-go" else "opencode"
-            config = workspace.get("providers", {}).get(wanted)
+            providers = workspace.get("providers", {})
+            if not isinstance(providers, dict):
+                providers = {}
+            config = providers.get(wanted)
+            models = opencode_models(opencode_plan_config(catalog, providers, wanted)) if isinstance(config, dict) else []
+            if not models:
+                # One OpenCode key opens one plan: say which, instead of a bare
+                # "no models" when the other plan was chosen in Settings.
+                other = "opencode" if wanted == "opencode-go" else "opencode-go"
+                other_name = NAMES["opencode-zen" if other == "opencode" else "opencode-go"]
+                if isinstance(providers.get(other), dict) and opencode_models(opencode_plan_config(catalog, providers, other)):
+                    raise ProviderError("wrong_plan", f"This key is for {other_name}, not {NAMES[provider]}. Choose {other_name} as the service and verify again.")
             if not isinstance(config, dict):
                 raise ProviderError("profile_unavailable", f"This key has no {NAMES[provider]} profile. Check the access plan and key in OpenCode Console.")
-            models = []
-            for model, metadata in config.get("models", {}).items():
-                if not isinstance(metadata, dict):
-                    continue
-                if metadata.get("disabled") or "text" not in metadata.get("capabilities", {}).get("output", ["text"]):
-                    continue
-                api = opencode_api(config, metadata)
-                if not api:
-                    continue
-                models.append({"id": model, "name": metadata.get("name", model), "api": api,
-                               "input_modalities": metadata.get("capabilities", {}).get("input", ["text"]),
-                               "output_modalities": metadata.get("capabilities", {}).get("output", ["text"])})
             if not models:
                 raise ProviderError("no_models", "This provider has no models available to your account.")
             return models
@@ -655,10 +724,7 @@ class ProviderManager:
                 if not any(m["id"] == model for m in profile.get("models", [])):
                     raise ProviderError("model_required", "Choose a model loaded from this provider before using it for recaps.")
                 if provider == "opencode-go":
-                    if not request.get("acknowledge_go_policy"):
-                        raise ProviderError("provider_policy_acknowledgement_required", "Acknowledge OpenCode Go's coding-plan restriction before selecting it for call recaps.")
-                    with self.database() as database:
-                        database.connection.execute("INSERT INTO native_settings VALUES('go_policy_acknowledged','1') ON CONFLICT(key) DO UPDATE SET value='1'")
+                    self.require_go_policy(request)
                 profile["model"] = model
                 settings["selected_provider"] = provider
                 self.save(settings)
@@ -667,7 +733,26 @@ class ProviderManager:
                 if language not in LANGUAGES:
                     raise ProviderError("invalid_request", "Choose a supported recap language.")
                 automatic = bool(request.get("automatic_recaps", settings["automatic_recaps"]))
-                if automatic:
+                # A page that sends its displayed pair binds the switch to it in one
+                # step: the enabled route is the one the user is looking at, and a
+                # failure leaves both the previous pair and the toggle untouched.
+                binds = "provider" in request or "model" in request
+                requested = request.get("provider") or settings.get("selected_provider") or ""
+                if automatic and binds:
+                    if requested not in PROVIDERS:
+                        raise ProviderError("invalid_request", "Choose a provider from the list.")
+                    profile = settings["profiles"].get(requested)
+                    if not profile:
+                        raise ProviderError("not_selected", "Connect this provider before using it for recaps.")
+                    model = request.get("model") or profile.get("model", "")
+                    if not model or not any(m["id"] == model for m in profile.get("models", [])):
+                        raise ProviderError("model_required", "Choose a model loaded from this provider before enabling automatic summaries.")
+                    if requested == "opencode-go":
+                        self.require_go_policy(request)
+                    self.get_credential(requested, settings)
+                    profile["model"] = model
+                    settings["selected_provider"] = requested
+                elif automatic:
                     selected = settings.get("selected_provider")
                     if not selected or not settings["profiles"].get(selected, {}).get("model"):
                         raise ProviderError("model_required", "Verify a provider, choose a model, and select Use for recaps first.")

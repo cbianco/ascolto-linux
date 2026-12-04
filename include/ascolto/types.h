@@ -43,6 +43,7 @@ typedef struct {
 typedef struct {
     bool auto_mic_trigger;
     bool save_audio;
+    bool live_translation;
     bool cloud_recap;
     bool recap_tts;
     char language[16];
