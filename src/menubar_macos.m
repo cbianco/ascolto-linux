@@ -167,6 +167,8 @@ static const char* permission_state_name(ascolto_permission_state_t state) {
         ascolto_diagnostic("Status item visible=%d image=%d frame=%.0f,%.0f,%.0f,%.0f",
                           _statusItem.isVisible, _statusItem.button.image != nil,
                           frame.origin.x, frame.origin.y, frame.size.width, frame.size.height);
+        ascolto_diagnostic("System audio permission at launch state=%d",
+                          (int)ascolto_macos_audio_capture_permission_state());
     }
     if (CFAbsoluteTimeGetCurrent() - _lastDeviceRefresh >= 5.0) [self refreshDeviceInventory];
     if (_sessionTransitionPending && CFAbsoluteTimeGetCurrent() - _lastPendingLog >= 5.0) {

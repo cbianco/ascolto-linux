@@ -8,6 +8,7 @@
 #include <math.h>
 #include <stdatomic.h>
 #include <CoreAudio/HostTime.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -487,9 +488,30 @@ static void stop_ca_sys_tap(ca_sys_tap_t* tap) {
     }
 }
 
+/* macOS has no public query for system audio access and a denied tap only
+   delivers silence. TCC's preflight reads the switch in System Settings
+   without prompting; it is private, so it is loaded at run time and the
+   heard-audio evidence remains the fallback. Returns -1 when unavailable. */
+static int tcc_audio_capture_preflight(void) {
+    static dispatch_once_t once;
+    static int (*preflight)(CFStringRef, CFDictionaryRef);
+    dispatch_once(&once, ^{
+        void* tcc = dlopen("/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC", RTLD_LAZY);
+        if (tcc) preflight = (int (*)(CFStringRef, CFDictionaryRef))dlsym(tcc, "TCCAccessPreflight");
+    });
+    return preflight ? preflight(CFSTR("kTCCServiceAudioCapture"), NULL) : -1;
+}
+
 ascolto_permission_state_t ascolto_macos_audio_capture_permission_state(void) {
-    return atomic_load(&tap_audio_observed) || atomic_load(&tap_audio_remembered)
-        ? ASCOLTO_PERMISSION_GRANTED : ASCOLTO_PERMISSION_NOT_DETERMINED;
+    if (atomic_load(&tap_audio_observed)) return ASCOLTO_PERMISSION_GRANTED;
+    switch (tcc_audio_capture_preflight()) {
+        case 0: return ASCOLTO_PERMISSION_GRANTED;
+        case 1: return ASCOLTO_PERMISSION_DENIED;
+        case 2: return ASCOLTO_PERMISSION_NOT_DETERMINED;
+        default: break;
+    }
+    return atomic_load(&tap_audio_remembered) ? ASCOLTO_PERMISSION_GRANTED
+                                              : ASCOLTO_PERMISSION_NOT_DETERMINED;
 }
 
 bool ascolto_macos_audio_capture_observed(void) {
