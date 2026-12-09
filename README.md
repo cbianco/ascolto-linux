@@ -2,8 +2,10 @@
 
 Native Settings now keeps recap and optional post-call transcription choices
 separate. SQLite is authoritative for settings, local sessions and AI job history;
-legacy files receive immutable backups during adoption. Whistle remains the live
-engine. See [the native UI](docs/UI.md), [storage](docs/DATABASE.md) and
+legacy files receive immutable backups during adoption. Whistle is the default
+speech engine. To use Cohere Transcribe 2 Nano or 2B, open Settings → Transcription
+→ On device, download the model, then choose **Use model**. See
+[local transcription engines](docs/LOCAL_STT.md), [the native UI](docs/UI.md), [storage](docs/DATABASE.md) and
 [AI task contracts](docs/AI_WORKFLOWS.md). Run `make recap-deps` before packaging
 the bundled Python runtime, and `make test-integration` for application wiring.
 Linux native builds also require SQLite development headers (`libsqlite3-dev` on

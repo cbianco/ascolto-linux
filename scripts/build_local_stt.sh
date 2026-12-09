@@ -27,12 +27,17 @@ if ! test -f "$parakeet/third_party/ggml/CMakeLists.txt"; then
 fi
 (cd "$parakeet" && bash scripts/apply_ggml_patches.sh)
 fetch "$qwen" https://github.com/antirez/qwen-asr.git 924694251d9e0f18e5d86bbd06aa3ab5f870002d
-for engine in whisper-turbo-q5 parakeet-v3-q8 qwen3-asr-1.7b; do
-    case "$engine" in whisper*) source=$whisper;; parakeet*) source=$parakeet;; qwen*) source=$qwen;; esac
+cohere=${ASCOLTO_COHERE_SOURCE:-"$build/sources/cohere"}
+fetch "$cohere" https://github.com/antirez/cohere-asr.c.git eb75eec1a5e0db63ae44717fa20a5b3c98fab1b3
+for engine in whisper-turbo-q5 parakeet-v3-q8 qwen3-asr-1.7b cohere-asr; do
+    case "$engine" in whisper*) source=$whisper;; parakeet*) source=$parakeet;; qwen*) source=$qwen;; cohere-asr) source=$cohere;; esac
     cmake -S "$root/src/local_stt" -B "$build/$engine" -DCMAKE_BUILD_TYPE=Release \
         -DENGINE="$engine" -DRUNTIME_SOURCE="$source" -DOUTPUT_DIRECTORY="$root/bin/local-stt"
     cmake --build "$build/$engine" --target adapter -j "${ASCOLTO_BUILD_JOBS:-8}"
-    cp "$source/LICENSE" "$root/bin/local-stt/licenses/$engine.txt"
+    # The pinned Cohere runtime has no license file. See LOCAL_STT_NOTICES.md.
+    if test "$engine" != cohere-asr; then
+        cp "$source/LICENSE" "$root/bin/local-stt/licenses/$engine.txt"
+    fi
     case "$engine" in
         whisper*) cp "$source/LICENSE" "$root/bin/local-stt/licenses/$engine-ggml.txt";;
         parakeet*) cp "$source/third_party/ggml/LICENSE" "$root/bin/local-stt/licenses/$engine-ggml.txt";;

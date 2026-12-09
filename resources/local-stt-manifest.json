@@ -162,6 +162,44 @@
       ],
       "preparation_bytes": 66115972160,
       "preparation_recipe_sha256": "05cd4b01e6fe54390b275703173ef58c5436451a58fe7d93407152a0ec0be03c"
+    },
+    {
+      "id": "cohere-transcribe-2.0-nano",
+      "name": "Cohere Transcribe 2 Nano",
+      "license": "Apache-2.0",
+      "files": [
+        {
+          "filename": "model.safetensors",
+          "bytes": 912147414,
+          "sha256": "4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14",
+          "source_url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/resolve/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8/model.safetensors"
+        },
+        {
+          "filename": "tokenizer.json",
+          "bytes": 1816684,
+          "sha256": "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5",
+          "source_url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/resolve/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8/tokenizer.json"
+        }
+      ]
+    },
+    {
+      "id": "cohere-transcribe-2.0",
+      "name": "Cohere Transcribe 2 (2B)",
+      "license": "Apache-2.0",
+      "files": [
+        {
+          "filename": "model.safetensors",
+          "bytes": 4294823566,
+          "sha256": "fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30",
+          "source_url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0/resolve/48365bd792a8542f8a833ee468c261106a9dc80d/model.safetensors"
+        },
+        {
+          "filename": "tokenizer.json",
+          "bytes": 1816684,
+          "sha256": "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5",
+          "source_url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0/resolve/48365bd792a8542f8a833ee468c261106a9dc80d/tokenizer.json"
+        }
+      ]
     }
   ]
 }

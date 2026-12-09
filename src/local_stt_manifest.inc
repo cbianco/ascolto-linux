@@ -32,10 +32,20 @@ static const artifact_t installed_5[] = {
     {"encoder.gguf", NULL, "45c136bb89ff31ea17c844c3ead34d65be9bf3735cbe7b4761f3671ab5079742", 2934467328ULL},
     {"LICENSE", NULL, "18c3a96fd1ee779263aa9210e3d962d5899511890254f3f3efd70ece81d89866", 2694ULL},
 };
+static const artifact_t artifacts_6[] = {
+    {"model.safetensors", "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/resolve/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8/model.safetensors", "4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14", 912147414ULL},
+    {"tokenizer.json", "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/resolve/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8/tokenizer.json", "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5", 1816684ULL},
+};
+static const artifact_t artifacts_7[] = {
+    {"model.safetensors", "https://huggingface.co/CohereLabs/cohere-transcribe-2.0/resolve/48365bd792a8542f8a833ee468c261106a9dc80d/model.safetensors", "fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30", 4294823566ULL},
+    {"tokenizer.json", "https://huggingface.co/CohereLabs/cohere-transcribe-2.0/resolve/48365bd792a8542f8a833ee468c261106a9dc80d/tokenizer.json", "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5", 1816684ULL},
+};
 static const package_t packages[] = { {NULL, 0, NULL, 0, 0},
     {artifacts_1, sizeof(artifacts_1) / sizeof(artifacts_1[0]), NULL, 0, 0ULL},
     {artifacts_2, sizeof(artifacts_2) / sizeof(artifacts_2[0]), NULL, 0, 0ULL},
     {artifacts_3, sizeof(artifacts_3) / sizeof(artifacts_3[0]), NULL, 0, 0ULL},
     {artifacts_4, sizeof(artifacts_4) / sizeof(artifacts_4[0]), NULL, 0, 0ULL},
     {artifacts_5, sizeof(artifacts_5) / sizeof(artifacts_5[0]), installed_5, sizeof(installed_5) / sizeof(installed_5[0]), 66115972160ULL},
+    {artifacts_6, sizeof(artifacts_6) / sizeof(artifacts_6[0]), NULL, 0, 0ULL},
+    {artifacts_7, sizeof(artifacts_7) / sizeof(artifacts_7[0]), NULL, 0, 0ULL},
 };

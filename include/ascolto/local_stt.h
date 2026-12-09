@@ -7,7 +7,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define ASCOLTO_LOCAL_MODEL_COUNT 6
+#define ASCOLTO_LOCAL_MODEL_COUNT 8
 #define ASCOLTO_STT_ABI 1
 /* UI grouping only: package identities, downloads and saved choices stay separate. */
 static inline int ascolto_nemotron_bits(const char *id) {

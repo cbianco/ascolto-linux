@@ -70,16 +70,18 @@ struct ascolto_local_models {
 };
 static pthread_once_t curl_once = PTHREAD_ONCE_INIT;
 static void init_curl(void) { curl_global_init(CURL_GLOBAL_DEFAULT); }
-static const char *ids[] = {"whistle", "whisper-turbo-q5", "parakeet-v3-q8", "qwen3-asr-1.7b", "nemotron-3.5-q8", "nemotron-3.5-bf16-ssd"};
-static const char *names[] = {"Whistle", "Whisper large-v3-turbo Q5", "Parakeet TDT v3", "Qwen3-ASR 1.7B", "Nemotron 3.5 Transcribe Q8_0", "Nemotron 3.5 Transcribe BF16 SSD"};
+static const char *ids[] = {"whistle", "whisper-turbo-q5", "parakeet-v3-q8", "qwen3-asr-1.7b", "nemotron-3.5-q8", "nemotron-3.5-bf16-ssd", "cohere-transcribe-2.0-nano", "cohere-transcribe-2.0"};
+static const char *names[] = {"Whistle", "Whisper large-v3-turbo Q5", "Parakeet TDT v3", "Qwen3-ASR 1.7B", "Nemotron 3.5 Transcribe Q8_0", "Nemotron 3.5 Transcribe BF16 SSD", "Cohere Transcribe 2 Nano", "Cohere Transcribe 2 (2B)"};
 static const char *descriptions[] = {
     "Current baseline. Lower agreement in our sample; very lightweight.",
     "Closest to the cloud reference in our Italian sample.",
     "Good agreement in our sample, with very low processing delay.",
     "Good agreement in our sample. Uses more memory than the other options.",
     "8-bit Q8_0 decoder with F16 audio encoder and a bounded SSD expert cache. Native CPU/Metal.",
-    "Original BF16 weights with a bounded SSD expert cache. Experimental: high processing delay. Installation temporarily needs about 134 GB."};
-static const char *hints[] = {"Default · included · 17 MB", "Best test agreement", "Speed / quality balance", "CPU option · about 7 GB memory", "Q8_0 · SSD cache 4 GiB · CPU / Metal", "BF16 · SSD cache 4 GiB · high delay"};
+    "Original BF16 weights with a bounded SSD expert cache. Experimental: high processing delay. Installation temporarily needs about 134 GB.",
+    "450M-parameter multilingual model for verbatim transcription.",
+    "2B-parameter multilingual model for verbatim transcription."};
+static const char *hints[] = {"Default · included · 17 MB", "Best test agreement", "Speed / quality balance", "CPU option · about 7 GB memory", "Q8_0 · SSD cache 4 GiB · CPU / Metal", "BF16 · SSD cache 4 GiB · high delay", "Language hints · no keyword prompts", "Language hints · no keyword prompts"};
 _Static_assert(sizeof(packages) / sizeof(packages[0]) == ASCOLTO_LOCAL_MODEL_COUNT, "Model manifest/catalog mismatch");
 static int model_index(const char *id) { for (int i = 0; id && i < ASCOLTO_LOCAL_MODEL_COUNT; ++i) if (!strcmp(id, ids[i])) return i; return -1; }
 static const char checking_message[] = "Selected model is still being checked. Wait for verification to finish.";
@@ -105,7 +107,9 @@ static void model_directory(ascolto_local_models_t *m, int i, bool staging, char
     snprintf(out, cap, "%s/%s%s", m->directory, ids[i], staging ? ".download" : "");
 }
 static void runtime_path(ascolto_local_models_t *m, int i, char *out, size_t cap) {
-    snprintf(out, cap, "%s/%s" LIB_SUFFIX, m->runtime, ids[i]);
+    const char *runtime = !strncmp(ids[i], "cohere-transcribe-", sizeof("cohere-transcribe-") - 1)
+        ? "cohere-asr" : ids[i];
+    snprintf(out, cap, "%s/%s" LIB_SUFFIX, m->runtime, runtime);
 }
 static bool same_identity(const struct stat *a, const struct stat *b) {
 #ifdef __APPLE__

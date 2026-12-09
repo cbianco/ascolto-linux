@@ -37,13 +37,7 @@ static int failure(char *error, size_t cap, const char *code, int rc) {
     return rc;
 }
 static bool installed(const ascolto_local_models_snapshot_t *catalog, const char *id) {
-    static const char *allowed[] = {"whistle", "whisper-turbo-q5", "parakeet-v3-q8",
-        "qwen3-asr-1.7b", "nemotron-3.5-bf16-ssd", "nemotron-3.5-q8"};
-    if (!catalog || !id) return false;
-    bool known = false;
-    for (size_t i = 0; i < sizeof(allowed) / sizeof(*allowed); i++)
-        if (!strcmp(id, allowed[i])) known = true;
-    if (!known) return false;
+    if (!catalog || !id || !*id) return false;
     for (int i = 0; i < ASCOLTO_LOCAL_MODEL_COUNT; i++)
         if (!strcmp(id, catalog->models[i].id))
             return catalog->models[i].state == ASCOLTO_MODEL_READY ||

@@ -349,13 +349,13 @@
         _nemotronBits = ascolto_nemotron_bits(snapshot.selected);
         if (!_nemotronBits) _nemotronBits = 8;
     }
-    int row = 0;
+    CGFloat y = top - 90;
     for (int i=0;i<ASCOLTO_LOCAL_MODEL_COUNT;i++) {
         ascolto_model_snapshot_t* model=&snapshot.models[i];
         int bits = ascolto_nemotron_bits(model->id);
         if (bits && bits != _nemotronBits) continue;
         if (!model->id[0]) continue;
-        CGFloat y=top-90-row++*88-(bits?42:0);
+        if (bits) y -= 42;
         NSTextField* name=[self label:bits?@"Nemotron 3.5 Transcribe":@(model->name) size:14 bold:YES];name.frame=NSMakeRect(0,y+58+(bits?42:0),575,24);[_localRows addSubview:name];
         if (bits) {
             NSSegmentedControl* precision=[NSSegmentedControl segmentedControlWithLabels:@[@"8 bit", @"16 bit"] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(selectNemotronBits:)];
@@ -395,6 +395,7 @@
         button.accessibilityLabel=[NSString stringWithFormat:@"%@: %@",title,@(model->name)];
         [_localRows addSubview:button];
         if(i && !model->selected && !model->active && (model->state==ASCOLTO_MODEL_READY || model->state==ASCOLTO_MODEL_ERROR)){NSButton* remove=[self button:@"Remove…" action:@selector(localModelAction:)];remove.identifier=[@"remove:" stringByAppendingString:@(model->id)];remove.accessibilityLabel=[NSString stringWithFormat:@"Remove %@",@(model->name)];remove.frame=NSMakeRect(595,y+10,155,28);remove.enabled=![_options()[@"busy"] boolValue];[_localRows addSubview:remove];}
+        y -= 88;
     }
     _renderingLocal = NO;
 }

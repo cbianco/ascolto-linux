@@ -100,7 +100,7 @@ local-stt-deps:
 WITH_LOCAL_STT ?= 1
 ifeq ($(WITH_LOCAL_STT),1)
 deps: build/local-stt/.ready
-build/local-stt/.ready: src/local_stt_manifest.inc scripts/generate_local_stt_manifest.py scripts/build_local_stt.sh src/local_stt/CMakeLists.txt src/local_stt/whisper.c src/local_stt/parakeet.cpp src/local_stt/qwen.c src/local_stt/nemotron.cpp src/local_stt/expert_cache.c src/local_stt/expert_cache.h src/local_stt/streamed_moe.cpp src/local_stt/streamed_moe.h src/local_stt/prepare_bf16.cpp src/local_stt/prepare_bf16.h scripts/build_nemotron_stt.sh scripts/prepare_nemotron_runtime.py scripts/patch_nemotron_prefill.py scripts/patch_nemotron_ssd.py resources/local-stt-manifest.json $(wildcard resources/nemotron-bf16-preparation/*)
+build/local-stt/.ready: src/local_stt_manifest.inc scripts/generate_local_stt_manifest.py scripts/build_local_stt.sh src/local_stt/CMakeLists.txt src/local_stt/whisper.c src/local_stt/parakeet.cpp src/local_stt/qwen.c src/local_stt/cohere.c resources/LOCAL_STT_NOTICES.md src/local_stt/nemotron.cpp src/local_stt/expert_cache.c src/local_stt/expert_cache.h src/local_stt/streamed_moe.cpp src/local_stt/streamed_moe.h src/local_stt/prepare_bf16.cpp src/local_stt/prepare_bf16.h scripts/build_nemotron_stt.sh scripts/prepare_nemotron_runtime.py scripts/patch_nemotron_prefill.py scripts/patch_nemotron_ssd.py resources/local-stt-manifest.json $(wildcard resources/nemotron-bf16-preparation/*)
 	sh scripts/build_local_stt.sh
 	@touch $@
 ifeq ($(ASCOLTO_PLATFORM),Darwin)
@@ -124,6 +124,7 @@ test-local-stt:
 	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -Iinclude $(STT_TEST_SHARED) tests/local_stt_adapter.c -o build/local-stt-tests/local-stt/whisper-turbo-q5.$(STT_TEST_SUFFIX)
 	@cp build/local-stt-tests/local-stt/whisper-turbo-q5.$(STT_TEST_SUFFIX) build/local-stt-tests/local-stt/parakeet-v3-q8.$(STT_TEST_SUFFIX)
 	@cp build/local-stt-tests/local-stt/whisper-turbo-q5.$(STT_TEST_SUFFIX) build/local-stt-tests/local-stt/qwen3-asr-1.7b.$(STT_TEST_SUFFIX)
+	@cp build/local-stt-tests/local-stt/whisper-turbo-q5.$(STT_TEST_SUFFIX) build/local-stt-tests/local-stt/cohere-asr.$(STT_TEST_SUFFIX)
 	@cp build/local-stt-tests/local-stt/whisper-turbo-q5.$(STT_TEST_SUFFIX) build/local-stt-tests/local-stt/nemotron-3.5-q8.$(STT_TEST_SUFFIX)
 	@cp build/local-stt-tests/local-stt/whisper-turbo-q5.$(STT_TEST_SUFFIX) build/local-stt-tests/local-stt/nemotron-3.5-bf16-ssd.$(STT_TEST_SUFFIX)
 	$(CC) -std=c11 -Wall -Wextra -Werror -Wno-deprecated-declarations -O2 -DASCOLTO_LOCAL_STT_TEST_MANIFEST -Iinclude src/local_stt.c src/database.c src/storage.c src/filesystem.c src/ai_settings.c tests/local_stt_main.c $(STT_TEST_LINK) -o build/local-stt-tests/test
