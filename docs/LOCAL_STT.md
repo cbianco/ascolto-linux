@@ -1,7 +1,7 @@
 # Optional local transcription engines
 
 Whistle is included and selected by default. Settings → Transcription → On device
-adds five optional local packages. Nemotron variants share one card with a
+offers seven optional local packages. Nemotron variants share one card with a
 8 / 16-bit selector; browsing does not activate or download a variant. Downloading verifies every manifest artifact
 before publication and does not activate it. Use model saves an independent
 next-session preference. A running session keeps its decoder until its final
@@ -13,6 +13,8 @@ queued audio requests have drained.
 | Whisper large-v3-turbo Q5 | 574,041,195 bytes | whisper.cpp v1.9.5 | Completed mono turn |
 | Parakeet TDT v3 Q8 | 940,663,680 bytes | parakeet.cpp | Completed mono turn |
 | Qwen3-ASR 1.7B | 4,703,112,789 bytes | antirez/qwen-asr | Completed mono turn |
+| Cohere Transcribe 2 Nano | 913,964,098 bytes | cohere-asr.c | Completed mono turn |
+| Cohere Transcribe 2 (2B) | 4,296,640,250 bytes | cohere-asr.c | Completed mono turn |
 | Nemotron 3.5 Transcribe Q8_0 SSD | 36,675,056,006 bytes | Native NeMo decoder with bounded SSD cache | Completed mono turn |
 | Nemotron 3.5 Transcribe BF16 SSD | 67,496,016,428 bytes; 66,115,974,854 installed | Native NeMo decoder with bounded SSD cache | Completed mono turn; experimental high delay |
 
@@ -28,6 +30,11 @@ There are no application speech gates or lexical/hallucination/repetition
 filters. Every nonempty model result is retained verbatim. Residual playback echo
 and model hallucinations can still appear; no text is deleted to conceal them.
 Parakeet uses automatic language detection and does not apply keyword prompts.
+Both Cohere models use verbatim decoding with automatic language selection or
+the configured language hint. The adapter passes the PCM to cohere-asr.c in
+memory and returns the completed text. Cohere has no custom keyword prompt.
+Nano and 2B share a native adapter (Metal on Apple Silicon, OpenBLAS on Linux)
+and have separate downloads, model choices and transcript provenance.
 
 The 30-second transport bound is not sentence segmentation. A sentence or a
 speaker change can cross a request boundary. The application neither invents
@@ -115,7 +122,8 @@ consent, cloud transcription choices or recap preferences.
 `make local-stt-deps` builds them explicitly. Source checkouts/builds are ignored
 under `build/local-stt`; adapter outputs and license texts are under
 `bin/local-stt`. The script can reuse pinned local source checkouts through
-`ASCOLTO_WHISPER_SOURCE`, `ASCOLTO_PARAKEET_SOURCE` and `ASCOLTO_QWEN_SOURCE`.
+`ASCOLTO_WHISPER_SOURCE`, `ASCOLTO_PARAKEET_SOURCE`, `ASCOLTO_QWEN_SOURCE` and
+`ASCOLTO_COHERE_SOURCE`.
 Nemotron additionally accepts `ASCOLTO_NEMOTRON_SOURCE` and
 `ASCOLTO_SENTENCEPIECE_SOURCE`. Its dependencies require CMake 3.26 or newer.
 CPU is the Linux default and Metal the macOS default.

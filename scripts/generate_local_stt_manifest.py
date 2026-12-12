@@ -7,9 +7,9 @@ import re
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 source = json.loads((ROOT / 'resources/local-stt-manifest.json').read_text())
-if source.get('version') != 1 or len(source.get('models', [])) != 5:
+if source.get('version') != 1:
     raise SystemExit('Unsupported local STT manifest')
-if [model['id'] for model in source['models']] != ['whisper-turbo-q5', 'parakeet-v3-q8', 'qwen3-asr-1.7b', 'nemotron-3.5-q8', 'nemotron-3.5-bf16-ssd']:
+if [model['id'] for model in source['models']] != ['whisper-turbo-q5', 'parakeet-v3-q8', 'qwen3-asr-1.7b', 'nemotron-3.5-q8', 'nemotron-3.5-bf16-ssd', 'cohere-transcribe-2.0-nano', 'cohere-transcribe-2.0']:
     raise SystemExit('Local STT manifest model order does not match the native ABI')
 for model in source['models']:
     preparation = model.get('preparation_bytes', 0)

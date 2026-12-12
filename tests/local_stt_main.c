@@ -223,6 +223,17 @@ int main(void){
     CHECK(private_error[0]&&!private_session.context&&!private_session.private_session);
     ascolto_local_models_snapshot(m,&s);CHECK(!strcmp(s.active,active_before)&&!strcmp(s.error,error_before));
     CHECK(!ascolto_local_models_download(m,"qwen3-asr-1.7b"));ascolto_local_models_cancel(m,"qwen3-asr-1.7b");wait_worker(m);ascolto_local_models_snapshot(m,&s);CHECK(!strcmp(s.selected,"whistle"));CHECK(s.models[3].state==ASCOLTO_MODEL_ERROR||s.models[3].state==ASCOLTO_MODEL_READY);
+    const char *cohere[] = {"cohere-transcribe-2.0-nano", "cohere-transcribe-2.0"};
+    for (size_t i = 0; i < sizeof(cohere) / sizeof(*cohere); i++) {
+        CHECK(!ascolto_local_models_download(m, cohere[i]));
+        wait_worker(m);
+        CHECK(!ascolto_local_stt_begin_id(m, &session, cohere[i]));
+        CHECK(!strcmp(session.id, cohere[i]));
+        CHECK(!ascolto_local_stt_transcribe(m, &session, pcm, 320, "it", NULL, &text));
+        CHECK(ascolto_local_models_remove(m, cohere[i]));
+        ascolto_local_stt_end(m, &session);
+        CHECK(!ascolto_local_models_remove(m, cohere[i]));
+    }
     CHECK(s.models[4].state==ASCOLTO_MODEL_MISSING);CHECK(s.models[4].bytes==6);
     CHECK(!ascolto_local_models_download(m,"nemotron-3.5-q8"));wait_worker(m);ascolto_local_models_snapshot(m,&s);
     CHECK(s.models[4].state==ASCOLTO_MODEL_READY);CHECK(s.models[4].transferred==6);CHECK(!strcmp(s.selected,"whistle"));

@@ -1136,17 +1136,21 @@ int main(int argc, const char **argv) {
         SettingsPreviewTarget *target = [[SettingsPreviewTarget alloc] init];
         __block ascolto_local_models_snapshot_t localModels = {0};
         snprintf(localModels.selected,sizeof(localModels.selected),"whistle");localModels.available_bytes=32000000000ULL;
-        const char *ids[]={"whistle", "whisper-turbo-q5", "parakeet-v3-q8", "qwen3-asr-1.7b", "nemotron-3.5-q8", "nemotron-3.5-bf16-ssd"};
-        const char *names[]={"Whistle", "Whisper large-v3-turbo Q5", "Parakeet TDT v3", "Qwen3-ASR 1.7B", "Nemotron 3.5 Transcribe Q8_0", "Nemotron 3.5 Transcribe BF16 SSD"};
+        const char *ids[]={"whistle", "whisper-turbo-q5", "parakeet-v3-q8", "qwen3-asr-1.7b", "nemotron-3.5-q8", "nemotron-3.5-bf16-ssd", "cohere-transcribe-2.0-nano", "cohere-transcribe-2.0"};
+        const char *names[]={"Whistle", "Whisper large-v3-turbo Q5", "Parakeet TDT v3", "Qwen3-ASR 1.7B", "Nemotron 3.5 Transcribe Q8_0", "Nemotron 3.5 Transcribe BF16 SSD", "Cohere Transcribe 2 Nano", "Cohere Transcribe 2 (2B)"};
         const char *descriptions[]={
     "Current baseline. Lower agreement in our sample; very lightweight.",
     "Closest to the cloud reference in our Italian sample.",
     "Good agreement in our sample, with very low processing delay.",
     "Good agreement in our sample. Uses more memory than the other options.",
     "8-bit Q8_0 decoder with F16 audio encoder and a bounded SSD expert cache. Native CPU/Metal.",
-    "Original BF16 weights with a bounded SSD expert cache. Experimental: high processing delay. Installation temporarily needs about 134 GB."};
-        const char *hints[]={"Default · included · 17 MB", "Best test agreement", "Speed / quality balance", "CPU option · about 7 GB memory", "Q8_0 · SSD cache 4 GiB · CPU / Metal", "BF16 · SSD cache 4 GiB · high delay"};
-        for(int i=0;i<ASCOLTO_LOCAL_MODEL_COUNT;i++){snprintf(localModels.models[i].id,40,"%s",ids[i]);snprintf(localModels.models[i].name,80,"%s",names[i]);snprintf(localModels.models[i].description,160,"%s",descriptions[i]);snprintf(localModels.models[i].hint,64,"%s",hints[i]);localModels.models[i].state=i?ASCOLTO_MODEL_MISSING:ASCOLTO_MODEL_INCLUDED;localModels.models[i].selected=i==0;localModels.models[i].bytes=i==1?574041195ULL:i==2?940663680ULL:i==3?4703112789ULL:i==4?36675056006ULL:i==5?67496016428ULL:0;}
+    "Original BF16 weights with a bounded SSD expert cache. Experimental: high processing delay. Installation temporarily needs about 134 GB.",
+    "450M-parameter multilingual model for verbatim transcription.",
+    "2B-parameter multilingual model for verbatim transcription."};
+        const char *hints[]={"Default · included · 17 MB", "Best test agreement", "Speed / quality balance", "CPU option · about 7 GB memory", "Q8_0 · SSD cache 4 GiB · CPU / Metal", "BF16 · SSD cache 4 GiB · high delay", "Language hints · no keyword prompts", "Language hints · no keyword prompts"};
+        const uint64_t sizes[]={0,574041195ULL,940663680ULL,4703112789ULL,36675056006ULL,
+                                67496016428ULL,913964098ULL,4296640250ULL};
+        for(int i=0;i<ASCOLTO_LOCAL_MODEL_COUNT;i++){snprintf(localModels.models[i].id,40,"%s",ids[i]);snprintf(localModels.models[i].name,80,"%s",names[i]);snprintf(localModels.models[i].description,160,"%s",descriptions[i]);snprintf(localModels.models[i].hint,64,"%s",hints[i]);localModels.models[i].state=i?ASCOLTO_MODEL_MISSING:ASCOLTO_MODEL_INCLUDED;localModels.models[i].selected=i==0;localModels.models[i].bytes=sizes[i];}
         __block NSInteger microphonePermission = ASCOLTO_PERMISSION_GRANTED;
         __block NSInteger audioPermission = ASCOLTO_PERMISSION_NOT_DETERMINED;
         __block NSInteger accessibilityPermission = ASCOLTO_PERMISSION_GRANTED;

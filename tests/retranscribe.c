@@ -170,6 +170,8 @@ int main(void) {
     catalog.models[1].state = ASCOLTO_MODEL_READY;
     snprintf(catalog.models[4].id, sizeof(catalog.models[4].id), "nemotron-3.5-q8");
     catalog.models[4].state = ASCOLTO_MODEL_READY;
+    snprintf(catalog.models[6].id, sizeof(catalog.models[6].id), "cohere-transcribe-2.0-nano");
+    catalog.models[6].state = ASCOLTO_MODEL_READY;
     char error[80]; int64_t id = 0;
     CHECK(!ascolto_retranscribe_enqueue(config, &catalog, original, "whisper-turbo-q5", "en", NULL, NULL, &id, error, sizeof(error)));
     CHECK(id > 0 && !*error); CHECK(versions(call) == 1);
@@ -241,6 +243,10 @@ int main(void) {
     digest(encoded_audio, hashes[0]);
     CHECK(!ascolto_retranscribe_enqueue(config, &catalog, encoded, "nemotron-3.5-q8", "en", NULL, NULL, &id, error, sizeof(error)));
     CHECK(!ascolto_deferred_get(store, id, &job)); verify_encoded_channels(&job); ascolto_deferred_job_clear(&job);
+    CHECK(!ascolto_retranscribe_enqueue(config, &catalog, encoded, "cohere-transcribe-2.0-nano", "it", NULL, NULL, &id, error, sizeof(error)));
+    CHECK(!ascolto_deferred_get(store, id, &job));
+    CHECK(!strcmp(job.model_id, "cohere-transcribe-2.0-nano") && !strcmp(job.language, "it"));
+    ascolto_deferred_job_clear(&job);
     digest(encoded_audio, after); CHECK(!memcmp(hashes[0], after, sizeof(after)));
     /* Legacy flat originals keep their names; history belongs to one call. */
     char legacy_fixture[1024], legacy_call[1024], legacy_audio[1200], legacy_md[1200], legacy_json[1200];

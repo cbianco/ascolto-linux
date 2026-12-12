@@ -45,7 +45,7 @@ replace a Linux build or physical PipeWire verification.
 
 ## Optional native speech engines
 
-Default native builds prepare all five optional in-process adapters through
+Default native builds prepare the optional in-process adapters through
 `make local-stt-deps`; this builds pinned C/C++ sources and never downloads optional weights.
 The build requires Git, CMake 3.26+ and a C/C++ compiler. Linux also requires libcurl,
 OpenSSL and OpenBLAS development packages (`libcurl4-openssl-dev libssl-dev
